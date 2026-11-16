@@ -1,0 +1,12 @@
+[project]
+name = "pagelore"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.162.5",
+    "pydantic-settings>=2.15.0",
+    "qdrant-client>=1.20.0",
+    "uvicorn>=0.54.0",
+]
