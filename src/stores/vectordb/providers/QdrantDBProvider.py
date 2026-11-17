@@ -5,7 +5,15 @@ from typing import List, Optional
 
 
 class QdrantDBProvider(VectorDBInterface):
-    """Qdrant: embedded on-disk mode (``db_path``) or a server / Qdrant Cloud (``url``)."""
+    """Qdrant: embedded on-disk mode (``db_path``) or a server / Qdrant Cloud (``url``).
+
+    Qdrant point ids must be unsigned ints or UUIDs, so other ids are mapped
+    to a deterministic UUID. The original id is kept in the payload under
+    ``RECORD_ID_KEY`` and returned as the result id (the key is stripped
+    from the returned payload).
+    """
+
+    RECORD_ID_KEY = "_record_id"
 
     def __init__(self, distance_method: str, db_path: Optional[str] = None,
                        url: Optional[str] = None, api_key: Optional[str] = None):
@@ -110,7 +118,7 @@ class QdrantDBProvider(VectorDBInterface):
                 models.PointStruct(
                     id=self._point_id(ids[x]),
                     vector=vectors[x],
-                    payload=records[x],
+                    payload={**records[x], self.RECORD_ID_KEY: ids[x]},
                 )
                 for x in range(i, min(i + batch_size, len(records)))
             ]
@@ -140,4 +148,10 @@ class QdrantDBProvider(VectorDBInterface):
             with_payload=True,
         )
 
-        return [self._result(p.id, p.score, p.payload) for p in results.points]
+        output = []
+        for point in results.points:
+            payload = dict(point.payload or {})
+            # Points written before RECORD_ID_KEY existed fall back to the Qdrant id.
+            record_id = payload.pop(self.RECORD_ID_KEY, point.id)
+            output.append(self._result(record_id, point.score, payload))
+        return output
