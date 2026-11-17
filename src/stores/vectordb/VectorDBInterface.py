@@ -88,16 +88,19 @@ class VectorDBInterface(ABC):
     @classmethod
     def _resolve_record_ids(cls, records: List[dict],
                                  record_ids: Optional[list] = None) -> List[str]:
-        if record_ids is not None:
-            if len(record_ids) != len(records):
-                raise ValueError("record_ids and records must have the same length.")
-            return [str(r) for r in record_ids]
+        """Per record: the given id, else its ``chunk_id``, else a random UUID.
+        ``record_ids`` may contain None for records without an explicit id."""
+        if record_ids is None:
+            record_ids = [None] * len(records)
+        elif len(record_ids) != len(records):
+            raise ValueError("record_ids and records must have the same length.")
 
-        return [
-            str(record["chunk_id"]) if record.get("chunk_id") is not None
-            else cls._new_record_id()
-            for record in records
-        ]
+        resolved = []
+        for record_id, record in zip(record_ids, records):
+            if record_id is None:
+                record_id = record.get("chunk_id")
+            resolved.append(str(record_id) if record_id is not None else cls._new_record_id())
+        return resolved
 
     @staticmethod
     def _validate_batch(records: List[dict], vectors: list):
