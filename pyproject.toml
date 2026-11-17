@@ -10,3 +10,33 @@ dependencies = [
     "qdrant-client>=1.20.0",
     "uvicorn>=0.54.0",
 ]
+
+[project.optional-dependencies]
+pinecone = [
+    "pinecone>=10.3.0",
+]
+weaviate = [
+    "weaviate-client>=4.24.1",
+]
+milvus = [
+    "pymilvus[milvus-lite]>=3.0.3",
+]
+pgvector = [
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.9",
+]
+faiss = [
+    "faiss-cpu>=1.16.0",
+    "numpy>=2.2.6",
+]
+lancedb = [
+    "lancedb>=0.41.0",
+    "pyarrow>=25.0.1",
+]
+elasticsearch = [
+    "elasticsearch>=9.5.1",
+]
+chroma = [
+    "chromadb>=1.5.9",
+    "onnxruntime<1.24 ; python_full_version < '3.11'",
+]
