@@ -1,6 +1,6 @@
 import chromadb
 from urllib.parse import urlparse
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 import json
@@ -9,8 +9,12 @@ import json
 class ChromaDBProvider(VectorDBInterface):
     """ChromaDB: embedded persistent mode (``db_path``) or a Chroma server (``url``).
 
-    Chroma metadata must be flat, so the payload is stored as a JSON string.
+    Chroma metadata must be flat, so the payload is stored as a JSON string;
+    the filterable fields are stored next to it as their own metadata keys.
     """
+
+    # Chroma caps the number of records per delete/get call.
+    DELETE_BATCH_SIZE = 1000
 
     PAYLOAD_KEY = "payload"
 
@@ -50,6 +54,23 @@ class ChromaDBProvider(VectorDBInterface):
     def _get(self, collection_name: str):
         # embedding_function=None: vectors are always supplied by the caller.
         return self.client.get_collection(name=collection_name, embedding_function=None)
+
+    def _where(self, filters: Optional[Filters]) -> Optional[dict]:
+        clauses = [
+            {field: {"$in": values}}
+            for field, values in self._normalize_filters(filters).items()
+        ]
+        if not clauses:
+            return None
+        return clauses[0] if len(clauses) == 1 else {"$and": clauses}
+
+    def _metadata(self, record: dict) -> dict:
+        metadata = {
+            field: value for field, value in self._filter_values(record).items()
+            if value is not None
+        }
+        metadata[self.PAYLOAD_KEY] = json.dumps(record, default=str, ensure_ascii=False)
+        return metadata
 
     def is_collection_existed(self, collection_name: str) -> bool:
         return collection_name in self.list_all_collections()
@@ -114,6 +135,7 @@ class ChromaDBProvider(VectorDBInterface):
             return False
 
         ids = self._resolve_record_ids(records, record_ids)
+        records = self._normalize_records(records)
         collection = self._get(collection_name)
 
         for i in range(0, len(records), batch_size):
@@ -122,10 +144,7 @@ class ChromaDBProvider(VectorDBInterface):
                 collection.upsert(
                     ids=ids[i:end],
                     embeddings=[list(v) for v in vectors[i:end]],
-                    metadatas=[
-                        {self.PAYLOAD_KEY: json.dumps(r, default=str, ensure_ascii=False)}
-                        for r in records[i:end]
-                    ],
+                    metadatas=[self._metadata(r) for r in records[i:end]],
                 )
             except Exception as e:
                 self.logger.error(f"Error while inserting batch: {e}")
@@ -133,8 +152,28 @@ class ChromaDBProvider(VectorDBInterface):
 
         return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        collection = self._get(collection_name)
+        for batch in self._batches([str(i) for i in record_ids], self.DELETE_BATCH_SIZE):
+            collection.delete(ids=batch)
+        return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        self._require_filters(filters)
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        self._get(collection_name).delete(where=self._where(filters))
+        return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        where = self._where(filters)
+
         if not self.is_collection_existed(collection_name):
             self.logger.error(f"Collection {collection_name} does not exist.")
             return None
@@ -146,6 +185,7 @@ class ChromaDBProvider(VectorDBInterface):
         res = self._get(collection_name).query(
             query_embeddings=[list(vector)],
             n_results=limit,
+            where=where,
             include=["metadatas", "distances"],
         )
 

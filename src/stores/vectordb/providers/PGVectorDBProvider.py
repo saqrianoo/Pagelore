@@ -3,14 +3,20 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from pgvector import Vector
 from pgvector.psycopg import register_vector
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 
 
 class PGVectorDBProvider(VectorDBInterface):
     """PostgreSQL + pgvector. Each collection is a table named
-    ``<TABLE_PREFIX><collection_name>`` with columns (id, embedding, payload)."""
+    ``<TABLE_PREFIX><collection_name>`` with columns (id, embedding, payload)
+    plus one indexed TEXT column per filterable field.
+
+    Filtered searches use HNSW iterative scans (pgvector >= 0.8) so a
+    selective filter does not return fewer than ``limit`` rows; on older
+    pgvector a very selective filter can return fewer results.
+    """
 
     TABLE_PREFIX = "vectordb_"
     # pgvector's HNSW index supports up to 2000 dimensions for `vector`.
@@ -35,6 +41,14 @@ class PGVectorDBProvider(VectorDBInterface):
         self.client.execute("CREATE EXTENSION IF NOT EXISTS vector")
         register_vector(self.client)
 
+        # Keep scanning the HNSW graph until enough rows pass the filter.
+        try:
+            self.client.execute("SET hnsw.iterative_scan = strict_order")
+        except psycopg.Error:
+            self.logger.warning(
+                "pgvector < 0.8: filtered searches may return fewer than `limit` results."
+            )
+
     def disconnect(self):
         if self.client is not None:
             self.client.close()
@@ -42,6 +56,16 @@ class PGVectorDBProvider(VectorDBInterface):
 
     def _table(self, collection_name: str) -> sql.Identifier:
         return sql.Identifier(f"{self.TABLE_PREFIX}{collection_name}")
+
+    def _where(self, filters: Optional[Filters]):
+        """A ``WHERE ...`` clause (or empty SQL) and its params."""
+        normalized = self._normalize_filters(filters)
+        if not normalized:
+            return sql.SQL(""), []
+        clause = sql.SQL(" AND ").join(
+            sql.SQL("{} = ANY(%s)").format(sql.Identifier(field)) for field in normalized
+        )
+        return sql.SQL("WHERE ") + clause, list(normalized.values())
 
     def is_collection_existed(self, collection_name: str) -> bool:
         row = self.client.execute(
@@ -108,9 +132,21 @@ class PGVectorDBProvider(VectorDBInterface):
         with self.client.transaction():
             self.client.execute(
                 sql.SQL(
-                    "CREATE TABLE {} (id TEXT PRIMARY KEY, embedding vector({}) NOT NULL, payload JSONB)"
-                ).format(table, sql.Literal(int(embedding_size)))
+                    "CREATE TABLE {} (id TEXT PRIMARY KEY, embedding vector({}) NOT NULL, payload JSONB, {})"
+                ).format(
+                    table,
+                    sql.Literal(int(embedding_size)),
+                    sql.SQL(", ").join(
+                        sql.SQL("{} TEXT").format(sql.Identifier(field))
+                        for field in self.FILTERABLE_FIELDS
+                    ),
+                )
             )
+
+            for field in self.FILTERABLE_FIELDS:
+                self.client.execute(
+                    sql.SQL("CREATE INDEX ON {} ({})").format(table, sql.Identifier(field))
+                )
 
             if embedding_size <= self.MAX_INDEXED_DIMENSIONS:
                 self.client.execute(
@@ -145,17 +181,28 @@ class PGVectorDBProvider(VectorDBInterface):
             return False
 
         ids = self._resolve_record_ids(records, record_ids)
+        records = self._normalize_records(records)
+
+        fields = [sql.Identifier(f) for f in self.FILTERABLE_FIELDS]
         query = sql.SQL(
             """
-            INSERT INTO {} (id, embedding, payload) VALUES (%s, %s, %s)
+            INSERT INTO {table} (id, embedding, payload, {fields}) VALUES (%s, %s, %s, {placeholders})
             ON CONFLICT (id) DO UPDATE
-            SET embedding = EXCLUDED.embedding, payload = EXCLUDED.payload
+            SET embedding = EXCLUDED.embedding, payload = EXCLUDED.payload, {updates}
             """
-        ).format(self._table(collection_name))
+        ).format(
+            table=self._table(collection_name),
+            fields=sql.SQL(", ").join(fields),
+            placeholders=sql.SQL(", ").join(sql.Placeholder() for _ in fields),
+            updates=sql.SQL(", ").join(
+                sql.SQL("{f} = EXCLUDED.{f}").format(f=f) for f in fields
+            ),
+        )
 
         for i in range(0, len(records), batch_size):
             rows = [
-                (ids[x], Vector(list(vectors[x])), Jsonb(records[x]))
+                (ids[x], Vector(list(vectors[x])), Jsonb(records[x]),
+                 *self._filter_values(records[x]).values())
                 for x in range(i, min(i + batch_size, len(records)))
             ]
             try:
@@ -167,8 +214,34 @@ class PGVectorDBProvider(VectorDBInterface):
 
         return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        if record_ids:
+            self.client.execute(
+                sql.SQL("DELETE FROM {} WHERE id = ANY(%s)").format(self._table(collection_name)),
+                ([str(record_id) for record_id in record_ids],),
+            )
+        return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        self._require_filters(filters)
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        where, params = self._where(filters)
+        self.client.execute(
+            sql.SQL("DELETE FROM {} {}").format(self._table(collection_name), where),
+            params,
+        )
+        return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        where, where_params = self._where(filters)
+
         if not self.is_collection_existed(collection_name):
             self.logger.error(f"Collection {collection_name} does not exist.")
             return None
@@ -177,12 +250,13 @@ class PGVectorDBProvider(VectorDBInterface):
             self.logger.error("Empty query vector.")
             return None
 
+        query_vector = Vector(list(vector))
         rows = self.client.execute(
             sql.SQL(
-                "SELECT id, embedding {op} %s AS distance, payload FROM {table} "
+                "SELECT id, embedding {op} %s AS distance, payload FROM {table} {where} "
                 "ORDER BY embedding {op} %s LIMIT %s"
-            ).format(op=sql.SQL(self.operator), table=self._table(collection_name)),
-            (Vector(list(vector)), Vector(list(vector)), limit),
+            ).format(op=sql.SQL(self.operator), table=self._table(collection_name), where=where),
+            (query_vector, *where_params, query_vector, limit),
         ).fetchall()
 
         # pgvector: <=> is cosine distance (1 - cos_sim), <#> is negative dot product.

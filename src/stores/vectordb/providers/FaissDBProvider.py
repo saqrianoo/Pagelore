@@ -1,6 +1,6 @@
 import faiss
 import numpy as np
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 import json
@@ -19,7 +19,8 @@ class FaissDBProvider(VectorDBInterface):
     L2-normalizing vectors before indexing and querying.
 
     Best for local development and small-to-medium datasets: metadata is held
-    in memory and rewritten on every insert, and it is single-process only.
+    in memory and rewritten on every write, filters scan every record's
+    payload, and it is single-process only.
     """
 
     INDEX_FILE = "index.faiss"
@@ -79,6 +80,33 @@ class FaissDBProvider(VectorDBInterface):
         if normalize:
             faiss.normalize_L2(arr)
         return arr
+
+    @staticmethod
+    def _matching_internal_ids(meta: dict, filters: dict) -> List[int]:
+        """Internal ids of the records whose payload matches the normalized filters."""
+        matching = []
+        for internal_id, record in meta["records"].items():
+            payload = record["payload"]
+            if all(
+                payload.get(field) is not None and str(payload[field]) in values
+                for field, values in filters.items()
+            ):
+                matching.append(int(internal_id))
+        return matching
+
+    def _remove(self, collection_name: str, index, meta: dict, internal_ids: List[int]):
+        if not internal_ids:
+            return
+        try:
+            index.remove_ids(np.asarray(internal_ids, dtype=np.int64))
+            for internal_id in internal_ids:
+                record = meta["records"].pop(str(internal_id))
+                meta["id_map"].pop(record["id"], None)
+            self._save(collection_name, index, meta)
+        except Exception:
+            # Drop the possibly half-updated in-memory copy; reload from disk next time.
+            self._cache.pop(collection_name, None)
+            raise
 
     # ------------------------- interface -------------------------
 
@@ -159,6 +187,7 @@ class FaissDBProvider(VectorDBInterface):
                 return False
 
             ids = self._resolve_record_ids(records, record_ids)
+            records = self._normalize_records(records)
             index, meta = self._load(collection_name)
             normalize = meta["distance_method"] == DistanceMethodEnums.COSINE.value
 
@@ -198,8 +227,36 @@ class FaissDBProvider(VectorDBInterface):
 
             return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        with self._lock:
+            if not self.is_collection_existed(collection_name):
+                return False
+
+            index, meta = self._load(collection_name)
+            internal_ids = {
+                meta["id_map"][str(record_id)]
+                for record_id in record_ids if str(record_id) in meta["id_map"]
+            }
+            self._remove(collection_name, index, meta, sorted(internal_ids))
+            return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        filters = self._require_filters(filters)
+
+        with self._lock:
+            if not self.is_collection_existed(collection_name):
+                return False
+
+            index, meta = self._load(collection_name)
+            self._remove(collection_name, index, meta,
+                         self._matching_internal_ids(meta, filters))
+            return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        filters = self._normalize_filters(filters)
+
         with self._lock:
             if not self.is_collection_existed(collection_name):
                 self.logger.error(f"Collection {collection_name} does not exist.")
@@ -213,8 +270,19 @@ class FaissDBProvider(VectorDBInterface):
             if index.ntotal == 0:
                 return []
 
+            params = None
+            if filters:
+                matching = self._matching_internal_ids(meta, filters)
+                if not matching:
+                    return []
+                # Search only the matching records, so filtering never shrinks the top-k.
+                selector = faiss.IDSelectorBatch(np.asarray(matching, dtype=np.int64))
+                params = faiss.SearchParameters(sel=selector)
+
             normalize = meta["distance_method"] == DistanceMethodEnums.COSINE.value
-            scores, internal_ids = index.search(self._prepare(vector, normalize), limit)
+            scores, internal_ids = index.search(
+                self._prepare(vector, normalize), limit, params=params
+            )
 
             results = []
             for score, internal_id in zip(scores[0], internal_ids[0]):

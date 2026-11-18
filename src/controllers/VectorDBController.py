@@ -3,7 +3,7 @@ from typing import List, Optional
 from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
-from stores.vectordb.VectorDBInterface import VectorDBInterface
+from stores.vectordb.VectorDBInterface import Filters, VectorDBInterface
 
 
 class VectorDBController(BaseController):
@@ -76,10 +76,31 @@ class VectorDBController(BaseController):
             batch_size=batch_size,
         )
 
+    async def delete_records(self, collection_name: str,
+                                   record_ids: Optional[list] = None,
+                                   filters: Optional[Filters] = None) -> bool:
+        """Delete by ids or by filters (exactly one). Returns False if the
+        collection does not exist."""
+        if (record_ids is None) == (not filters):
+            raise ValueError("Give exactly one of record_ids or filters.")
+
+        if record_ids is not None:
+            return await run_in_threadpool(
+                self.vectordb_client.delete_by_ids,
+                collection_name=collection_name,
+                record_ids=[str(record_id) for record_id in record_ids],
+            )
+        return await run_in_threadpool(
+            self.vectordb_client.delete_by_filter,
+            collection_name=collection_name,
+            filters=filters,
+        )
+
     async def search(self, collection_name: str, vector: list,
-                           limit: int = 5) -> Optional[List[dict]]:
-        """Return ``[{"id", "score", "payload"}]`` best match first, or None if
-        the collection does not exist."""
+                           limit: int = 5,
+                           filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        """Return ``[{"id", "score", "payload"}]`` best match first among the
+        records matching ``filters``, or None if the collection does not exist."""
         if limit <= 0:
             raise ValueError("limit must be a positive integer.")
 
@@ -88,4 +109,5 @@ class VectorDBController(BaseController):
             collection_name=collection_name,
             vector=vector,
             limit=limit,
+            filters=filters,
         )

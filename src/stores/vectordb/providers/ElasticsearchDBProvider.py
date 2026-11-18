@@ -1,5 +1,5 @@
 from elasticsearch import Elasticsearch, helpers
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 
@@ -7,8 +7,11 @@ from typing import List, Optional
 class ElasticsearchDBProvider(VectorDBInterface):
     """Elasticsearch (8.x / 9.x) using ``dense_vector`` fields and kNN search.
 
-    Index names must be lowercase, so collection names are lowercased.
+    Index names must be lowercase, so collection names are lowercased. The
+    filterable fields are top-level ``keyword`` fields next to the payload.
     """
+
+    DELETE_BATCH_SIZE = 1000
 
     def __init__(self, distance_method: str, url: str, api_key: Optional[str] = None):
         super().__init__(distance_method)
@@ -48,6 +51,22 @@ class ElasticsearchDBProvider(VectorDBInterface):
         if es_score < 1.0:
             return 1.0 - 1.0 / es_score          # dot < 0: _score = 1 / (1 - dot)
         return es_score - 1.0                    # dot >= 0: _score = dot + 1
+
+    def _query(self, filters: Optional[Filters]) -> Optional[dict]:
+        terms = [
+            {"terms": {field: values}}
+            for field, values in self._normalize_filters(filters).items()
+        ]
+        return {"bool": {"filter": terms}} if terms else None
+
+    def _delete_by_query(self, collection_name: str, query: dict):
+        # refresh=True: the deletes are visible to searches right after returning.
+        self.client.delete_by_query(
+            index=self._index_name(collection_name),
+            query=query,
+            refresh=True,
+            conflicts="proceed",
+        )
 
     def is_collection_existed(self, collection_name: str) -> bool:
         return bool(self.client.indices.exists(index=self._index_name(collection_name)))
@@ -96,6 +115,7 @@ class ElasticsearchDBProvider(VectorDBInterface):
                     },
                     # Stored as-is, not indexed: any payload shape is accepted.
                     "payload": {"type": "object", "enabled": False},
+                    **{field: {"type": "keyword"} for field in self.FILTERABLE_FIELDS},
                 }
             },
         )
@@ -120,6 +140,7 @@ class ElasticsearchDBProvider(VectorDBInterface):
             return False
 
         ids = self._resolve_record_ids(records, record_ids)
+        records = self._normalize_records(records)
         index = self._index_name(collection_name)
 
         actions = (
@@ -127,7 +148,11 @@ class ElasticsearchDBProvider(VectorDBInterface):
                 "_op_type": "index",
                 "_index": index,
                 "_id": ids[x],
-                "_source": {"vector": list(vectors[x]), "payload": records[x]},
+                "_source": {
+                    "vector": list(vectors[x]),
+                    "payload": records[x],
+                    **{f: v for f, v in self._filter_values(records[x]).items() if v is not None},
+                },
             }
             for x in range(len(records))
         )
@@ -141,8 +166,27 @@ class ElasticsearchDBProvider(VectorDBInterface):
 
         return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        for batch in self._batches([str(i) for i in record_ids], self.DELETE_BATCH_SIZE):
+            self._delete_by_query(collection_name, {"ids": {"values": batch}})
+        return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        self._require_filters(filters)
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        self._delete_by_query(collection_name, self._query(filters))
+        return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        query_filter = self._query(filters)
+
         if not self.is_collection_existed(collection_name):
             self.logger.error(f"Collection {collection_name} does not exist.")
             return None
@@ -151,14 +195,19 @@ class ElasticsearchDBProvider(VectorDBInterface):
             self.logger.error("Empty query vector.")
             return None
 
+        knn = {
+            "field": "vector",
+            "query_vector": list(vector),
+            "k": limit,
+            "num_candidates": max(100, limit * 10),
+        }
+        if query_filter:
+            # Applied during the kNN search (not after), so it never shrinks the top-k.
+            knn["filter"] = query_filter
+
         res = self.client.search(
             index=self._index_name(collection_name),
-            knn={
-                "field": "vector",
-                "query_vector": list(vector),
-                "k": limit,
-                "num_candidates": max(100, limit * 10),
-            },
+            knn=knn,
             source=["payload"],
             size=limit,
         )

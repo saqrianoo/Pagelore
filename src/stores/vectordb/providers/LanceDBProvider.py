@@ -1,6 +1,6 @@
 import lancedb
 import pyarrow as pa
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 import json
@@ -8,7 +8,11 @@ import json
 
 class LanceDBProvider(VectorDBInterface):
     """LanceDB: embedded on-disk (``uri`` is a folder path) or LanceDB Cloud
-    (``uri`` = ``db://...`` + ``api_key``). Payloads are stored as JSON strings."""
+    (``uri`` = ``db://...`` + ``api_key``). Payloads are stored as JSON strings;
+    the filterable fields are stored next to them as nullable string columns."""
+
+    # Keeps generated ``id IN (...)`` delete expressions to a reasonable size.
+    DELETE_BATCH_SIZE = 1000
 
     def __init__(self, distance_method: str, uri: str, api_key: Optional[str] = None):
         super().__init__(distance_method)
@@ -33,6 +37,18 @@ class LanceDBProvider(VectorDBInterface):
 
     def disconnect(self):
         self.client = None
+
+    @staticmethod
+    def _in_clause(column: str, values: List[str]) -> str:
+        quoted = ", ".join("'" + str(v).replace("'", "''") + "'" for v in values)
+        return f"{column} IN ({quoted})"
+
+    def _where(self, filters: Optional[Filters]) -> Optional[str]:
+        clauses = [
+            self._in_clause(field, values)
+            for field, values in self._normalize_filters(filters).items()
+        ]
+        return " AND ".join(clauses) if clauses else None
 
     def is_collection_existed(self, collection_name: str) -> bool:
         return collection_name in self.list_all_collections()
@@ -79,6 +95,7 @@ class LanceDBProvider(VectorDBInterface):
             pa.field("id", pa.string(), nullable=False),
             pa.field("vector", pa.list_(pa.float32(), int(embedding_size))),
             pa.field("payload", pa.string()),
+            *[pa.field(field, pa.string(), nullable=True) for field in self.FILTERABLE_FIELDS],
         ])
         self.client.create_table(collection_name, schema=schema)
         return True
@@ -102,6 +119,7 @@ class LanceDBProvider(VectorDBInterface):
             return False
 
         ids = self._resolve_record_ids(records, record_ids)
+        records = self._normalize_records(records)
         table = self.client.open_table(collection_name)
 
         for i in range(0, len(records), batch_size):
@@ -110,6 +128,7 @@ class LanceDBProvider(VectorDBInterface):
                     "id": ids[x],
                     "vector": [float(v) for v in vectors[x]],
                     "payload": json.dumps(records[x], default=str, ensure_ascii=False),
+                    **self._filter_values(records[x]),
                 }
                 for x in range(i, min(i + batch_size, len(records)))
             ]
@@ -126,8 +145,28 @@ class LanceDBProvider(VectorDBInterface):
 
         return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        table = self.client.open_table(collection_name)
+        for batch in self._batches([str(i) for i in record_ids], self.DELETE_BATCH_SIZE):
+            table.delete(self._in_clause("id", batch))
+        return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        self._require_filters(filters)
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        self.client.open_table(collection_name).delete(self._where(filters))
+        return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        where = self._where(filters)
+
         if not self.is_collection_existed(collection_name):
             self.logger.error(f"Collection {collection_name} does not exist.")
             return None
@@ -136,14 +175,17 @@ class LanceDBProvider(VectorDBInterface):
             self.logger.error("Empty query vector.")
             return None
 
-        rows = (
+        query = (
             self.client.open_table(collection_name)
             .search([float(v) for v in vector])
             .distance_type(self.lance_distance)
             .select(["id", "payload"])
             .limit(limit)
-            .to_list()
         )
+        if where:
+            # Pre-filter: search only the matching rows, so the top-k never shrinks.
+            query = query.where(where, prefilter=True)
+        rows = query.to_list()
 
         # LanceDB returns distances: cosine = 1 - cos_sim, dot = 1 - dot.
         return [

@@ -11,6 +11,7 @@ from .schemas.vectordb import (
     CollectionListResponse,
     CreateCollectionRequest,
     CreateCollectionResponse,
+    DeleteRecordsRequest,
     InsertRecordsRequest,
     InsertRecordsResponse,
     SearchRequest,
@@ -137,8 +138,11 @@ async def search(collection_name: CollectionPath,
             collection_name=collection_name,
             vector=request.vector,
             limit=request.limit,
+            filters=request.filters.to_filters() if request.filters else None,
         )
     except Exception as e:
+        # Filters are already validated by RecordFilters (422), so anything
+        # here comes from the vector DB, e.g. a vector of the wrong size.
         logger.error(f"Search in '{collection_name}' failed: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -150,3 +154,36 @@ async def search(collection_name: CollectionPath,
         raise _not_found(collection_name)
 
     return {"results": results}
+
+
+@vectordb_router.post(
+    "/collections/{collection_name}/records/delete",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        400: {"description": "Invalid ids or filters."},
+        404: {"description": "Collection not found."},
+        500: {"description": "The vector DB rejected the delete."},
+    },
+)
+async def delete_records(collection_name: CollectionPath,
+                         request: DeleteRecordsRequest, controller: Controller):
+    """Delete records by id or by filters. Unknown ids and filters that match
+    nothing are not errors."""
+    try:
+        deleted = await controller.delete_records(
+            collection_name=collection_name,
+            record_ids=request.ids,
+            filters=request.filters.to_filters() if request.filters else None,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error(f"Delete in '{collection_name}' failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete records.",
+        )
+
+    if not deleted:
+        raise _not_found(collection_name)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

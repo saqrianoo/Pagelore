@@ -1,5 +1,5 @@
 from pinecone import Pinecone, ServerlessSpec
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 import json
@@ -12,10 +12,12 @@ class PineconeDBProvider(VectorDBInterface):
     Index names may only contain lowercase letters, digits and '-', so
     collection names are normalized (``My_Docs`` -> ``my-docs``). The payload
     is stored as a JSON string in metadata (Pinecone caps metadata at 40KB
-    per record).
+    per record); the filterable fields are stored as their own metadata keys.
     """
 
     PAYLOAD_KEY = "payload"
+    # Pinecone accepts at most 1000 ids per delete call.
+    DELETE_BATCH_SIZE = 1000
 
     def __init__(self, distance_method: str, api_key: str,
                        cloud: str = "aws", region: str = "us-east-1"):
@@ -46,6 +48,11 @@ class PineconeDBProvider(VectorDBInterface):
 
     def _index(self, collection_name: str):
         return self.client.Index(name=self._index_name(collection_name))
+
+    def _filter(self, filters: Optional[Filters]) -> Optional[dict]:
+        # Top-level keys are ANDed by Pinecone.
+        normalized = self._normalize_filters(filters)
+        return {field: {"$in": values} for field, values in normalized.items()} or None
 
     def is_collection_existed(self, collection_name: str) -> bool:
         return self.client.has_index(self._index_name(collection_name))
@@ -109,6 +116,7 @@ class PineconeDBProvider(VectorDBInterface):
             return False
 
         ids = self._resolve_record_ids(records, record_ids)
+        records = self._normalize_records(records)
         index = self._index(collection_name)
 
         for i in range(0, len(records), batch_size):
@@ -117,7 +125,8 @@ class PineconeDBProvider(VectorDBInterface):
                     "id": ids[x],
                     "values": list(vectors[x]),
                     "metadata": {
-                        self.PAYLOAD_KEY: json.dumps(records[x], default=str, ensure_ascii=False)
+                        **{f: v for f, v in self._filter_values(records[x]).items() if v is not None},
+                        self.PAYLOAD_KEY: json.dumps(records[x], default=str, ensure_ascii=False),
                     },
                 }
                 for x in range(i, min(i + batch_size, len(records)))
@@ -130,8 +139,28 @@ class PineconeDBProvider(VectorDBInterface):
 
         return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        index = self._index(collection_name)
+        for batch in self._batches([str(i) for i in record_ids], self.DELETE_BATCH_SIZE):
+            index.delete(ids=batch)
+        return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        self._require_filters(filters)
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        self._index(collection_name).delete(filter=self._filter(filters))
+        return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        query_filter = self._filter(filters)
+
         if not self.is_collection_existed(collection_name):
             self.logger.error(f"Collection {collection_name} does not exist.")
             return None
@@ -143,6 +172,7 @@ class PineconeDBProvider(VectorDBInterface):
         res = self._index(collection_name).query(
             vector=list(vector),
             top_k=limit,
+            filter=query_filter,
             include_metadata=True,
         )
 

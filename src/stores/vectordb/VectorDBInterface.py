@@ -1,9 +1,13 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Union
 import logging
 import uuid
 
 from .VectorDBEnums import DistanceMethodEnums
+
+# {"project_id": "p1", "document_id": ["d1", "d2"]}: fields are ANDed, a list
+# matches any of its values.
+Filters = Dict[str, Union[str, int, Sequence[Union[str, int]]]]
 
 
 class VectorDBInterface(ABC):
@@ -13,10 +17,21 @@ class VectorDBInterface(ABC):
     - Record ids are handled as strings (``"42"``, a UUID, ...). Providers
       that need another id type convert internally.
     - ``payload`` is an arbitrary JSON-serializable dict.
+    - The ``FILTERABLE_FIELDS`` of a payload (``project_id``, ``document_id``)
+      are also stored in their own indexed field, so searches and deletes can
+      filter on them. They are stored and returned as strings. Every other
+      payload key is stored as-is and is not filterable.
     - ``search_by_vector`` returns a list of ``{"id", "score", "payload"}``
       dicts, best match first, where a higher ``score`` means more similar
       (cosine similarity or dot product, depending on the distance method).
+
+    Adding a field to ``FILTERABLE_FIELDS`` changes the stored schema:
+    existing collections must be recreated and re-indexed.
     """
+
+    FILTERABLE_FIELDS = ("project_id", "document_id")
+    # Longest value accepted for a filterable field (Milvus needs a max length).
+    MAX_FILTER_VALUE_LENGTH = 512
 
     def __init__(self, distance_method: str):
         try:
@@ -71,15 +86,88 @@ class VectorDBInterface(ABC):
                           vectors: list, record_ids: Optional[list] = None,
                           batch_size: int = 50) -> bool:
         """Upsert records. Ids come from ``record_ids``, else each record's
-        ``chunk_id``, else a random UUID."""
+        ``chunk_id``, else a random UUID. Each record's ``FILTERABLE_FIELDS``
+        are indexed for filtering."""
         pass
 
     @abstractmethod
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        """Return the ``limit`` best matches among the records that match
+        ``filters`` (all records when None), or None if the collection is missing."""
+        pass
+
+    @abstractmethod
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        """Delete records by id; unknown ids are ignored. Returns False if the
+        collection does not exist."""
+        pass
+
+    @abstractmethod
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        """Delete every record that matches ``filters``, which must not be
+        empty (use ``delete_collection`` to drop everything). Returns False if
+        the collection does not exist."""
         pass
 
     # ------------------------- shared helpers -------------------------
+
+    @classmethod
+    def _normalize_filters(cls, filters: Optional[Filters]) -> Dict[str, List[str]]:
+        """Validate filters and return ``{field: [values as str]}``.
+        Fields whose value is None are ignored."""
+        normalized = {}
+        for field, value in (filters or {}).items():
+            if field not in cls.FILTERABLE_FIELDS:
+                raise ValueError(
+                    f"Can not filter on '{field}'. Filterable fields: {list(cls.FILTERABLE_FIELDS)}"
+                )
+            if value is None:
+                continue
+
+            values = [value] if isinstance(value, (str, int)) else list(value)
+            values = list(dict.fromkeys(str(v) for v in values))  # dedupe, keep order
+            if not values:
+                raise ValueError(f"Filter '{field}' needs at least one value.")
+            normalized[field] = values
+        return normalized
+
+    @classmethod
+    def _require_filters(cls, filters: Optional[Filters]) -> Dict[str, List[str]]:
+        normalized = cls._normalize_filters(filters)
+        if not normalized:
+            raise ValueError("delete_by_filter needs at least one filter.")
+        return normalized
+
+    @classmethod
+    def _normalize_records(cls, records: List[dict]) -> List[dict]:
+        """Copy the records with their filterable fields converted to strings."""
+        normalized = []
+        for record in records:
+            record = dict(record)
+            for field in cls.FILTERABLE_FIELDS:
+                value = record.get(field)
+                if value is None:
+                    continue
+                value = str(value)
+                if len(value) > cls.MAX_FILTER_VALUE_LENGTH:
+                    raise ValueError(
+                        f"'{field}' is longer than {cls.MAX_FILTER_VALUE_LENGTH} characters."
+                    )
+                record[field] = value
+            normalized.append(record)
+        return normalized
+
+    @classmethod
+    def _filter_values(cls, record: dict) -> Dict[str, Optional[str]]:
+        """The filterable fields of a normalized record (None when absent)."""
+        return {field: record.get(field) for field in cls.FILTERABLE_FIELDS}
+
+    @staticmethod
+    def _batches(items: list, size: int):
+        for i in range(0, len(items), size):
+            yield items[i:i + size]
 
     @staticmethod
     def _new_record_id() -> str:

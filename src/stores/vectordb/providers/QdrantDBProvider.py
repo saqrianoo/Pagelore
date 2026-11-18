@@ -1,5 +1,5 @@
 from qdrant_client import models, QdrantClient
-from ..VectorDBInterface import VectorDBInterface
+from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
 
@@ -53,6 +53,13 @@ class QdrantDBProvider(VectorDBInterface):
             return int(record_id)
         return VectorDBInterface._to_uuid(record_id)
 
+    def _qdrant_filter(self, filters: Optional[Filters]) -> Optional[models.Filter]:
+        conditions = [
+            models.FieldCondition(key=field, match=models.MatchAny(any=values))
+            for field, values in self._normalize_filters(filters).items()
+        ]
+        return models.Filter(must=conditions) if conditions else None
+
     def is_collection_existed(self, collection_name: str) -> bool:
         return self.client.collection_exists(collection_name=collection_name)
 
@@ -91,6 +98,15 @@ class QdrantDBProvider(VectorDBInterface):
                 distance=self.qdrant_distance,
             ),
         )
+
+        # Local mode filters without indexes (and warns if asked to create one).
+        if self.url:
+            for field in self.FILTERABLE_FIELDS:
+                self.client.create_payload_index(
+                    collection_name=collection_name,
+                    field_name=field,
+                    field_schema=models.PayloadSchemaType.KEYWORD,
+                )
         return True
 
     def insert_one(self, collection_name: str, payload: dict, vector: list,
@@ -112,6 +128,8 @@ class QdrantDBProvider(VectorDBInterface):
             return False
 
         ids = self._resolve_record_ids(records, record_ids)
+        # Filterable fields are filtered on directly in the payload.
+        records = self._normalize_records(records)
 
         for i in range(0, len(records), batch_size):
             points = [
@@ -131,8 +149,35 @@ class QdrantDBProvider(VectorDBInterface):
 
         return True
 
+    def delete_by_ids(self, collection_name: str, record_ids: List[str]) -> bool:
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        if record_ids:
+            self.client.delete(
+                collection_name=collection_name,
+                points_selector=models.PointIdsList(
+                    points=[self._point_id(record_id) for record_id in record_ids]
+                ),
+            )
+        return True
+
+    def delete_by_filter(self, collection_name: str, filters: Filters) -> bool:
+        self._require_filters(filters)
+        if not self.is_collection_existed(collection_name):
+            return False
+
+        self.client.delete(
+            collection_name=collection_name,
+            points_selector=models.FilterSelector(filter=self._qdrant_filter(filters)),
+        )
+        return True
+
     def search_by_vector(self, collection_name: str, vector: list,
-                               limit: int = 5) -> Optional[List[dict]]:
+                               limit: int = 5,
+                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+        query_filter = self._qdrant_filter(filters)
+
         if not self.is_collection_existed(collection_name):
             self.logger.error(f"Collection {collection_name} does not exist.")
             return None
@@ -144,6 +189,7 @@ class QdrantDBProvider(VectorDBInterface):
         results = self.client.query_points(
             collection_name=collection_name,
             query=vector,
+            query_filter=query_filter,
             limit=limit,
             with_payload=True,
         )
