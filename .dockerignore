@@ -1,0 +1,14 @@
+.git
+.venv
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*
+!**/.env.example
+src/assets/database
+# local Alembic config (holds the DB password)
+src/models/db_schemes/*/alembic.ini
+docker/env
+.ruff_cache
+.pytest_cache
+.mypy_cache

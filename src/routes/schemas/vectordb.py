@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -9,6 +10,7 @@ COLLECTION_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,43}[A-Za-z0-9]$"
 CollectionName = Annotated[str, StringConstraints(pattern=COLLECTION_NAME_PATTERN)]
 Vector = Annotated[List[float], Field(min_length=1)]
 RecordId = Union[str, int]
+Text = Annotated[str, StringConstraints(min_length=1, max_length=100_000)]
 
 FilterValue = Union[Annotated[str, StringConstraints(min_length=1, max_length=512)], int]
 FilterValues = Union[FilterValue, Annotated[List[FilterValue], Field(min_length=1, max_length=1000)]]
@@ -16,10 +18,20 @@ FilterValues = Union[FilterValue, Annotated[List[FilterValue], Field(min_length=
 
 # ------------------------- requests -------------------------
 
+def _exactly_one(model: BaseModel, *fields: str):
+    if sum(getattr(model, f) is not None for f in fields) != 1:
+        raise ValueError(f"Give exactly one of {' or '.join(repr(f) for f in fields)}.")
+
+
 class CreateCollectionRequest(BaseModel):
     collection_name: CollectionName
-    embedding_size: int = Field(gt=0, description="Dimension of the vectors stored in it.")
     do_reset: bool = Field(False, description="Drop and recreate it if it already exists.")
+    embedding_size: Optional[int] = Field(
+        None, gt=0,
+        description="Leave empty to bind the collection to the configured embedding model "
+                    "(its dimension is used). Set it only for a collection of vectors computed "
+                    "outside the app: it then accepts raw vectors of this size, never text.",
+    )
 
 
 class RecordFilters(BaseModel):
@@ -40,7 +52,15 @@ class RecordItem(BaseModel):
         None, description="Record id. Defaults to payload['chunk_id'], else a random UUID."
     )
     payload: Dict[str, Any] = Field(default_factory=dict)
-    vector: Vector
+    text: Optional[Text] = Field(
+        None, description="Embedded with the collection's model and stored in payload['text']."
+    )
+    vector: Optional[Vector] = Field(None, description="A precomputed vector instead of text.")
+
+    @model_validator(mode="after")
+    def _text_or_vector(self):
+        _exactly_one(self, "text", "vector")
+        return self
 
 
 class InsertRecordsRequest(BaseModel):
@@ -49,11 +69,17 @@ class InsertRecordsRequest(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    vector: Vector
+    text: Optional[Text] = Field(None, description="Query embedded with the collection's model.")
+    vector: Optional[Vector] = Field(None, description="A precomputed query vector instead of text.")
     limit: int = Field(5, gt=0, le=100)
     filters: Optional[RecordFilters] = Field(
         None, description="Only search records that match these filters."
     )
+
+    @model_validator(mode="after")
+    def _text_or_vector(self):
+        _exactly_one(self, "text", "vector")
+        return self
 
 
 class DeleteRecordsRequest(BaseModel):
@@ -77,15 +103,32 @@ class CollectionListResponse(BaseModel):
     collections: List[str]
 
 
+class CollectionEmbedding(BaseModel):
+    """The embedding model a collection is bound to."""
+
+    embedding_provider: Optional[str]
+    embedding_model: Optional[str]
+    embedding_size: int
+    distance_method: str
+    external_vectors: bool = Field(
+        description="No model: the collection only accepts raw vectors."
+    )
+    created_at: Optional[datetime] = None
+
+
 class CollectionInfoResponse(BaseModel):
     name: str
     record_count: Optional[int] = None
     details: Dict[str, Any] = Field(default_factory=dict)
+    embedding: Optional[CollectionEmbedding] = Field(
+        None, description="Null if no model is recorded: recreate the collection to use it."
+    )
 
 
 class CreateCollectionResponse(BaseModel):
     collection_name: str
     created: bool
+    embedding: CollectionEmbedding
 
 
 class InsertRecordsResponse(BaseModel):

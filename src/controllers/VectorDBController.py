@@ -3,20 +3,70 @@ from typing import List, Optional
 from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
+from stores.embeddings.EmbeddingInterface import EmbeddingInterface
+from models import CollectionModel
+from models.db_schemes import Collection
 from stores.vectordb.VectorDBInterface import Filters, VectorDBInterface
 
 
-class VectorDBController(BaseController):
-    """Async facade over the shared vector DB client created in the app lifespan.
+class CollectionNotFoundError(LookupError):
+    def __init__(self, collection_name: str):
+        super().__init__(f"Collection '{collection_name}' does not exist.")
 
-    Provider clients are synchronous, so every call runs in Starlette's
+
+class UnregisteredCollectionError(Exception):
+    """The collection exists in the vector DB but no embedding model was
+    recorded for it (created before model binding, or outside the app)."""
+
+    def __init__(self, collection_name: str):
+        super().__init__(
+            f"No embedding model is recorded for collection '{collection_name}', so its "
+            "vectors can not be trusted to match the configured model. Recreate it "
+            "(do_reset) and re-index its documents."
+        )
+
+
+class EmbeddingModelMismatchError(Exception):
+    """The collection belongs to another model than the configured one."""
+
+    def __init__(self, entry: Collection, embedder: EmbeddingInterface):
+        super().__init__(
+            f"Collection '{entry.collection_name}' was created for "
+            f"{entry.embedding_provider} model '{entry.embedding_model}' "
+            f"({entry.embedding_size}-d), but the app is configured with "
+            f"{embedder.provider_name} model '{embedder.model_name}' "
+            f"({embedder.get_dimension()}-d). Searching it with another model's vectors "
+            "gives meaningless results: switch the EMBEDDING_* settings back, or "
+            "recreate the collection and re-index its documents."
+        )
+
+
+class VectorSizeMismatchError(ValueError):
+    pass
+
+
+class VectorDBController(BaseController):
+    """Async facade over the shared clients created in the app lifespan.
+
+    Every collection is bound to one embedding model: the model (provider,
+    name, vector size) is recorded in the metadata DB (CollectionModel) when the
+    collection is created and checked on every insert and search. A
+    collection created with an explicit ``embedding_size`` stores
+    "external vectors" computed outside the app: it only accepts raw
+    vectors of that size.
+
+    Provider clients are synchronous, so each operation runs in Starlette's
     threadpool instead of blocking the event loop. The controller holds no
     state of its own, so it is cheap to create per request.
     """
 
-    def __init__(self, vectordb_client: VectorDBInterface):
+    def __init__(self, vectordb_client: VectorDBInterface,
+                       embedding_client: EmbeddingInterface,
+                       collection_model: CollectionModel):
         super().__init__()
         self.vectordb_client = vectordb_client
+        self.embedding_client = embedding_client
+        self.collection_model = collection_model
 
     # ------------------------- collections -------------------------
 
@@ -29,51 +79,41 @@ class VectorDBController(BaseController):
         )
 
     async def get_collection_info(self, collection_name: str) -> Optional[dict]:
-        return await run_in_threadpool(
-            self.vectordb_client.get_collection_info, collection_name
-        )
+        """The vector DB's info plus the recorded ``embedding`` model (None if
+        unregistered), or None if the collection does not exist."""
+        return await run_in_threadpool(self._get_collection_info, collection_name)
 
-    async def create_collection(self, collection_name: str, embedding_size: int,
-                                      do_reset: bool = False) -> bool:
-        if embedding_size <= 0:
+    async def create_collection(self, collection_name: str, do_reset: bool = False,
+                                      embedding_size: Optional[int] = None
+                                      ) -> Optional[Collection]:
+        """Create a collection for the configured embedding model, or, with
+        ``embedding_size``, for external vectors of that size. Returns its
+        metadata record, or None if it already exists (and not ``do_reset``)."""
+        if embedding_size is not None and embedding_size <= 0:
             raise ValueError("embedding_size must be a positive integer.")
-
         return await run_in_threadpool(
-            self.vectordb_client.create_collection,
-            collection_name=collection_name,
-            embedding_size=embedding_size,
-            do_reset=do_reset,
+            self._create_collection, collection_name, do_reset, embedding_size
         )
 
     async def delete_collection(self, collection_name: str) -> bool:
-        return await run_in_threadpool(
-            self.vectordb_client.delete_collection, collection_name
-        )
+        return await run_in_threadpool(self._delete_collection, collection_name)
 
     # ------------------------- records -------------------------
 
-    async def insert_record(self, collection_name: str, payload: dict, vector: list,
-                                  record_id: Optional[str] = None) -> bool:
-        return await run_in_threadpool(
-            self.vectordb_client.insert_one,
-            collection_name=collection_name,
-            payload=payload,
-            vector=vector,
-            record_id=record_id,
-        )
-
     async def insert_records(self, collection_name: str, records: List[dict],
-                                   vectors: list, record_ids: Optional[list] = None,
+                                   texts: Optional[List[Optional[str]]] = None,
+                                   vectors: Optional[List[Optional[list]]] = None,
+                                   record_ids: Optional[list] = None,
                                    batch_size: int = 50) -> bool:
-        """Upsert records with their vectors. Ids come from ``record_ids``,
-        else each record's ``chunk_id``, else a random UUID."""
+        """Upsert records. Each record gets its vector from ``vectors[i]``, or
+        by embedding ``texts[i]`` with the collection's model (the text is
+        then stored in ``payload["text"]``). Ids come from ``record_ids``, else
+        each record's ``chunk_id``, else a random UUID.
+
+        Returns False if the vector DB rejected a batch."""
         return await run_in_threadpool(
-            self.vectordb_client.insert_many,
-            collection_name=collection_name,
-            records=records,
-            vectors=vectors,
-            record_ids=record_ids,
-            batch_size=batch_size,
+            self._insert_records, collection_name, records, texts, vectors,
+            record_ids, batch_size,
         )
 
     async def delete_records(self, collection_name: str,
@@ -96,18 +136,145 @@ class VectorDBController(BaseController):
             filters=filters,
         )
 
-    async def search(self, collection_name: str, vector: list,
-                           limit: int = 5,
-                           filters: Optional[Filters] = None) -> Optional[List[dict]]:
-        """Return ``[{"id", "score", "payload"}]`` best match first among the
-        records matching ``filters``, or None if the collection does not exist."""
+    async def search(self, collection_name: str, text: Optional[str] = None,
+                           vector: Optional[list] = None, limit: int = 5,
+                           filters: Optional[Filters] = None) -> List[dict]:
+        """Return ``[{"id", "score", "payload"}]``, best match first, among the
+        records matching ``filters``. The query is ``text`` (embedded with the
+        collection's model) or a raw ``vector`` (exactly one)."""
         if limit <= 0:
             raise ValueError("limit must be a positive integer.")
-
+        if (text is None) == (vector is None):
+            raise ValueError("Give exactly one of text or vector.")
         return await run_in_threadpool(
-            self.vectordb_client.search_by_vector,
-            collection_name=collection_name,
-            vector=vector,
-            limit=limit,
-            filters=filters,
+            self._search, collection_name, text, vector, limit, filters
         )
+
+    # ------------------------- sync implementation -------------------------
+
+    def _get_collection_info(self, collection_name: str) -> Optional[dict]:
+        info = self.vectordb_client.get_collection_info(collection_name)
+        if info is None:
+            return None
+        entry = self.collection_model.get_collection(collection_name)
+        return {**info, "embedding": entry.to_dict() if entry else None}
+
+    def _create_collection(self, collection_name: str, do_reset: bool,
+                                 embedding_size: Optional[int]) -> Optional[Collection]:
+        if embedding_size is None:
+            provider = self.embedding_client.provider_name
+            model = self.embedding_client.model_name
+            size = self.embedding_client.get_dimension()
+        else:
+            provider, model, size = None, None, embedding_size
+
+        created = self.vectordb_client.create_collection(
+            collection_name=collection_name, embedding_size=size, do_reset=do_reset,
+        )
+        if not created:
+            return None
+
+        try:
+            return self.collection_model.register_collection(
+                collection_name=collection_name,
+                embedding_provider=provider,
+                embedding_model=model,
+                embedding_size=size,
+                distance_method=self.vectordb_client.distance_method.value,
+            )
+        except Exception:
+            # A collection without its model record would be unusable; undo it.
+            self.vectordb_client.delete_collection(collection_name)
+            raise
+
+    def _delete_collection(self, collection_name: str) -> bool:
+        deleted = self.vectordb_client.delete_collection(collection_name)
+        # Also clears a record left behind by a collection dropped outside the app.
+        self.collection_model.delete_collection(collection_name)
+        return deleted
+
+    def _resolve(self, collection_name: str) -> Collection:
+        """The metadata record of an existing collection."""
+        entry = self.collection_model.get_collection(collection_name)
+        if not self.vectordb_client.is_collection_existed(collection_name):
+            if entry is not None:
+                self.collection_model.delete_collection(collection_name)
+            raise CollectionNotFoundError(collection_name)
+        if entry is None:
+            raise UnregisteredCollectionError(collection_name)
+        return entry
+
+    def _check_model(self, entry: Collection):
+        """Text can only be embedded for a collection of the configured model."""
+        if entry.external_vectors:
+            raise ValueError(
+                f"Collection '{entry.collection_name}' stores external "
+                f"{entry.embedding_size}-d vectors and has no embedding model: "
+                "send 'vector' instead of 'text'."
+            )
+        embedder = self.embedding_client
+        if (entry.embedding_provider, entry.embedding_model, entry.embedding_size) != (
+            embedder.provider_name, embedder.model_name, embedder.get_dimension()
+        ):
+            raise EmbeddingModelMismatchError(entry, embedder)
+
+    @staticmethod
+    def _check_vector_sizes(entry: Collection, vectors: List[list]):
+        for i, vector in enumerate(vectors):
+            if len(vector) != entry.embedding_size:
+                raise VectorSizeMismatchError(
+                    f"Vector {i} has {len(vector)} dimensions; collection "
+                    f"'{entry.collection_name}' stores {entry.embedding_size}-d vectors."
+                )
+
+    def _insert_records(self, collection_name: str, records: List[dict],
+                              texts: Optional[List[Optional[str]]],
+                              vectors: Optional[List[Optional[list]]],
+                              record_ids: Optional[list], batch_size: int) -> bool:
+        n = len(records)
+        texts = list(texts) if texts is not None else [None] * n
+        vectors = list(vectors) if vectors is not None else [None] * n
+        if len(texts) != n or len(vectors) != n:
+            raise ValueError("records, texts and vectors must have the same length.")
+        for i in range(n):
+            if (texts[i] is None) == (vectors[i] is None):
+                raise ValueError(f"Record {i}: give exactly one of text or vector.")
+
+        entry = self._resolve(collection_name)
+
+        text_indexes = [i for i in range(n) if texts[i] is not None]
+        if text_indexes:
+            self._check_model(entry)
+            embedded = self.embedding_client.embed_documents([texts[i] for i in text_indexes])
+            records = list(records)
+            for i, vector in zip(text_indexes, embedded):
+                vectors[i] = vector
+                records[i] = {**(records[i] or {}), "text": texts[i]}
+
+        self._check_vector_sizes(entry, vectors)
+
+        return self.vectordb_client.insert_many(
+            collection_name=collection_name,
+            records=records,
+            vectors=vectors,
+            record_ids=record_ids,
+            batch_size=batch_size,
+        )
+
+    def _search(self, collection_name: str, text: Optional[str], vector: Optional[list],
+                      limit: int, filters: Optional[Filters]) -> List[dict]:
+        # Reject bad filters before paying for an embedding request.
+        self.vectordb_client._normalize_filters(filters)
+
+        entry = self._resolve(collection_name)
+        if text is not None:
+            self._check_model(entry)
+            vector = self.embedding_client.embed_query(text)
+        self._check_vector_sizes(entry, [vector])
+
+        results = self.vectordb_client.search_by_vector(
+            collection_name=collection_name, vector=vector, limit=limit, filters=filters,
+        )
+        if results is None:  # dropped between the check and the search
+            raise CollectionNotFoundError(collection_name)
+        return results

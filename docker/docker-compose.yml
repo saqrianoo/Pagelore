@@ -1,0 +1,117 @@
+# Pagelore with its Postgres metadata DB, pgAdmin and a Qdrant server.
+#
+#   cp docker/env/.env.example.postgres docker/env/.env.postgres
+#   cp docker/env/.env.example.app docker/env/.env.app
+#   docker compose -f docker/docker-compose.yml up -d --build
+#
+# API: http://localhost:8000/docs   pgAdmin: http://localhost:8080
+# Only the databases, for running the app with uv (src/.env):
+#   docker compose -f docker/docker-compose.yml up -d postgres qdrant
+#
+# Build and host-port options come from the shell or docker/.env, e.g.
+#   PAGELORE_EXTRAS=fastembed,ollama  PYTHON_VERSION=3.13  POSTGRES_HOST_PORT=5433
+
+name: pagelore
+
+services:
+  # FastAPI Application
+  fastapi:
+    build:
+      context: ..
+      dockerfile: docker/pagelore/Dockerfile
+      args:
+        # Python of the image: 3.10 or newer
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+        # Optional dependencies (comma separated, or "all"): the clients of the
+        # vector DB and embedding provider set in env/.env.app
+        PAGELORE_EXTRAS: ${PAGELORE_EXTRAS:-sentence-transformers}
+    image: pagelore:latest
+    container_name: pagelore-fastapi
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - fastapi_data:/app/src/assets             # embedded vector DBs (FAISS, LanceDB, ...)
+      - model_cache:/home/pagelore/.cache        # Hugging Face / FastEmbed model downloads
+    extra_hosts:
+      # Ollama, LM Studio, ... running on the host: http://host.docker.internal:<port>
+      - "host.docker.internal:host-gateway"
+    networks:
+      - backend
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    env_file:
+      - ./env/.env.app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 180s  # first start downloads the embedding model
+
+  # PostgreSQL Database (with pgvector, so VECTOR_DB_BACKEND=PGVECTOR can use it too)
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18
+    container_name: pagelore-postgres
+    env_file:
+      - ./env/.env.postgres
+    volumes:
+      - pgdata:/var/lib/postgresql               # Postgres 18+ keeps data in a versioned subfolder
+      - ./db/initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Admin for PostgreSQL Management (server: host "postgres", port 5432)
+  pgadmin:
+    image: dpage/pgadmin4:9.8.0
+    container_name: pagelore-pgadmin
+    env_file:
+      - ./env/.env.postgres
+    ports:
+      - "127.0.0.1:${PGADMIN_HOST_PORT:-8080}:80"
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Qdrant (VectorDB)
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    container_name: pagelore-qdrant
+    ports:
+      - "127.0.0.1:${QDRANT_HOST_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_HOST_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      # The image has no curl/wget; bash's /dev/tcp checks the port is open.
+      test: ["CMD", "bash", "-c", ":> /dev/tcp/127.0.0.1/6333"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+    restart: always
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  pgdata:
+  pgadmin-data:
+  qdrant_data:
+  fastapi_data:
+  model_cache:

@@ -1,0 +1,43 @@
+## Run Alembic Migrations
+
+Run these from this folder (`src/models/db_schemes/pagelore`).
+
+### Configuration
+
+```bash
+cp alembic.ini.example alembic.ini
+```
+
+- Update the `alembic.ini` with your database credentials (`sqlalchemy.url`),
+  e.g. `postgresql+psycopg://admin:admin@localhost:5432/pagelore`
+- Or leave it empty to build it from the `POSTGRES_*` environment variables
+  (what the Docker image does)
+
+### (Optional) Create a new migration
+
+```bash
+alembic revision --autogenerate -m "Add ..."
+```
+
+### Upgrade the database
+
+```bash
+alembic upgrade head
+```
+
+
+### Several replicas (Kubernetes, `docker compose --scale`)
+
+Every app container runs `alembic upgrade head` before starting
+(`docker/pagelore/entrypoint.sh`). `alembic/env.py` holds a Postgres advisory
+lock for the whole upgrade, so replicas starting together migrate once: the
+first applies the migrations, the others wait and then find the DB at head.
+A failed migration is rolled back as a whole and the lock released.
+
+To migrate once per deploy instead (a Kubernetes Job or Helm pre-upgrade
+hook), run the same image with this command; it replaces the entrypoint:
+
+```yaml
+command: ["alembic", "-c", "alembic.ini.example", "upgrade", "head"]
+workingDir: /app/src/models/db_schemes/pagelore
+```

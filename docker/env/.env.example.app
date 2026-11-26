@@ -1,0 +1,33 @@
+# Environment of the fastapi container. Copy to docker/env/.env.app.
+# Every option is documented in src/.env.example; add any of them here.
+# Hosts are service names on the compose network, not localhost.
+
+# ========================= App Config =========================
+APP_NAME="pagelore"
+APP_VERSION="0.1.0"
+
+# ========================= Metadata DB Config =========================
+# Same credentials as docker/env/.env.postgres
+POSTGRES_USERNAME="admin"
+POSTGRES_PASSWORD="admin"
+POSTGRES_HOST="postgres"
+POSTGRES_PORT=5432
+POSTGRES_MAIN_DATABASE="pagelore"
+
+# ========================= Vector DB Config =========================
+# The compose Qdrant server. For PGVECTOR, reuse the Postgres above:
+#   VECTOR_DB_BACKEND="PGVECTOR"
+#   VECTOR_DB_URL="postgresql://admin:admin@postgres:5432/pagelore"
+VECTOR_DB_BACKEND="QDRANT"
+VECTOR_DB_URL="http://qdrant:6333"
+VECTOR_DB_DISTANCE_METHOD="cosine"
+
+# ========================= Embedding Config =========================
+# The provider's extra must be in the image (PAGELORE_EXTRAS, see docker-compose.yml).
+EMBEDDING_PROVIDER="SENTENCE_TRANSFORMERS"
+EMBEDDING_MODEL=
+EMBEDDING_API_KEY=
+# Servers on the host machine are reached through host.docker.internal:
+#   OLLAMA    EMBEDDING_URL="http://host.docker.internal:11434"
+#   LMSTUDIO  EMBEDDING_URL="http://host.docker.internal:1234/v1"
+EMBEDDING_URL=

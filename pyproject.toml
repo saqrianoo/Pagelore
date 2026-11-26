@@ -4,10 +4,23 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
 dependencies = [
+    "alembic>=1.20",
     "fastapi>=0.162.5",
+    "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.15.0",
     "qdrant-client>=1.20.0",
+    "sqlalchemy>=2.0",
     "uvicorn>=0.54.0",
 ]
 
@@ -16,7 +29,11 @@ pinecone = [
     "pinecone>=10.3.0",
 ]
 weaviate = [
-    "weaviate-client>=4.24.1",
+    # 4.24 caps grpcio below the first release with Python 3.15 wheels, and
+    # the lock shares one grpcio with qdrant-client; 4.25 lifts the cap but
+    # needs Python 3.11+.
+    "weaviate-client>=4.25.0 ; python_full_version >= '3.11'",
+    "weaviate-client>=4.24.1 ; python_full_version < '3.11'",
 ]
 milvus = [
     "pymilvus[milvus-lite]>=3.0.3",
@@ -40,3 +57,49 @@ chroma = [
     "chromadb>=1.5.9",
     "onnxruntime<1.24 ; python_full_version < '3.11'",
 ]
+sentence-transformers = [
+    "sentence-transformers>=6.3.0",
+    "torch>=2.6",  # listed so [tool.uv.sources] can pick its build (below)
+]
+fastembed = [
+    "fastembed>=0.9.1",
+]
+openai = [
+    "openai>=3.60.0",
+]
+cohere = [
+    "cohere>=7.3.2",
+]
+voyage = [
+    "voyageai>=0.6.0",
+]
+gemini = [
+    "google-genai>=2.33.0",
+]
+mistral = [
+    "mistralai>=3.9.0",
+]
+ollama = [
+    "ollama>=0.6.3",
+]
+huggingface = [
+    "numpy>=2.2.6",
+    "huggingface-hub>=1.33.0",
+]
+bedrock = [
+    "boto3>=1.44.12",
+]
+jina = [
+    "httpx>=0.28.1",
+]
+
+# Linux (and so the Docker image) gets the CPU build of torch: the default
+# PyPI build pulls ~3 GB of CUDA libraries. Embed on a GPU through a server
+# provider instead (Ollama, TEI, vLLM, ...).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

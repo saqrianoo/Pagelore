@@ -2,33 +2,92 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from utils.config import get_settings
-from contextlib import asynccontextmanager
-from routes import base_router, vectordb_router
+from contextlib import ExitStack, asynccontextmanager
+from routes import base_router, embeddings_router, vectordb_router
+from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
 from stores.vectordb.VectorDBProviderFactory import VectorDBProviderFactory
 import logging
 
 logger = logging.getLogger("uvicorn.error")
 
 
+def check_metadata_db(engine):
+    """Fail startup, with a readable message, if the metadata DB is
+    unreachable or its tables were not created yet."""
+    try:
+        with engine.connect() as connection:
+            migrated = inspect(connection).has_table("alembic_version")
+    except OperationalError as error:
+        raise ConnectionError(
+            f"Can not connect to the metadata DB at "
+            f"{engine.url.render_as_string(hide_password=True)}: {error.orig}. "
+            "Is Postgres running? (docker compose -f docker/docker-compose.yml up -d postgres)"
+        ) from None
+    if not migrated:
+        raise RuntimeError(
+            "The metadata DB has no tables yet: run `alembic upgrade head` in "
+            "src/models/db_schemes/pagelore (see its README)."
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
+    # Startup: one client of each kind for the whole app, shared by every
+    # request. Misconfiguration, an unreachable service or a missing model
+    # fails startup instead of the first request.
     settings = get_settings()
 
-    # One vector DB client for the whole app, shared by every request.
-    # Misconfiguration or an unreachable DB fails startup instead of the first request.
-    vectordb_factory = VectorDBProviderFactory(config=settings)
-    vectordb_client = vectordb_factory.create(provider=settings.VECTOR_DB_BACKEND)
-    vectordb_client.connect()
-    app.state.vectordb_client = vectordb_client
-    logger.info(f"Connected to vector DB: {settings.VECTOR_DB_BACKEND}")
+    # ExitStack disconnects whatever was connected, in reverse order, on
+    # shutdown or when a later step fails during startup.
+    with ExitStack() as stack:
+        # Metadata DB: one engine (connection pool) for the app; models open
+        # their sessions from db_client. Tables come from the Alembic
+        # migrations (models/db_schemes/pagelore/README).
+        postgres_conn = URL.create(
+            "postgresql+psycopg",
+            username=settings.POSTGRES_USERNAME,
+            password=settings.POSTGRES_PASSWORD,
+            host=settings.POSTGRES_HOST,
+            port=settings.POSTGRES_PORT,
+            database=settings.POSTGRES_MAIN_DATABASE,
+        )
+        # pre_ping replaces connections dropped by a Postgres restart.
+        db_engine = create_engine(postgres_conn, pool_pre_ping=True)
+        stack.callback(db_engine.dispose)
+        check_metadata_db(db_engine)
+        app.state.db_engine = db_engine
+        app.state.db_client = sessionmaker(db_engine, expire_on_commit=False)
+        logger.info(f"Connected to metadata DB: {postgres_conn.host}:"
+                    f"{postgres_conn.port}/{postgres_conn.database}")
 
-    try:
+        vectordb_client = VectorDBProviderFactory(config=settings).create(
+            provider=settings.VECTOR_DB_BACKEND
+        )
+        vectordb_client.connect()
+        stack.callback(vectordb_client.disconnect)
+        app.state.vectordb_client = vectordb_client
+        logger.info(f"Connected to vector DB: {settings.VECTOR_DB_BACKEND}")
+
+        embedding_client = EmbeddingProviderFactory(config=settings).create(
+            provider=settings.EMBEDDING_PROVIDER
+        )
+        embedding_client.connect()
+        stack.callback(embedding_client.disconnect)
+        # Loads the model / probes the API once, so the dimension is known up front.
+        embedding_client.get_dimension()
+        app.state.embedding_client = embedding_client
+        logger.info(
+            f"Embedding model: {embedding_client.provider_name} "
+            f"'{embedding_client.model_name}' ({embedding_client.get_dimension()}-d)"
+        )
+
         yield
-    finally:
-        # Shutdown
-        vectordb_client.disconnect() 
-        logger.info("Disconnected from vector DB")
+        # Shutdown: the ExitStack disconnects everything.
+    logger.info("Disconnected from the vector DB, embedding provider and metadata DB")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -43,6 +102,7 @@ app.add_middleware(
 
 app.include_router(base_router)
 app.include_router(vectordb_router)
+app.include_router(embeddings_router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
