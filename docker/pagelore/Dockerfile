@@ -37,14 +37,26 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---------- runtime ----------
 FROM python:${PYTHON_VERSION}-slim-trixie
 
+# Optional system programs (Debian package names, space separated) for the
+# file types that need one, e.g.
+#   tesseract-ocr tesseract-ocr-ara   OCR of images and scanned PDFs (+ the ocr extra)
+#   libreoffice-core                  legacy .doc / .xls / .ppt (large: ~400 MB)
+ARG SYSTEM_PACKAGES=""
+RUN if [ -n "$SYSTEM_PACKAGES" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends $SYSTEM_PACKAGES \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 RUN useradd --create-home --uid 1000 pagelore
 
 COPY --from=builder /app/.venv /app/.venv
 COPY src /app/src
 COPY --chmod=755 docker/pagelore/entrypoint.sh /app/entrypoint.sh
 
-# Embedded vector DBs and downloaded models live in volumes mounted here.
-RUN mkdir -p /app/src/assets/database /home/pagelore/.cache \
+# Embedded vector DBs, uploaded files and downloaded models live in volumes
+# mounted here.
+RUN mkdir -p /app/src/assets/database /app/src/assets/files /home/pagelore/.cache \
     && chown -R pagelore:pagelore /app/src/assets /home/pagelore/.cache
 
 ENV PATH="/app/.venv/bin:$PATH" \

@@ -1,2 +1,5 @@
 from .pagelore_base import SQLAlchemyBase
 from .collection import Collection
+from .project import Project
+from .document import Document
+from .data_chunk import DataChunk

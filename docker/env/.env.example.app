@@ -31,3 +31,15 @@ EMBEDDING_API_KEY=
 #   OLLAMA    EMBEDDING_URL="http://host.docker.internal:11434"
 #   LMSTUDIO  EMBEDDING_URL="http://host.docker.internal:1234/v1"
 EMBEDDING_URL=
+
+# ========================= Ingestion Config =========================
+# Defaults shown; see src/.env.example for every chunking option.
+FILE_MAX_SIZE_MB=100
+FILE_MAX_FILES_PER_REQUEST=50
+FILE_KEEP_ORIGINALS=true
+CHUNKING_STRATEGY="auto"
+CHUNK_SIZE=1000
+CHUNK_OVERLAP=200
+# OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;
+# legacy .doc/.xls/.ppt need LibreOffice (see docker/pagelore/Dockerfile).
+OCR_LANGUAGES="eng"

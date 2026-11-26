@@ -1,7 +1,8 @@
 from fastapi import Request
 
-from controllers import EmbeddingController, VectorDBController
-from models import CollectionModel
+from controllers import (DataController, EmbeddingController, ProcessController,
+                         ProjectController, VectorDBController)
+from models import ChunkModel, CollectionModel, DocumentModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.vectordb.VectorDBInterface import VectorDBInterface
 
@@ -22,6 +23,7 @@ def get_db_client(request: Request):
 
 
 # Controllers, for routes: ``controller: VectorDBController = Depends(get_vectordb_controller)``.
+# They hold no state of their own, so they are cheap to create per request.
 
 def get_vectordb_controller(request: Request) -> VectorDBController:
     return VectorDBController(
@@ -33,3 +35,28 @@ def get_vectordb_controller(request: Request) -> VectorDBController:
 
 def get_embedding_controller(request: Request) -> EmbeddingController:
     return EmbeddingController(embedding_client=get_embedding_client(request))
+
+
+def get_project_controller(request: Request) -> ProjectController:
+    return ProjectController(
+        project_model=ProjectModel.create_instance(db_client=get_db_client(request)),
+        vectordb_controller=get_vectordb_controller(request),
+    )
+
+
+def get_data_controller(request: Request) -> DataController:
+    return DataController(
+        document_model=DocumentModel.create_instance(db_client=get_db_client(request)),
+    )
+
+
+def get_process_controller(request: Request) -> ProcessController:
+    db_client = get_db_client(request)
+    document_model = DocumentModel.create_instance(db_client=db_client)
+    return ProcessController(
+        project_model=ProjectModel.create_instance(db_client=db_client),
+        document_model=document_model,
+        chunk_model=ChunkModel.create_instance(db_client=db_client),
+        vectordb_controller=get_vectordb_controller(request),
+        data_controller=DataController(document_model=document_model),
+    )

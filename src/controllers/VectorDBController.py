@@ -3,7 +3,7 @@ from typing import List, Optional
 from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
-from stores.embeddings.EmbeddingInterface import EmbeddingInterface
+from stores.embeddings.EmbeddingInterface import EmbeddingError, EmbeddingInterface
 from models import CollectionModel
 from models.db_schemes import Collection
 from stores.vectordb.VectorDBInterface import Filters, VectorDBInterface
@@ -104,16 +104,20 @@ class VectorDBController(BaseController):
                                    texts: Optional[List[Optional[str]]] = None,
                                    vectors: Optional[List[Optional[list]]] = None,
                                    record_ids: Optional[list] = None,
-                                   batch_size: int = 50) -> bool:
+                                   batch_size: int = 50,
+                                   embedding_texts: Optional[List[Optional[str]]] = None
+                                   ) -> bool:
         """Upsert records. Each record gets its vector from ``vectors[i]``, or
         by embedding ``texts[i]`` with the collection's model (the text is
-        then stored in ``payload["text"]``). Ids come from ``record_ids``, else
-        each record's ``chunk_id``, else a random UUID.
+        then stored in ``payload["text"]``). ``embedding_texts[i]``, when
+        given, is embedded instead of ``texts[i]`` (e.g. the text with a
+        context header) while ``texts[i]`` is still what is stored. Ids come
+        from ``record_ids``, else each record's ``chunk_id``, else a random UUID.
 
         Returns False if the vector DB rejected a batch."""
         return await run_in_threadpool(
             self._insert_records, collection_name, records, texts, vectors,
-            record_ids, batch_size,
+            record_ids, batch_size, embedding_texts,
         )
 
     async def delete_records(self, collection_name: str,
@@ -204,6 +208,18 @@ class VectorDBController(BaseController):
             raise UnregisteredCollectionError(collection_name)
         return entry
 
+    def _ensure_collection(self, collection_name: str) -> Collection:
+        """The record of a collection of the configured embedding model,
+        creating the collection if it does not exist."""
+        try:
+            entry = self._resolve(collection_name)
+        except CollectionNotFoundError:
+            entry = self._create_collection(collection_name, do_reset=False, embedding_size=None)
+            if entry is None:  # created concurrently
+                entry = self._resolve(collection_name)
+        self._check_model(entry)
+        return entry
+
     def _check_model(self, entry: Collection):
         """Text can only be embedded for a collection of the configured model."""
         if entry.external_vectors:
@@ -230,12 +246,15 @@ class VectorDBController(BaseController):
     def _insert_records(self, collection_name: str, records: List[dict],
                               texts: Optional[List[Optional[str]]],
                               vectors: Optional[List[Optional[list]]],
-                              record_ids: Optional[list], batch_size: int) -> bool:
+                              record_ids: Optional[list], batch_size: int,
+                              embedding_texts: Optional[List[Optional[str]]] = None) -> bool:
         n = len(records)
         texts = list(texts) if texts is not None else [None] * n
         vectors = list(vectors) if vectors is not None else [None] * n
         if len(texts) != n or len(vectors) != n:
             raise ValueError("records, texts and vectors must have the same length.")
+        if embedding_texts is not None and len(embedding_texts) != n:
+            raise ValueError("embedding_texts must have the same length as records.")
         for i in range(n):
             if (texts[i] is None) == (vectors[i] is None):
                 raise ValueError(f"Record {i}: give exactly one of text or vector.")
@@ -245,7 +264,14 @@ class VectorDBController(BaseController):
         text_indexes = [i for i in range(n) if texts[i] is not None]
         if text_indexes:
             self._check_model(entry)
-            embedded = self.embedding_client.embed_documents([texts[i] for i in text_indexes])
+            embedded = self.embedding_client.embed_documents([
+                embedding_texts[i] if embedding_texts is not None and embedding_texts[i]
+                else texts[i]
+                for i in text_indexes
+            ])
+            if len(embedded) != len(text_indexes):
+                raise EmbeddingError(f"The embedding provider returned {len(embedded)} vectors "
+                                 f"for {len(text_indexes)} texts.")
             records = list(records)
             for i, vector in zip(text_indexes, embedded):
                 vectors[i] = vector

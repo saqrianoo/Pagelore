@@ -16,12 +16,21 @@ classifiers = [
 ]
 dependencies = [
     "alembic>=1.20",
+    "beautifulsoup4>=4.13",
     "fastapi>=0.162.5",
+    "markdownify>=1.2.0",
+    "openpyxl>=3.1.5",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.15.0",
+    "pypdf>=6.0",
+    "python-docx>=1.2.0",
+    "python-multipart>=0.0.20",
+    "python-pptx>=1.0.2",
     "qdrant-client>=1.20.0",
     "sqlalchemy>=2.0",
+    "striprtf>=0.0.29",
     "uvicorn>=0.54.0",
+    "xlrd>=2.0.2",
 ]
 
 [project.optional-dependencies]
@@ -91,6 +100,31 @@ bedrock = [
 ]
 jina = [
     "httpx>=0.28.1",
+]
+# ----- optional file types (core formats need nothing extra) -----
+# Images and scanned PDFs; also needs the tesseract program.
+ocr = [
+    "pillow>=11.0",
+    "pypdfium2>=4.30",
+    "pytesseract>=0.3.13",
+]
+# Audio / video transcribed locally (TRANSCRIPTION_PROVIDER=LOCAL). Its
+# dependencies have no Python 3.15 wheels yet; use TRANSCRIPTION_PROVIDER=OPENAI there.
+audio = [
+    "faster-whisper>=1.2.1",
+]
+# Parquet, Feather and ORC files.
+parquet = [
+    "pyarrow>=19.0",
+]
+# Outlook .msg files. extract-msg is GPL-3.0 licensed (Pagelore is MIT).
+outlook = [
+    "extract-msg>=0.55",
+]
+# Token-based chunk sizes (CHUNK_LENGTH_UNIT=tokens, the token strategy);
+# downloads the encoding file on first use.
+tiktoken = [
+    "tiktoken>=0.9",
 ]
 
 # Linux (and so the Docker image) gets the CPU build of torch: the default

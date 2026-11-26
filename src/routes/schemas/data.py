@@ -1,0 +1,228 @@
+from datetime import datetime
+from typing import Annotated, Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from stores.chunking.ChunkerInterface import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE
+from .vectordb import COLLECTION_NAME_PATTERN
+
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
+                                               max_length=128)]
+Description = Annotated[str, StringConstraints(max_length=10_000)]
+
+Strategy = Literal["auto", "fixed", "token", "recursive", "sentence", "paragraph", "page",
+                   "markdown", "code", "semantic", "table", "json"]
+
+
+# ------------------------- chunking -------------------------
+
+class ChunkingOptions(BaseModel):
+    """Chunking options; unset ones fall back to the project's, then to the
+    CHUNKING_* / CHUNK_* settings. ``GET /api/v1/data/file-types`` lists the
+    strategies."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: Optional[Strategy] = Field(
+        None, description="auto picks by file type: markdown, code, table, json, page "
+                          "for slides, recursive otherwise.")
+    chunk_size: Optional[int] = Field(None, ge=MIN_CHUNK_SIZE, le=MAX_CHUNK_SIZE,
+                                      description="In length_unit.")
+    chunk_overlap: Optional[int] = Field(None, ge=0, description="Smaller than chunk_size.")
+    length_unit: Optional[Literal["chars", "tokens"]] = Field(
+        None, description="tokens counts with tiktoken (uv sync --extra tiktoken).")
+    token_encoding: Optional[str] = Field(None, max_length=64,
+                                          description="tiktoken encoding, e.g. cl100k_base, o200k_base.")
+    separators: Optional[List[Annotated[str, StringConstraints(max_length=200)]]] = Field(
+        None, min_length=1, max_length=50,
+        description="recursive: separators tried in order (\"\" splits anywhere).")
+    separators_regex: Optional[bool] = Field(None, description="The separators are regexes.")
+    language: Optional[str] = Field(
+        None, max_length=32,
+        description="code: python, javascript, typescript, go, rust, java, ... "
+                    "(default: from the file extension).")
+    rows_per_chunk: Optional[int] = Field(None, ge=1, le=100_000,
+                                          description="table: fixed rows per chunk "
+                                                      "(default: fill chunk_size).")
+    table_format: Optional[Literal["csv", "markdown", "key_value"]] = None
+    semantic_threshold_type: Optional[Literal["percentile", "standard_deviation",
+                                              "interquartile", "gradient"]] = None
+    semantic_threshold_amount: Optional[float] = Field(None, ge=0)
+    semantic_buffer_size: Optional[int] = Field(None, ge=0, le=10)
+    contextual_header: Optional[bool] = Field(
+        None, description="Embed each chunk with a header naming its file, title, page and "
+                          "section (the stored text stays clean).")
+
+    def to_options(self) -> Dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
+# ------------------------- projects -------------------------
+
+class CreateProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_name: ProjectName
+    description: Optional[Description] = None
+    collection_name: Optional[Annotated[str, StringConstraints(pattern=COLLECTION_NAME_PATTERN)]] = Field(
+        None, description="Vector DB collection; default pagelore_project_<id>. Projects "
+                          "naming the same collection share it.")
+    chunking: Optional[ChunkingOptions] = Field(
+        None, description="Default chunking for this project's uploads.")
+
+
+class UpdateProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_name: Optional[ProjectName] = None
+    description: Optional[Description] = None
+    chunking: Optional[ChunkingOptions] = Field(
+        None, description="Replaces the project's chunking options ({} resets them). "
+                          "Applies to new uploads and re-processing.")
+
+
+class ProjectResponse(BaseModel):
+    project_id: int
+    project_name: str
+    description: Optional[str] = None
+    collection_name: Optional[str] = None
+    chunking: Optional[Dict[str, Any]] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectListResponse(BaseModel):
+    projects: List[ProjectResponse]
+    total: int
+    page: int
+    page_size: int
+
+
+# ------------------------- documents -------------------------
+
+class DocumentResponse(BaseModel):
+    document_id: int
+    project_id: int
+    file_name: str
+    file_extension: Optional[str] = None
+    mime_type: Optional[str] = None
+    file_size: int
+    file_hash: str
+    loader: Optional[str] = None
+    status: str = Field(description="pending | processing | indexed | failed")
+    error: Optional[str] = None
+    content_type: Optional[str] = None
+    page_unit: Optional[str] = Field(None, description="What page numbers count: page, slide, "
+                                                       "sheet, table, chapter, message, cell, frame.")
+    document_metadata: Optional[Dict[str, Any]] = None
+    chunk_count: int
+    chunking: Optional[Dict[str, Any]] = Field(None, description="The options used, with "
+                                                                 "resolved_strategy.")
+    created_at: datetime
+    updated_at: datetime
+    sections: Optional[List[Dict[str, Any]]] = Field(
+        None, description="The extracted text, with each section's page / title / times "
+                          "(with_sections=true).")
+
+
+class DocumentListResponse(BaseModel):
+    documents: List[DocumentResponse]
+    total: int
+    page: int
+    page_size: int
+
+
+class UploadResult(BaseModel):
+    file_name: str
+    status: str = Field(description="indexed | created (not processed yet) | duplicate | "
+                                    "unsupported | rejected | failed")
+    file_size: Optional[int] = None
+    archive: Optional[str] = Field(None, description="The uploaded archive it came from.")
+    message: Optional[str] = None
+    document: Optional[DocumentResponse] = None
+
+
+class UploadResponse(BaseModel):
+    project_id: int
+    results: List[UploadResult]
+    counts: Dict[str, int]
+    processing: Literal["inline", "background", "none"]
+
+
+class ProcessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reload: bool = Field(False, description="Extract the text from the file again (needs the "
+                                            "kept original) instead of re-chunking the stored text.")
+    force: bool = Field(False, description="Process even if it is marked processing "
+                                           "(a crash left it stuck).")
+    background: bool = Field(False, description="Return at once; poll the document's status.")
+    chunking: Optional[ChunkingOptions] = None
+
+
+class PreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chunking: Optional[ChunkingOptions] = None
+    limit: int = Field(20, ge=1, le=500, description="Chunks returned.")
+
+
+# ------------------------- chunks -------------------------
+
+class ChunkResponse(BaseModel):
+    chunk_id: int
+    project_id: int
+    document_id: int
+    chunk_index: int
+    chunk_text: str
+    chunk_metadata: Optional[Dict[str, Any]] = Field(
+        None, description="page_start / page_end / page_unit, char_start / char_end, titles, "
+                          "headings, start_time / end_time, row_start / row_end, ...")
+    created_at: datetime
+
+
+class ChunkListResponse(BaseModel):
+    chunks: List[ChunkResponse]
+    total: int
+    page: int
+    page_size: int
+
+
+class PreviewChunk(BaseModel):
+    chunk_index: int
+    chunk_text: str
+    chunk_metadata: Dict[str, Any]
+
+
+class PreviewResponse(BaseModel):
+    chunking: Dict[str, Any]
+    chunk_count: int
+    chars: Dict[str, float] = Field(description="min / max / avg chunk length in characters.")
+    chunks: List[PreviewChunk]
+    document: Optional[Dict[str, Any]] = None
+
+
+# ------------------------- file types -------------------------
+
+class FileTypeInfo(BaseModel):
+    loader: str
+    description: str
+    extensions: List[str]
+    content_type: Optional[str] = None
+    page_unit: Optional[str] = None
+    available: bool
+    missing: List[str]
+    extra: Optional[str] = None
+
+
+class StrategyInfo(BaseModel):
+    strategy: str
+    description: str
+    needs_embeddings: bool
+
+
+class FileTypesResponse(BaseModel):
+    file_types: List[FileTypeInfo]
+    chunking_strategies: List[StrategyInfo]
+    chunking_defaults: Dict[str, Any]
+    limits: Dict[str, Any]

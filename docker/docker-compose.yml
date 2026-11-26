@@ -9,7 +9,8 @@
 #   docker compose -f docker/docker-compose.yml up -d postgres qdrant
 #
 # Build and host-port options come from the shell or docker/.env, e.g.
-#   PAGELORE_EXTRAS=fastembed,ollama  PYTHON_VERSION=3.13  POSTGRES_HOST_PORT=5433
+#   PAGELORE_EXTRAS=fastembed,ollama,ocr  SYSTEM_PACKAGES="tesseract-ocr"
+#   PYTHON_VERSION=3.13  POSTGRES_HOST_PORT=5433
 
 name: pagelore
 
@@ -25,12 +26,15 @@ services:
         # Optional dependencies (comma separated, or "all"): the clients of the
         # vector DB and embedding provider set in env/.env.app
         PAGELORE_EXTRAS: ${PAGELORE_EXTRAS:-sentence-transformers}
+        # Debian packages for OCR / legacy Office files, e.g.
+        # "tesseract-ocr libreoffice-core" (see docker/pagelore/Dockerfile)
+        SYSTEM_PACKAGES: ${SYSTEM_PACKAGES:-}
     image: pagelore:latest
     container_name: pagelore-fastapi
     ports:
       - "${APP_PORT:-8000}:8000"
     volumes:
-      - fastapi_data:/app/src/assets             # embedded vector DBs (FAISS, LanceDB, ...)
+      - fastapi_data:/app/src/assets             # uploaded files, embedded vector DBs (FAISS, LanceDB, ...)
       - model_cache:/home/pagelore/.cache        # Hugging Face / FastEmbed model downloads
     extra_hosts:
       # Ollama, LM Studio, ... running on the host: http://host.docker.internal:<port>

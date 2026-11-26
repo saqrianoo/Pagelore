@@ -3,7 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from utils.config import get_settings
 from contextlib import ExitStack, asynccontextmanager
-from routes import base_router, embeddings_router, vectordb_router
+from routes import (base_router, data_router, embeddings_router, projects_router,
+                    vectordb_router)
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import URL
@@ -103,6 +104,8 @@ app.add_middleware(
 app.include_router(base_router)
 app.include_router(vectordb_router)
 app.include_router(embeddings_router)
+app.include_router(projects_router)
+app.include_router(data_router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

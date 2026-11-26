@@ -57,6 +57,46 @@ class Settings(BaseSettings):
     POSTGRES_PORT: int = 5432
     POSTGRES_MAIN_DATABASE: str = "pagelore"
 
+    # ========================= Ingestion Config =========================
+    # Largest file accepted in an upload (each file of an archive too).
+    FILE_MAX_SIZE_MB: int = 100
+    # Files accepted in one upload request.
+    FILE_MAX_FILES_PER_REQUEST: int = 50
+    # Keep uploaded files (under src/assets/files/<project_id>/) so documents
+    # can be re-extracted later; re-chunking only needs the stored text.
+    FILE_KEEP_ORIGINALS: bool = True
+    # ZIP / TAR uploads: each file inside becomes a document, within these limits.
+    ARCHIVE_MAX_FILES: int = 1000
+    ARCHIVE_MAX_TOTAL_SIZE_MB: int = 1024
+
+    # Default chunking (a project, and each upload, can override every option).
+    # auto | fixed | token | recursive | sentence | paragraph | page | markdown |
+    # code | semantic | table | json  (auto picks by file type)
+    CHUNKING_STRATEGY: str = "auto"
+    CHUNK_SIZE: int = 1000
+    CHUNK_OVERLAP: int = 200
+    # chars | tokens (tokens counts with tiktoken, uv sync --extra tiktoken)
+    CHUNK_LENGTH_UNIT: str = "chars"
+    CHUNK_TOKEN_ENCODING: str = "cl100k_base"
+    # Embed each chunk with a <document_metadata> header (file, title, page,
+    # section); the stored chunk text stays clean.
+    CHUNK_CONTEXTUAL_HEADER: bool = False
+
+    # OCR of images and scanned PDF pages (uv sync --extra ocr, plus tesseract):
+    # tesseract language codes joined by '+', e.g. "eng+ara".
+    OCR_LANGUAGES: str = "eng"
+
+    # Audio / video transcription.
+    # LOCAL: faster-whisper (uv sync --extra audio); OPENAI: any
+    # OpenAI-compatible /audio/transcriptions endpoint.
+    TRANSCRIPTION_PROVIDER: str = "LOCAL"
+    # LOCAL: tiny | base | small | medium | large-v3 | turbo (downloaded on
+    # first use); OPENAI: whisper-1 by default.
+    TRANSCRIPTION_MODEL: Optional[str] = None
+    TRANSCRIPTION_URL: Optional[str] = None
+    TRANSCRIPTION_API_KEY: Optional[str] = None
+    TRANSCRIPTION_DEVICE: Optional[str] = None            # LOCAL: cpu | cuda | auto
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

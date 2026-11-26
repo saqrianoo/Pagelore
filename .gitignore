@@ -223,6 +223,7 @@ __marimo__/
 .streamlit/secrets.toml
 # Local vector DB data
 src/assets/database/
+src/assets/files/
 
 # Docker env files: only the .env.example.* templates are tracked
 !docker/env/
