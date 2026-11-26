@@ -1,6 +1,7 @@
 import logging
 import time
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 from starlette.concurrency import run_in_threadpool
 
@@ -10,6 +11,7 @@ from .ProjectController import ProjectNotFoundError
 from .VectorDBController import (EmbeddingModelMismatchError, UnregisteredCollectionError,
                                  VectorDBController)
 from models import ChunkModel, DocumentModel, ProjectModel
+from models.DocumentModel import is_current
 from models.db_schemes import Document, Project
 from models.enums import DocumentStatusEnum
 from stores.chunking.ChunkerFactory import ChunkerFactory, contextual_text
@@ -33,6 +35,62 @@ class DocumentBusyError(Exception):
 
 class ProcessingError(Exception):
     """Processing failed for a reason the user can act on (the message says why)."""
+
+
+class ReindexConflictError(Exception):
+    """Re-indexing would recreate a collection other projects store vectors in."""
+
+
+class IndexProblemEnums:
+    MISSING = "missing"                    # not in the configured vector DB
+    MODEL_MISMATCH = "model_mismatch"      # created for another embedding model
+    UNREGISTERED = "unregistered"          # no embedding model recorded for it
+    EXTERNAL_VECTORS = "external_vectors"  # stores raw vectors, has no model
+
+    # Fixed by recreating the collection (its vectors are dropped).
+    RECREATE = (MODEL_MISMATCH, UNREGISTERED, EXTERNAL_VECTORS)
+
+
+@dataclass
+class IndexState:
+    """Whether a project's collection fits the configured vector DB and
+    embedding model. ``collection_id`` is the record of the usable
+    collection; documents indexed with another record are stale."""
+
+    project_id: int
+    collection_name: str
+    vector_db_backend: str
+    configured_embedding: Dict[str, Any]
+    collection_exists: bool
+    collection_embedding: Optional[Dict[str, Any]] = None
+    collection_id: Optional[int] = None
+    problem: Optional[str] = None
+    message: Optional[str] = None
+    documents: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def needs_reindex(self) -> bool:
+        return self.problem is not None or self.documents.get("stale", 0) > 0
+
+    def to_dict(self) -> dict:
+        return {
+            "project_id": self.project_id,
+            "collection_name": self.collection_name,
+            "vector_db_backend": self.vector_db_backend,
+            "configured_embedding": self.configured_embedding,
+            "collection_exists": self.collection_exists,
+            "collection_embedding": self.collection_embedding,
+            "problem": self.problem,
+            "message": self.message,
+            "documents": self.documents,
+            "needs_reindex": self.needs_reindex,
+        }
+
+
+def previous_chunking(document: Document) -> Optional[dict]:
+    """The chunking options a document was last indexed with."""
+    stored = {k: v for k, v in (document.chunking or {}).items() if k != "resolved_strategy"}
+    return stored or None
 
 
 # Errors whose message is shown to the user as is; anything else is logged.
@@ -152,7 +210,7 @@ class ProcessController(BaseController):
         document, previous_status = claimed
 
         started = time.monotonic()
-        progress = {"written": False}
+        progress = {"written": False, "collection_id": None}
         try:
             loaded = self._load(document, file_path, reload)
             chunks, strategy = self._chunk(loaded, config)
@@ -168,13 +226,14 @@ class ProcessController(BaseController):
                 self._cleanup(project, document)
                 self.document_model.update_document(
                     document.document_id, status=DocumentStatusEnum.FAILED.value,
-                    error=message, chunk_count=0)
+                    error=message, chunk_count=0, collection_id=None)
             raise
 
         document = self.document_model.update_document(
             document.document_id,
             status=DocumentStatusEnum.INDEXED.value, error=None, chunk_count=count,
             chunking={**config.to_dict(), "resolved_strategy": strategy},
+            collection_id=progress["collection_id"],
         )
         self.logger.info(f"Indexed document {document.document_id} ('{document.file_name}'): "
                          f"{count} {strategy} chunks in {time.monotonic() - started:.1f}s")
@@ -234,7 +293,8 @@ class ProcessController(BaseController):
                      chunks: List[Chunk], config: ChunkingConfig, progress: dict) -> int:
         collection_name = project.collection_name
         # Before anything is written: the collection exists and fits the model.
-        self.vectordb_controller._ensure_collection(collection_name)
+        entry = self.vectordb_controller._ensure_collection(collection_name)
+        progress["collection_id"] = entry.id
 
         # Re-processing: drop the previous chunks and vectors first.
         progress["written"] = True
@@ -296,6 +356,135 @@ class ProcessController(BaseController):
                 filters={"document_id": document.document_id})
         self.document_model.delete_document(document.document_id)
         self.data_controller.delete_document_file(document)
+
+    # ------------------------- index state / re-indexing -------------------------
+
+    def index_state(self, project: Project, with_counts: bool = True) -> IndexState:
+        """Compare the project's collection with the configured vector DB and
+        embedding model (read only: nothing is created or dropped)."""
+        vectordb = self.vectordb_controller
+        embedder = vectordb.embedding_client
+        name = project.collection_name
+        state = IndexState(
+            project_id=project.project_id,
+            collection_name=name,
+            vector_db_backend=vectordb.collection_model.vector_db_backend,
+            configured_embedding={"provider": embedder.provider_name,
+                                  "model": embedder.model_name,
+                                  "size": embedder.get_dimension()},
+            collection_exists=bool(vectordb.vectordb_client.is_collection_existed(name)),
+        )
+        entry = vectordb.collection_model.get_collection(name)
+        if entry is not None:
+            state.collection_embedding = {"provider": entry.embedding_provider,
+                                          "model": entry.embedding_model,
+                                          "size": entry.embedding_size}
+        configured = (embedder.provider_name, embedder.model_name, embedder.get_dimension())
+
+        if not state.collection_exists:
+            state.problem = IndexProblemEnums.MISSING
+            state.message = (f"Collection '{name}' does not exist in the configured "
+                             f"{state.vector_db_backend} database (the vector DB changed, or "
+                             "the collection was deleted). Re-index to create it and push the "
+                             "documents into it.")
+        elif entry is None:
+            state.problem = IndexProblemEnums.UNREGISTERED
+            state.message = (f"No embedding model is recorded for collection '{name}'. "
+                             "Re-index to recreate it for the configured model.")
+        elif entry.external_vectors:
+            state.problem = IndexProblemEnums.EXTERNAL_VECTORS
+            state.message = (f"Collection '{name}' stores external vectors. Re-index to "
+                             "recreate it for the configured embedding model.")
+        elif (entry.embedding_provider, entry.embedding_model, entry.embedding_size) != configured:
+            state.problem = IndexProblemEnums.MODEL_MISMATCH
+            state.message = (f"Collection '{name}' was created for {entry.embedding_provider} "
+                             f"model '{entry.embedding_model}' ({entry.embedding_size}-d), but "
+                             f"{configured[0]} model '{configured[1]}' ({configured[2]}-d) is "
+                             "configured. Re-index to recreate it and re-embed the documents "
+                             "(from their stored text).")
+        else:
+            state.collection_id = entry.id
+
+        if with_counts:
+            state.documents = self.document_model.count_index_states(
+                project.project_id, state.collection_id)
+        return state
+
+    def try_index_state(self, project: Project) -> Optional[IndexState]:
+        """``index_state`` without the counts, or None when the vector DB can
+        not be reached (listing documents should not fail for it)."""
+        try:
+            return self.index_state(project, with_counts=False)
+        except Exception as error:
+            self.logger.warning(f"Index state of project {project.project_id}: {error}")
+            return None
+
+    def prepare_reindex(self, project: Project, everything: bool = False,
+                              chunking: Optional[dict] = None, force: bool = False,
+                              recreate_shared: bool = False) -> dict:
+        """Make the project's collection fit the configured vector DB and
+        embedding model (create it, or recreate it, which drops its vectors),
+        and pick the documents to process: those not indexed into it (stale or
+        failed), or with ``everything`` all processed ones. Documents only
+        stored (pending) are left alone."""
+        if chunking is not None:
+            self.chunking_config(project, chunking)  # reject bad options first
+        name = project.collection_name
+        vectordb = self.vectordb_controller
+        state = self.index_state(project, with_counts=False)
+
+        collection = "kept"
+        if state.problem in IndexProblemEnums.RECREATE:
+            others = self.project_model.count_projects_using_collection(
+                name, exclude_project_id=project.project_id)
+            if others and not recreate_shared:
+                raise ReindexConflictError(
+                    f"Collection '{name}' is shared with {others} other project(s); "
+                    "recreating it drops their vectors too (their documents then show as "
+                    "stale). Pass recreate_shared=true to do it anyway.")
+            vectordb._create_collection(name, do_reset=True, embedding_size=None)
+            collection = "recreated"
+        elif state.problem == IndexProblemEnums.MISSING:
+            vectordb._ensure_collection(name)
+            collection = "created"
+        if collection != "kept":
+            self.logger.info(f"Re-index of project {project.project_id}: collection "
+                             f"'{name}' {collection} ({state.problem}).")
+            state = self.index_state(project, with_counts=False)
+
+        targets, skipped = [], []
+        for document in self.document_model.list_all_documents(project.project_id):
+            if document.status == DocumentStatusEnum.PENDING.value:
+                continue
+            if document.status == DocumentStatusEnum.PROCESSING.value and not force:
+                skipped.append({"document_id": document.document_id,
+                                "file_name": document.file_name,
+                                "reason": "Being processed (force=true takes it anyway)."})
+                continue
+            if everything or not is_current(document, state.collection_id):
+                targets.append(document)
+        return {"collection": collection, "targets": targets, "skipped": skipped}
+
+    def run_reindex(self, project: Project, documents: List[Document],
+                          chunking: Optional[dict] = None, reload: bool = False,
+                          force: bool = False) -> List[Document]:
+        """Process each document (failures are recorded on it), with
+        ``chunking`` or else the options it was last indexed with."""
+        started = time.monotonic()
+        results = []
+        for document in documents:
+            options = chunking
+            if options is None:
+                options = previous_chunking(document)
+                try:
+                    self.chunking_config(project, options)
+                except ChunkingError:
+                    options = None  # options this version no longer accepts: the defaults
+            results.append(self.process_quietly(project, document, None, options, reload, force))
+        indexed = sum(d.status == DocumentStatusEnum.INDEXED.value for d in results)
+        self.logger.info(f"Re-indexed project {project.project_id}: {indexed}/{len(results)} "
+                         f"documents in {time.monotonic() - started:.1f}s")
+        return results
 
     # ------------------------- previews -------------------------
 

@@ -56,12 +56,48 @@ Every file gets its own result: `indexed`, `duplicate`, `unsupported`,
 | `POST /api/v1/projects/{id}/documents/{doc}/preview` | How other options would chunk a stored document |
 | `GET  /api/v1/projects/{id}/documents/{doc}/chunks` | Chunks in reading order, with their locations |
 | `DELETE /api/v1/projects/{id}/documents/{doc}` | A document with its chunks, vectors and file |
+| `GET  /api/v1/projects/{id}/index` | Whether the project's index matches the configured vector DB and embedding model |
+| `POST /api/v1/projects/{id}/reindex` | Rebuild what is stale or failed (`all=true`: every document) |
 
 Each vector's payload holds `chunk_id`, `document_id`, `file_name` and
 `chunk_index`, plus the chunk's location when the format has one: `page_start`
 and `page_end` with a `page_unit` (page, slide, sheet, chapter, message, cell,
 ...), section `titles`, `start_time`/`end_time` for transcripts, and
 `row_start`/`row_end` for tables.
+
+### Changing the vector DB or the embedding model
+
+Each indexed document records the collection it went into: which vector DB
+backend, which embedding model, and which instance of the collection
+(recreating a collection counts as a new one). After you change
+`VECTOR_DB_BACKEND`, its URL or `EMBEDDING_*`, documents still marked as
+`indexed` show `"stale": true`. List them with `?stale=true`.
+
+`GET /projects/{id}/index` tells you whether anything needs doing:
+
+- `problem`: `missing` (no collection in this vector DB), `model_mismatch`
+  (the collection was made by another model), `unregistered` or
+  `external_vectors` (the collection was not made by Pagelore).
+- `documents`: counts of `indexed`, `stale`, `failed`, `pending` and `processing`.
+- `needs_reindex`.
+
+`POST /projects/{id}/reindex` fixes it. It recreates the collection when the
+model doesn't match, or creates it when it is missing. Then it re-embeds the
+stale and failed documents. Each document keeps its earlier chunking unless
+you send `chunking`.
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/reindex \
+  -H 'Content-Type: application/json' -d '{"background": true}'
+```
+
+Other options:
+
+- `all`: re-chunk every document, not only the stale and failed ones.
+- `reload`: re-extract each file from the kept copy.
+- `force`: also take documents stuck in `processing`.
+- `recreate_shared`: required to recreate a collection that other projects
+  also use. Their documents then show as stale until they are re-indexed too.
 
 ### File types
 

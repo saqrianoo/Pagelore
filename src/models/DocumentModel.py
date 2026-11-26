@@ -1,7 +1,8 @@
 from typing import List, Optional, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer
 
 from .BaseDataModel import BaseDataModel
 from .db_schemes import Document
@@ -9,7 +10,23 @@ from .enums import DocumentStatusEnum
 
 # Fields ``update_document`` may change.
 UPDATABLE_FIELDS = ("status", "error", "loader", "document_metadata", "sections",
-                    "content_type", "page_unit", "chunk_count", "chunking")
+                    "content_type", "page_unit", "chunk_count", "chunking", "collection_id")
+
+
+def is_current(document: Document, current_collection_id: Optional[int]) -> bool:
+    """Indexed into the collection that is in use now (same vector DB
+    backend, same embedding model, not recreated since)."""
+    return document.status == DocumentStatusEnum.INDEXED.value and \
+        current_collection_id is not None and document.collection_id == current_collection_id
+
+
+def _stale_condition(current_collection_id: Optional[int]):
+    """SQL for: indexed, but not into the collection in use now."""
+    indexed = Document.status == DocumentStatusEnum.INDEXED.value
+    if current_collection_id is None:
+        return indexed
+    return and_(indexed, or_(Document.collection_id.is_(None),
+                             Document.collection_id != current_collection_id))
 
 
 class DocumentModel(BaseDataModel):
@@ -72,24 +89,60 @@ class DocumentModel(BaseDataModel):
             ).scalar_one_or_none()
 
     def list_documents(self, project_id: int, page: int = 1, page_size: int = 50,
-                             status: Optional[str] = None) -> Tuple[List[Document], int]:
+                             status: Optional[str] = None, stale: Optional[bool] = None,
+                             current_collection_id: Optional[int] = None
+                             ) -> Tuple[List[Document], int]:
         """One page of a project's documents, newest first, and the total
-        count. ``sections`` is not loaded (it can be large)."""
+        count. ``sections`` is not loaded (it can be large). ``stale``
+        filters on being indexed into another collection than
+        ``current_collection_id`` (True) or not (False)."""
         where = [Document.project_id == project_id]
         if status is not None:
             where.append(Document.status == status)
+        if stale is not None:
+            condition = _stale_condition(current_collection_id)
+            where.append(condition if stale else not_(condition))
         with self.db_client() as session:
             total = session.execute(
                 select(func.count()).select_from(Document).where(*where)
             ).scalar_one()
             documents = session.execute(
                 select(Document)
+                .options(defer(Document.sections))
                 .where(*where)
                 .order_by(Document.document_id.desc())
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             ).scalars().all()
         return list(documents), total
+
+    def list_all_documents(self, project_id: int) -> List[Document]:
+        """Every document of a project, oldest first, without ``sections``."""
+        with self.db_client() as session:
+            return list(session.execute(
+                select(Document)
+                .options(defer(Document.sections))
+                .where(Document.project_id == project_id)
+                .order_by(Document.document_id)
+            ).scalars().all())
+
+    def count_index_states(self, project_id: int,
+                                 current_collection_id: Optional[int]) -> dict:
+        """How many documents are pending, processing, failed, indexed into
+        the current collection ("indexed") and indexed elsewhere ("stale")."""
+        stale = _stale_condition(current_collection_id)
+        with self.db_client() as session:
+            rows = session.execute(
+                select(Document.status, stale.label("stale"), func.count())
+                .where(Document.project_id == project_id)
+                .group_by(Document.status, "stale")
+            ).all()
+        counts = {state.value: 0 for state in DocumentStatusEnum}
+        counts["stale"] = 0
+        for status, is_stale, count in rows:
+            key = "stale" if is_stale else status
+            counts[key] = counts.get(key, 0) + count
+        return counts
 
     def list_document_ids(self, project_id: int) -> List[int]:
         with self.db_client() as session:

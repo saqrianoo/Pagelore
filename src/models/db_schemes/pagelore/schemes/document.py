@@ -36,6 +36,12 @@ class Document(SQLAlchemyBase):
     chunk_count = Column(Integer, nullable=False, server_default="0")
     # The ChunkingConfig used, plus the strategy ``auto`` resolved to.
     chunking = Column(JSONB, nullable=True)
+    # The collection record (vector DB backend + embedding model) the chunks
+    # were indexed into. A recreated collection, another backend or another
+    # model has another record, so the document shows as stale; NULL when it
+    # is not indexed.
+    collection_id = Column(Integer, ForeignKey("collections.id", ondelete="SET NULL"),
+                           nullable=True, index=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),

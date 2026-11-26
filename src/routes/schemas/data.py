@@ -118,6 +118,11 @@ class DocumentResponse(BaseModel):
     chunk_count: int
     chunking: Optional[Dict[str, Any]] = Field(None, description="The options used, with "
                                                                  "resolved_strategy.")
+    stale: Optional[bool] = Field(
+        None, description="Indexed, but into another collection than the one in use now (the "
+                          "vector DB or embedding model changed, or the collection was "
+                          "recreated): search does not find it until re-indexed. Null when "
+                          "not indexed or unknown.")
     created_at: datetime
     updated_at: datetime
     sections: Optional[List[Dict[str, Any]]] = Field(
@@ -226,3 +231,73 @@ class FileTypesResponse(BaseModel):
     chunking_strategies: List[StrategyInfo]
     chunking_defaults: Dict[str, Any]
     limits: Dict[str, Any]
+
+
+class EmbeddingInfo(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    size: int
+
+
+class IndexStatusResponse(BaseModel):
+    project_id: int
+    collection_name: str
+    vector_db_backend: str
+    configured_embedding: EmbeddingInfo
+    collection_exists: bool
+    collection_embedding: Optional[EmbeddingInfo] = Field(
+        None, description="The model the collection was created for, as recorded.")
+    problem: Optional[Literal["missing", "model_mismatch", "unregistered",
+                              "external_vectors"]] = Field(
+        None, description="Why the collection can not be used as it is (null: it can).")
+    message: Optional[str] = None
+    documents: Dict[str, int] = Field(
+        description="Documents per state: pending, processing, indexed (into the current "
+                    "collection), stale (indexed elsewhere), failed.")
+    needs_reindex: bool
+
+
+class ReindexRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    all: bool = Field(False, description="Re-process every processed document, not only the "
+                                         "stale and failed ones (e.g. with new chunking).")
+    chunking: Optional[ChunkingOptions] = Field(
+        None, description="Options for every document (merged over the project's). Default: "
+                          "each document keeps the options it was last indexed with.")
+    reload: bool = Field(False, description="Extract again from the kept files instead of "
+                                            "the stored text.")
+    force: bool = Field(False, description="Also take documents stuck in 'processing'.")
+    recreate_shared: bool = Field(
+        False, description="Allow recreating a collection other projects share (their "
+                           "vectors are dropped too).")
+    background: bool = Field(False, description="Return at once and process afterwards; "
+                                                "poll GET .../index.")
+
+
+class ReindexResult(BaseModel):
+    document_id: int
+    file_name: str
+    status: str
+    chunk_count: int
+    error: Optional[str] = None
+
+
+class ReindexSkipped(BaseModel):
+    document_id: int
+    file_name: str
+    reason: str
+
+
+class ReindexResponse(BaseModel):
+    project_id: int
+    collection: Literal["kept", "created", "recreated"] = Field(
+        description="created: it was missing from the vector DB; recreated: it belonged to "
+                    "another embedding model, and its old vectors were dropped.")
+    processing: Literal["inline", "background", "none"]
+    targets: int = Field(description="Documents re-processed (or queued).")
+    counts: Dict[str, int] = Field(description="Resulting document statuses (inline only).")
+    results: List[ReindexResult]
+    skipped: List[ReindexSkipped]
+    index: Optional[IndexStatusResponse] = Field(
+        None, description="The index state afterwards (inline only).")

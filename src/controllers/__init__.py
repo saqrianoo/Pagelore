@@ -4,8 +4,11 @@ from .EmbeddingController import EmbeddingController
 from .ProcessController import (
     DocumentBusyError,
     DocumentNotFoundError,
+    IndexProblemEnums,
+    IndexState,
     ProcessController,
     ProcessingError,
+    ReindexConflictError,
 )
 from .ProjectController import ProjectController, ProjectExistsError, ProjectNotFoundError
 from .VectorDBController import (

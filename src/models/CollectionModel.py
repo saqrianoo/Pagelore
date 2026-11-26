@@ -40,21 +40,22 @@ class CollectionModel(BaseDataModel):
     def register_collection(self, collection_name: str, embedding_provider: Optional[str],
                                   embedding_model: Optional[str], embedding_size: int,
                                   distance_method: str) -> Collection:
-        """Insert or replace the record of ``collection_name``."""
+        """Record a newly created collection, replacing any earlier record of
+        the name. The new record has a new id, so documents indexed into the
+        previous collection (``documents.collection_id``) show as stale."""
         with self.db_client() as session:
             with session.begin():
-                record = session.execute(
-                    select(Collection).where(*self._where(collection_name))
-                ).scalar_one_or_none()
-                if record is None:
-                    record = Collection(vector_db_backend=self.vector_db_backend,
-                                        collection_name=collection_name)
-                    session.add(record)
-                record.embedding_provider = embedding_provider
-                record.embedding_model = embedding_model
-                record.embedding_size = int(embedding_size)
-                record.distance_method = distance_method
-                record.created_at = datetime.now().astimezone()
+                session.execute(delete(Collection).where(*self._where(collection_name)))
+                record = Collection(
+                    vector_db_backend=self.vector_db_backend,
+                    collection_name=collection_name,
+                    embedding_provider=embedding_provider,
+                    embedding_model=embedding_model,
+                    embedding_size=int(embedding_size),
+                    distance_method=distance_method,
+                    created_at=datetime.now().astimezone(),
+                )
+                session.add(record)
             session.refresh(record)
         return record
 

@@ -8,8 +8,10 @@ from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcept
                      Response, UploadFile, status)
 from starlette.concurrency import run_in_threadpool
 
-from controllers import (DataController, ProcessController, ProjectController, ReceivedFile,
-                         UploadStatus)
+from controllers import (DataController, IndexState, ProcessController, ProjectController,
+                         ReceivedFile, UploadStatus)
+from models.DocumentModel import is_current
+from models.db_schemes import Document
 from models.enums import DocumentStatusEnum
 from .data import chunking_form
 from .dependencies import get_data_controller, get_process_controller, get_project_controller
@@ -20,11 +22,14 @@ from .schemas.data import (
     CreateProjectRequest,
     DocumentListResponse,
     DocumentResponse,
+    IndexStatusResponse,
     PreviewRequest,
     PreviewResponse,
     ProcessRequest,
     ProjectListResponse,
     ProjectResponse,
+    ReindexRequest,
+    ReindexResponse,
     UpdateProjectRequest,
     UploadResponse,
 )
@@ -108,7 +113,77 @@ async def delete_project(project_id: ProjectId, projects: Projects):
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+# ------------------------- index state / re-indexing -------------------------
+
+@projects_router.get("/{project_id}/index", response_model=IndexStatusResponse,
+                     responses=PROJECT_NOT_FOUND)
+async def index_status(project_id: ProjectId, processor: Processor):
+    """Whether the project's collection fits the configured vector DB and
+    embedding model, and how many documents are indexed into it, stale
+    (indexed into another collection: the vector DB or model changed, or the
+    collection was recreated) or failed. Fix it with POST .../reindex."""
+    with ingestion_http_errors("Index status"):
+        project = await run_in_threadpool(processor.get_project, project_id)
+        state = await run_in_threadpool(processor.index_state, project)
+    return state.to_dict()
+
+
+@projects_router.post("/{project_id}/reindex", response_model=ReindexResponse, responses={
+    **PROJECT_NOT_FOUND,
+    409: {"description": "The collection is shared with other projects (recreate_shared)."},
+    422: {"description": "Invalid chunking options."},
+    502: {"description": "The embedding provider failed."}})
+async def reindex_project(project_id: ProjectId, request: ReindexRequest,
+                          background_tasks: BackgroundTasks, processor: Processor):
+    """Bring the project's index in line with the configured vector DB and
+    embedding model, after changing either:
+
+    1. the collection is created if the vector DB lacks it, or recreated
+       (its vectors dropped) if it belongs to another embedding model;
+    2. every document not indexed into it (stale or failed; with ``all``,
+       every processed one) is re-chunked and re-embedded from its stored
+       text (``reload``: from the kept file), keeping the chunking options it
+       was indexed with unless ``chunking`` is given.
+
+    Documents only stored (``process=false``) are left alone."""
+    options = request.chunking.to_options() if request.chunking else None
+    with ingestion_http_errors("Re-index"):
+        project = await run_in_threadpool(processor.get_project, project_id)
+        plan = await run_in_threadpool(processor.prepare_reindex, project, request.all,
+                                       options, request.force, request.recreate_shared)
+        targets = plan["targets"]
+        response = {"project_id": project_id, "collection": plan["collection"],
+                    "processing": "none", "targets": len(targets), "counts": {},
+                    "results": [], "skipped": plan["skipped"], "index": None}
+        if targets and request.background:
+            background_tasks.add_task(processor.run_reindex, project, targets, options,
+                                      request.reload, request.force)
+            response["processing"] = "background"
+            return response
+        if targets:
+            documents = await run_in_threadpool(processor.run_reindex, project, targets,
+                                                options, request.reload, request.force)
+            response["processing"] = "inline"
+            response["results"] = [{"document_id": d.document_id, "file_name": d.file_name,
+                                    "status": d.status, "chunk_count": d.chunk_count,
+                                    "error": d.error} for d in documents]
+            response["counts"] = dict(Counter(d.status for d in documents))
+        state = await run_in_threadpool(processor.index_state, project)
+        response["index"] = state.to_dict()
+    return response
+
+
 # ------------------------- documents -------------------------
+
+def _document_dict(document: Document, state: Optional[IndexState],
+                   with_sections: bool = False) -> dict:
+    """A document with ``stale`` (unknown, so null, when the vector DB can
+    not be reached)."""
+    data = document.to_dict(with_sections=with_sections)
+    if document.status == DocumentStatusEnum.INDEXED.value and state is not None:
+        data["stale"] = not is_current(document, state.collection_id)
+    return data
+
 
 def _should_process(item: ReceivedFile) -> bool:
     """New documents, and re-uploads of documents that never got indexed."""
@@ -212,12 +287,21 @@ async def list_documents(
     project_id: ProjectId, processor: Processor, page: Page = 1, page_size: PageSize = 50,
     status_filter: Annotated[Optional[str], Query(
         alias="status", pattern="^(pending|processing|indexed|failed)$")] = None,
+    stale: Annotated[Optional[bool], Query(
+        description="true: only documents indexed into another collection than the one in "
+                    "use now; false: all others.")] = None,
 ):
     with ingestion_http_errors("List documents"):
-        await run_in_threadpool(processor.get_project, project_id)
+        project = await run_in_threadpool(processor.get_project, project_id)
+        state = await run_in_threadpool(processor.try_index_state, project)
+        if state is None and stale is not None:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="The vector DB can not be reached, so staleness is "
+                                       "unknown; retry without the stale filter.")
         items, total = await run_in_threadpool(
-            processor.document_model.list_documents, project_id, page, page_size, status_filter)
-    return {"documents": [d.to_dict() for d in items], "total": total,
+            processor.document_model.list_documents, project_id, page, page_size, status_filter,
+            stale, state.collection_id if state else None)
+    return {"documents": [_document_dict(d, state) for d in items], "total": total,
             "page": page, "page_size": page_size}
 
 
@@ -228,8 +312,10 @@ async def get_document(project_id: ProjectId, document_id: DocumentId, processor
     """A document; ``with_sections`` adds its extracted text, section by
     section with each one's page / title / times."""
     with ingestion_http_errors("Get document"):
+        project = await run_in_threadpool(processor.get_project, project_id)
         document = await run_in_threadpool(processor.get_document, project_id, document_id)
-    return document.to_dict(with_sections=with_sections)
+        state = await run_in_threadpool(processor.try_index_state, project)
+    return _document_dict(document, state, with_sections=with_sections)
 
 
 @projects_router.delete("/{project_id}/documents/{document_id}",
@@ -271,7 +357,8 @@ async def process_document(project_id: ProjectId, document_id: DocumentId,
             return document.to_dict()
         document = await processor.process_document(project, document, None, options,
                                                     request.reload, request.force)
-    return document.to_dict()
+        state = await run_in_threadpool(processor.try_index_state, project)
+    return _document_dict(document, state)
 
 
 @projects_router.post("/{project_id}/documents/{document_id}/preview",
