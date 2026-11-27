@@ -12,6 +12,9 @@ cite their sources.
   Azure OpenAI, Cohere, Voyage, Gemini, Mistral, Jina, Hugging Face, Bedrock,
   OpenRouter, and any OpenAI-compatible server (LocalAI, LM Studio, vLLM, ...).
 - **Metadata:** Postgres, with migrations managed by Alembic.
+- **Retrieval:** a search API with filters, neighbouring context, diversity
+  (MMR), de-duplication and citations, for any AI app to call. Pagelore does
+  not call an LLM itself.
 
 Requires Python 3.10 or newer. 3.12 is the default.
 
@@ -58,6 +61,8 @@ Every file gets its own result: `indexed`, `duplicate`, `unsupported`,
 | `DELETE /api/v1/projects/{id}/documents/{doc}` | A document with its chunks, vectors and file |
 | `GET  /api/v1/projects/{id}/index` | Whether the project's index matches the configured vector DB and embedding model |
 | `POST /api/v1/projects/{id}/reindex` | Rebuild what is stale or failed (`all=true`: every document) |
+| `POST /api/v1/projects/{id}/retrieve` | The most relevant chunks, with citations (see [Retrieval](#retrieval)) |
+| `POST /api/v1/retrieve` | The same, over several projects |
 
 Each vector's payload holds `chunk_id`, `document_id`, `file_name` and
 `chunk_index`, plus the chunk's location when the format has one: `page_start`
@@ -144,6 +149,37 @@ All strategies take `chunk_size` and `chunk_overlap`. Sizes can be measured in
 file/page/section line in front of it. Defaults come from `src/.env.example`,
 then the project's `chunking`, then the request.
 
+## Retrieval
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: application/json' \
+     -d '{"query": "What is the refund policy?", "top_k": 5, "neighbors": 1}'
+```
+
+Each result has the chunk `text`, its `score`, `rank`, ids, location
+`metadata` and a `citation` such as `report.pdf, pages 3-4, Refunds > Terms`.
+The response also lists the matched `documents` (with their hit count and best
+score), `stats` (candidates fetched and why some were dropped) and `warnings`
+(for example, documents that are stale or still being indexed). Chunk text is
+read from Postgres, so results always match the stored documents.
+
+| Option | |
+|---|---|
+| `query` or `vector` | Text embedded with the collection's model, or a vector from that same model |
+| `top_k` | Results to return (1-100, default 5) |
+| `score_threshold` | Drop results scoring below it |
+| `filters` | `document_ids`, `exclude_document_ids`, `file_extensions`, `created_after` / `created_before` (upload time), `page_from` / `page_to` (chunks without page numbers are left out) |
+| `neighbors` | Add `context`: each result with this many chunks before and after it, merged without repeating overlaps (0-10) |
+| `diversity` | 0 ranks by score only. Higher values trade relevance for variety (maximal marginal relevance, 0-1). |
+| `max_per_document` | At most this many results from one document |
+| `dedupe` | Drop results whose text repeats a better one (default on) |
+| `candidates` | How many records to fetch from the vector DB before filtering (default: derived from the other options, at most 500) |
+
+`POST /api/v1/retrieve` takes the same options plus `project_ids` and ranks
+results from several projects together. A project whose index does not match
+the configured vector DB or embedding model returns 409 with the reason; fix it
+with `POST /projects/{id}/reindex`.
+
 ### Limitations
 
 - Excel formulas are read from the values Excel cached on its last save. A
@@ -153,6 +189,26 @@ then the project's `chunking`, then the request.
   encoding, the Whisper model) on first use. OCR languages other than English
   need their Tesseract package (e.g. `tesseract-ocr-ara`).
 - Encrypted PDFs and archives, and nested archives, are not read.
+
+## Tests
+
+```bash
+uv sync                                         # installs pytest (dev group)
+uv run pytest                                   # unit tests; the rest are skipped
+```
+
+The integration tests drive the API against a throwaway Postgres database, an
+embedded Qdrant in a temporary folder and a fake embedding model, so they need
+no API key or model download. Point them at an empty database whose name
+contains `test`. Its tables are migrated, then truncated before every test.
+
+```bash
+PAGELORE_TEST_DATABASE_URL=postgresql+psycopg://pagelore:secret@localhost:5432/pagelore_test \
+    uv run pytest
+```
+
+The vector DB tests run against every embedded backend that is installed
+(Qdrant, Chroma, LanceDB, FAISS, Milvus Lite).
 
 ## License
 

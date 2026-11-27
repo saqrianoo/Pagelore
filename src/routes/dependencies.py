@@ -1,7 +1,7 @@
 from fastapi import Request
 
 from controllers import (DataController, EmbeddingController, ProcessController,
-                         ProjectController, VectorDBController)
+                         ProjectController, RetrievalController, VectorDBController)
 from models import ChunkModel, CollectionModel, DocumentModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.vectordb.VectorDBInterface import VectorDBInterface
@@ -60,3 +60,7 @@ def get_process_controller(request: Request) -> ProcessController:
         vectordb_controller=get_vectordb_controller(request),
         data_controller=DataController(document_model=document_model),
     )
+
+
+def get_retrieval_controller(request: Request) -> RetrievalController:
+    return RetrievalController(process_controller=get_process_controller(request))

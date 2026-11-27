@@ -9,6 +9,7 @@ from controllers import (
     DocumentNotFoundError,
     EmbeddingModelMismatchError,
     FileTooLargeError,
+    IndexNotReadyError,
     ProcessingError,
     ProjectExistsError,
     ProjectNotFoundError,
@@ -32,7 +33,7 @@ def ingestion_http_errors(action: str):
     except (ProjectNotFoundError, DocumentNotFoundError, CollectionNotFoundError) as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except (ProjectExistsError, DocumentBusyError, UnregisteredCollectionError,
-            EmbeddingModelMismatchError, ReindexConflictError) as e:
+            EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except FileTooLargeError as e:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(e))

@@ -167,7 +167,8 @@ class MilvusDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         expr = self._filter_expr(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -184,11 +185,12 @@ class MilvusDBProvider(VectorDBInterface):
             anns_field="vector",
             filter=expr,
             limit=limit,
-            output_fields=["payload"],
+            output_fields=["payload"] + (["vector"] if with_vectors else []),
         )
 
         # For COSINE and IP metrics Milvus' "distance" is already a similarity.
         return [
-            self._result(hit["id"], hit["distance"], hit["entity"].get("payload"))
+            self._result(hit["id"], hit["distance"], hit["entity"].get("payload"),
+                         hit["entity"].get("vector"), with_vectors)
             for hit in res[0]
         ]

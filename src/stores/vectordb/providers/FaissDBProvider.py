@@ -254,7 +254,8 @@ class FaissDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         filters = self._normalize_filters(filters)
 
         with self._lock:
@@ -289,5 +290,8 @@ class FaissDBProvider(VectorDBInterface):
                 if internal_id == -1:
                     continue
                 record = meta["records"][str(int(internal_id))]
-                results.append(self._result(record["id"], score, record["payload"]))
+                # Stored normalized for cosine: the direction is what counts.
+                vector = index.reconstruct(int(internal_id)) if with_vectors else None
+                results.append(self._result(record["id"], score, record["payload"],
+                                            vector, with_vectors))
             return results

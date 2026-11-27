@@ -10,6 +10,7 @@ from .ProcessController import (
     ProcessingError,
     ReindexConflictError,
 )
+from .RetrievalController import IndexNotReadyError, RetrievalController
 from .ProjectController import ProjectController, ProjectExistsError, ProjectNotFoundError
 from .VectorDBController import (
     CollectionNotFoundError,

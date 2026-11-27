@@ -164,7 +164,8 @@ class LanceDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         where = self._where(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -179,7 +180,7 @@ class LanceDBProvider(VectorDBInterface):
             self.client.open_table(collection_name)
             .search([float(v) for v in vector])
             .distance_type(self.lance_distance)
-            .select(["id", "payload"])
+            .select(["id", "payload"] + (["vector"] if with_vectors else []))
             .limit(limit)
         )
         if where:
@@ -189,6 +190,7 @@ class LanceDBProvider(VectorDBInterface):
 
         # LanceDB returns distances: cosine = 1 - cos_sim, dot = 1 - dot.
         return [
-            self._result(row["id"], 1.0 - row["_distance"], json.loads(row["payload"] or "{}"))
+            self._result(row["id"], 1.0 - row["_distance"], json.loads(row["payload"] or "{}"),
+                         row.get("vector"), with_vectors)
             for row in rows
         ]

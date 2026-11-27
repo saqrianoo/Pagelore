@@ -1,4 +1,4 @@
-from elasticsearch import Elasticsearch, helpers
+from elasticsearch import BadRequestError, Elasticsearch, helpers
 from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
 from typing import List, Optional
@@ -182,9 +182,23 @@ class ElasticsearchDBProvider(VectorDBInterface):
         self._delete_by_query(collection_name, self._query(filters))
         return True
 
+    def _knn_search(self, collection_name: str, knn: dict, limit: int, with_vectors: bool):
+        index = self._index_name(collection_name)
+        if not with_vectors:
+            return self.client.search(index=index, knn=knn, source=["payload"], size=limit)
+        try:
+            # Elasticsearch 9.2+ leaves dense vectors out of _source unless asked.
+            return self.client.search(index=index, knn=knn, source=["payload", "vector"],
+                                      size=limit, source_exclude_vectors=False)
+        except BadRequestError:
+            # Older servers do not know the parameter (and keep vectors in _source).
+            return self.client.search(index=index, knn=knn, source=["payload", "vector"],
+                                      size=limit)
+
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         query_filter = self._query(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -205,15 +219,11 @@ class ElasticsearchDBProvider(VectorDBInterface):
             # Applied during the kNN search (not after), so it never shrinks the top-k.
             knn["filter"] = query_filter
 
-        res = self.client.search(
-            index=self._index_name(collection_name),
-            knn=knn,
-            source=["payload"],
-            size=limit,
-        )
+        res = self._knn_search(collection_name, knn, limit, with_vectors)
 
         return [
             self._result(hit["_id"], self._to_similarity(hit["_score"]),
-                         hit["_source"].get("payload"))
+                         hit["_source"].get("payload"), hit["_source"].get("vector"),
+                         with_vectors)
             for hit in res["hits"]["hits"]
         ]

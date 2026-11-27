@@ -202,9 +202,18 @@ class WeaviateDBProvider(VectorDBInterface):
         self._delete_where(collection_name, self._filter(filters))
         return True
 
+    @staticmethod
+    def _object_vector(obj):
+        """The self-provided vector of a returned object (named "default")."""
+        vector = obj.vector
+        if isinstance(vector, dict):
+            vector = vector.get("default") or next(iter(vector.values()), None)
+        return vector
+
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         query_filter = self._filter(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -220,6 +229,7 @@ class WeaviateDBProvider(VectorDBInterface):
             limit=limit,
             filters=query_filter,
             return_metadata=MetadataQuery(distance=True),
+            include_vector=with_vectors,
         )
 
         # Weaviate returns distances: cosine = 1 - cos_sim, dot = -dot.
@@ -233,6 +243,8 @@ class WeaviateDBProvider(VectorDBInterface):
                 obj.properties.get("record_id", obj.uuid),
                 to_score(obj.metadata.distance),
                 json.loads(obj.properties.get("payload") or "{}"),
+                self._object_vector(obj) if with_vectors else None,
+                with_vectors,
             )
             for obj in res.objects
         ]

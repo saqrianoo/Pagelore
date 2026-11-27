@@ -1,6 +1,6 @@
-from typing import List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import delete, func, insert, select
+from sqlalchemy import and_, delete, func, insert, or_, select
 
 from .BaseDataModel import BaseDataModel
 from .db_schemes import DataChunk
@@ -77,14 +77,30 @@ class ChunkModel(BaseDataModel):
             ).scalars().all()
         return list(chunks), total
 
-    def get_chunks(self, chunk_ids: List[int],
-                         project_id: Optional[int] = None) -> List[DataChunk]:
-        """Chunks by id (e.g. search hits), in the order of ``chunk_ids``."""
+    def get_chunks(self, chunk_ids: List[int], project_id: Optional[int] = None,
+                         project_ids: Optional[Sequence[int]] = None) -> List[DataChunk]:
+        """Chunks by id (e.g. search hits), in the order of ``chunk_ids``;
+        ids that do not exist (or are in another project) are left out."""
         if not chunk_ids:
             return []
         query = select(DataChunk).where(DataChunk.chunk_id.in_(chunk_ids))
         if project_id is not None:
             query = query.where(DataChunk.project_id == project_id)
+        if project_ids is not None:
+            query = query.where(DataChunk.project_id.in_(list(project_ids)))
         with self.db_client() as session:
             found = {c.chunk_id: c for c in session.execute(query).scalars().all()}
         return [found[i] for i in chunk_ids if i in found]
+
+    def get_chunk_windows(self, windows: Iterable[Tuple[int, int, int]]
+                                ) -> Dict[Tuple[int, int], DataChunk]:
+        """Chunks in ``(document_id, first chunk_index, last chunk_index)``
+        ranges, keyed by ``(document_id, chunk_index)``. One query."""
+        conditions = [and_(DataChunk.document_id == document_id,
+                           DataChunk.chunk_index.between(first, last))
+                      for document_id, first, last in windows]
+        if not conditions:
+            return {}
+        with self.db_client() as session:
+            chunks = session.execute(select(DataChunk).where(or_(*conditions))).scalars().all()
+        return {(c.document_id, c.chunk_index): c for c in chunks}

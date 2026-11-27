@@ -24,6 +24,8 @@ class VectorDBInterface(ABC):
     - ``search_by_vector`` returns a list of ``{"id", "score", "payload"}``
       dicts, best match first, where a higher ``score`` means more similar
       (cosine similarity or dot product, depending on the distance method).
+      With ``with_vectors`` each dict also has the stored ``"vector"`` (a
+      list of floats, None if the backend did not return it).
 
     Adding a field to ``FILTERABLE_FIELDS`` changes the stored schema:
     existing collections must be recreated and re-indexed.
@@ -93,9 +95,11 @@ class VectorDBInterface(ABC):
     @abstractmethod
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         """Return the ``limit`` best matches among the records that match
-        ``filters`` (all records when None), or None if the collection is missing."""
+        ``filters`` (all records when None), or None if the collection is
+        missing. ``with_vectors`` adds each match's stored vector."""
         pass
 
     @abstractmethod
@@ -207,9 +211,12 @@ class VectorDBInterface(ABC):
             return str(uuid.uuid5(uuid.NAMESPACE_URL, record_id))
 
     @staticmethod
-    def _result(record_id, score, payload) -> dict:
-        return {
+    def _result(record_id, score, payload, vector=None, with_vector: bool = False) -> dict:
+        result = {
             "id": str(record_id),
             "score": float(score),
             "payload": payload if payload is not None else {},
         }
+        if with_vector:
+            result["vector"] = [float(v) for v in vector] if vector is not None else None
+        return result

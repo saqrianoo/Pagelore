@@ -158,7 +158,8 @@ class PineconeDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         query_filter = self._filter(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -174,6 +175,7 @@ class PineconeDBProvider(VectorDBInterface):
             top_k=limit,
             filter=query_filter,
             include_metadata=True,
+            include_values=with_vectors,
         )
 
         # Pinecone scores are already similarities (higher is better).
@@ -182,6 +184,8 @@ class PineconeDBProvider(VectorDBInterface):
                 match.id,
                 match.score,
                 json.loads((match.metadata or {}).get(self.PAYLOAD_KEY, "{}")),
+                (match.values or None) if with_vectors else None,
+                with_vectors,
             )
             for match in res.matches
         ]

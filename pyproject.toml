@@ -19,6 +19,7 @@ dependencies = [
     "beautifulsoup4>=4.13",
     "fastapi>=0.162.5",
     "markdownify>=1.2.0",
+    "numpy>=2.2.6",
     "openpyxl>=3.1.5",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.15.0",
@@ -137,3 +138,19 @@ explicit = true
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+markers = [
+    "integration: needs a throwaway Postgres (PAGELORE_TEST_DATABASE_URL)",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

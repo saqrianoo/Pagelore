@@ -239,7 +239,8 @@ class PGVectorDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         where, where_params = self._where(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -253,13 +254,14 @@ class PGVectorDBProvider(VectorDBInterface):
         query_vector = Vector(list(vector))
         rows = self.client.execute(
             sql.SQL(
-                "SELECT id, embedding {op} %s AS distance, payload FROM {table} {where} "
+                "SELECT id, embedding {op} %s AS distance, payload, embedding FROM {table} {where} "
                 "ORDER BY embedding {op} %s LIMIT %s"
             ).format(op=sql.SQL(self.operator), table=self._table(collection_name), where=where),
             (query_vector, *where_params, query_vector, limit),
         ).fetchall()
 
         # pgvector: <=> is cosine distance (1 - cos_sim), <#> is negative dot product.
-        if self.distance_method == DistanceMethodEnums.COSINE:
-            return [self._result(r[0], 1.0 - r[1], r[2]) for r in rows]
-        return [self._result(r[0], -r[1], r[2]) for r in rows]
+        to_score = (lambda d: 1.0 - d) if self.distance_method == DistanceMethodEnums.COSINE \
+            else (lambda d: -d)
+        return [self._result(r[0], to_score(r[1]), r[2], r[3] if with_vectors else None,
+                             with_vectors) for r in rows]

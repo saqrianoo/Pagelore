@@ -171,7 +171,8 @@ class ChromaDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         where = self._where(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -186,8 +187,9 @@ class ChromaDBProvider(VectorDBInterface):
             query_embeddings=[list(vector)],
             n_results=limit,
             where=where,
-            include=["metadatas", "distances"],
+            include=["metadatas", "distances"] + (["embeddings"] if with_vectors else []),
         )
+        embeddings = res["embeddings"][0] if with_vectors else [None] * len(res["ids"][0])
 
         # Chroma returns distances: cosine = 1 - cos_sim, ip = 1 - dot.
         return [
@@ -195,8 +197,10 @@ class ChromaDBProvider(VectorDBInterface):
                 record_id,
                 1.0 - distance,
                 json.loads((metadata or {}).get(self.PAYLOAD_KEY, "{}")),
+                embedding,
+                with_vectors,
             )
-            for record_id, distance, metadata in zip(
-                res["ids"][0], res["distances"][0], res["metadatas"][0]
+            for record_id, distance, metadata, embedding in zip(
+                res["ids"][0], res["distances"][0], res["metadatas"][0], embeddings
             )
         ]

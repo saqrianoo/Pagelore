@@ -1,4 +1,5 @@
-from typing import List, Optional, Tuple
+from datetime import datetime
+from typing import List, Optional, Sequence, Tuple
 
 from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -143,6 +144,42 @@ class DocumentModel(BaseDataModel):
             key = "stale" if is_stale else status
             counts[key] = counts.get(key, 0) + count
         return counts
+
+    def find_document_ids(self, project_ids: Sequence[int],
+                                document_ids: Optional[Sequence[int]] = None,
+                                exclude_document_ids: Optional[Sequence[int]] = None,
+                                file_extensions: Optional[Sequence[str]] = None,
+                                created_after: Optional[datetime] = None,
+                                created_before: Optional[datetime] = None) -> List[int]:
+        """Ids of the projects' documents that match every given condition
+        (``file_extensions`` without the dot, lower case)."""
+        where = [Document.project_id.in_(list(project_ids))]
+        if document_ids is not None:
+            where.append(Document.document_id.in_(list(document_ids)))
+        if exclude_document_ids:
+            where.append(Document.document_id.not_in(list(exclude_document_ids)))
+        if file_extensions is not None:
+            where.append(func.lower(func.ltrim(Document.file_extension, "."))
+                         .in_(list(file_extensions)))
+        if created_after is not None:
+            where.append(Document.created_at >= created_after)
+        if created_before is not None:
+            where.append(Document.created_at < created_before)
+        with self.db_client() as session:
+            return list(session.execute(
+                select(Document.document_id).where(*where).order_by(Document.document_id)
+            ).scalars().all())
+
+    def get_documents(self, document_ids: Sequence[int]) -> List[Document]:
+        """Documents by id, without ``sections``, in id order."""
+        if not document_ids:
+            return []
+        with self.db_client() as session:
+            return list(session.execute(
+                select(Document).options(defer(Document.sections))
+                .where(Document.document_id.in_(list(document_ids)))
+                .order_by(Document.document_id)
+            ).scalars().all())
 
     def list_document_ids(self, project_id: int) -> List[int]:
         with self.db_client() as session:

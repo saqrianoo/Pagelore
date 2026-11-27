@@ -175,7 +175,8 @@ class QdrantDBProvider(VectorDBInterface):
 
     def search_by_vector(self, collection_name: str, vector: list,
                                limit: int = 5,
-                               filters: Optional[Filters] = None) -> Optional[List[dict]]:
+                               filters: Optional[Filters] = None,
+                               with_vectors: bool = False) -> Optional[List[dict]]:
         query_filter = self._qdrant_filter(filters)
 
         if not self.is_collection_existed(collection_name):
@@ -192,6 +193,7 @@ class QdrantDBProvider(VectorDBInterface):
             query_filter=query_filter,
             limit=limit,
             with_payload=True,
+            with_vectors=with_vectors,
         )
 
         output = []
@@ -199,5 +201,6 @@ class QdrantDBProvider(VectorDBInterface):
             payload = dict(point.payload or {})
             # Points written before RECORD_ID_KEY existed fall back to the Qdrant id.
             record_id = payload.pop(self.RECORD_ID_KEY, point.id)
-            output.append(self._result(record_id, point.score, payload))
+            output.append(self._result(record_id, point.score, payload,
+                                       point.vector if with_vectors else None, with_vectors))
         return output
