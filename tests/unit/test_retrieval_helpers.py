@@ -6,7 +6,10 @@ from pydantic import ValidationError
 
 from controllers.RetrievalController import (Candidate, RetrievalController, RetrievalFilters,
                                              RetrievalOptions, dedupe_key, format_citation,
-                                             format_time, has_gap, merge_chunks, mmr_select, top_by_score)
+                                             format_time, fuse_relative, fuse_rrf, has_gap,
+                                             merge_chunks, mmr_select, mmr_select_lexical,
+                                             top_by_score)
+from models.ChunkModel import tsquery_any
 from routes.schemas.retrieval import MultiRetrieveRequest, RetrieveRequest
 
 
@@ -125,6 +128,42 @@ def test_mmr_scales_to_the_candidate_cap():
     assert chosen[0] == 0
 
 
+def test_lexical_mmr():
+    texts = ["red apple pie", "red apple pie recipe", "green banana bread"]
+    assert mmr_select_lexical([3.0, 2.9, 1.0], texts, 3, lambda_mult=1.0) == [0, 1, 2]
+    assert mmr_select_lexical([3.0, 2.9, 1.0], texts, 2, lambda_mult=0.3) == [0, 2]
+    assert mmr_select_lexical([0.0, 0.0], ["", ""], 2, 0.5) == [0, 1]  # no words, no scores
+    assert mmr_select_lexical([1.0, 2.0], ["a", "b"], 2, 1.0, groups=[1, 1],
+                              max_per_group=1) == [1]
+    assert mmr_select_lexical([], [], 3, 0.5) == []
+
+
+# ------------------------- fusion -------------------------
+
+def test_fuse_rrf():
+    fused = fuse_rrf([["a", "b", "c"], ["c", "d"]], (0.5, 0.5), k=60)
+    assert fused["a"] == pytest.approx(0.5 / 61)
+    assert fused["c"] == pytest.approx(0.5 / 63 + 0.5 / 61)
+    assert max(fused, key=fused.get) == "c"
+    only_first = fuse_rrf([["a", "b"], ["b", "x"]], (1.0, 0.0))
+    assert only_first["x"] == 0.0 and only_first["a"] > only_first["b"]
+    assert fuse_rrf([[], []], (0.5, 0.5)) == {}
+
+
+def test_fuse_relative():
+    fused = fuse_relative([[("a", 0.9), ("b", 0.5), ("c", 0.1)], [("c", 12.0), ("d", 4.0)]],
+                          (0.5, 0.5))
+    assert fused == pytest.approx({"a": 0.5, "b": 0.25, "c": 0.5, "d": 0.0})
+    assert fuse_relative([[("a", 2.0), ("b", 2.0)], []], (0.3, 0.7)) == \
+        pytest.approx({"a": 0.3, "b": 0.3})
+
+
+def test_tsquery_any_quotes_lexemes():
+    assert tsquery_any(["run", "databas"]) == "'run' | 'databas'"
+    assert tsquery_any(["o'brien", "a\\b"]) == "'o''brien' | 'a\\\\b'"
+    assert tsquery_any([]) == ""
+
+
 def test_top_by_score_caps_per_document():
     candidates = [Candidate(chunk=chunk(i, "t", document_id=d), score=1 - i / 10)
                   for i, d in enumerate([1, 1, 1, 2, 3])]
@@ -189,3 +228,30 @@ def test_request_validation():
     options = request.to_options()
     assert options.filters.file_extensions == ["docx", "pdf"]
     assert options.diversity == 0.5 and options.dedupe is True
+    assert options.mode == "vector" and options.uses_vectors and not options.uses_keywords
+
+
+def test_request_modes():
+    with pytest.raises(ValidationError):
+        RetrieveRequest(mode="keyword")
+    with pytest.raises(ValidationError):
+        RetrieveRequest(mode="keyword", query="x", vector=[1.0])
+    with pytest.raises(ValidationError):
+        RetrieveRequest(mode="hybrid", vector=[1.0])
+    with pytest.raises(ValidationError):
+        RetrieveRequest(mode="hybrid", query="x", alpha=-0.1)
+    with pytest.raises(ValidationError):
+        RetrieveRequest(mode="hybrid", query="x", rrf_k=0)
+    options = RetrieveRequest(mode="hybrid", query="x", vector=[1.0], alpha=0.2,
+                              fusion="relative_score", keyword_match="all").to_options()
+    assert (options.mode, options.alpha, options.fusion, options.keyword_match) == \
+        ("hybrid", 0.2, "relative_score", "all")
+    assert options.uses_vectors and options.uses_keywords
+    assert not RetrieveRequest(mode="keyword", query="x").to_options().uses_vectors
+
+
+@pytest.mark.parametrize("kwargs", [{"mode": "semantic"}, {"fusion": "max"},
+                                    {"keyword_match": "some"}, {"alpha": 2.0}])
+def test_options_validate(kwargs):
+    with pytest.raises(ValueError):
+        RetrievalOptions(**kwargs)

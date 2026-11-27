@@ -17,6 +17,9 @@ class Project(SQLAlchemyBase):
     collection_name = Column(String(64), nullable=True)
     # Default chunking options for this project's uploads (ChunkingConfig fields).
     chunking = Column(JSONB, nullable=True)
+    # Postgres text search configuration (english, arabic, simple, ...) the
+    # chunks' full-text index is built with: stemming and stop words.
+    text_search_language = Column(String(64), nullable=False, server_default="english")
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
@@ -31,6 +34,7 @@ class Project(SQLAlchemyBase):
             "description": self.description,
             "collection_name": self.collection_name,
             "chunking": self.chunking,
+            "text_search_language": self.text_search_language,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }

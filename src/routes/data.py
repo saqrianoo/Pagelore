@@ -6,15 +6,16 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from controllers import DataController, ProcessController
+from controllers import DataController, ProcessController, ProjectController
 from controllers.DataController import disk_suffix, safe_file_name
 from stores.chunking.ChunkerFactory import ChunkerFactory
 from stores.chunking.ChunkerInterface import ChunkingConfig
 from stores.loaders.LoaderFactory import LoaderFactory, is_archive
 from utils.config import Settings, get_settings
-from .dependencies import get_process_controller
+from .dependencies import get_process_controller, get_project_controller
 from .errors import ingestion_http_errors
-from .schemas.data import ChunkingOptions, FileTypesResponse, PreviewResponse, Strategy
+from .schemas.data import (ChunkingOptions, FileTypesResponse, PreviewResponse, Strategy,
+                           TextSearchLanguagesResponse)
 
 data_router = APIRouter(
     prefix="/api/v1/data",
@@ -69,6 +70,18 @@ async def file_types(settings: Annotated[Settings, Depends(get_settings)]):
             "archive_max_total_size_mb": settings.ARCHIVE_MAX_TOTAL_SIZE_MB,
         },
     }
+
+
+@data_router.get("/text-search-languages", response_model=TextSearchLanguagesResponse)
+async def text_search_languages(projects: Annotated[ProjectController,
+                                                    Depends(get_project_controller)],
+                                settings: Annotated[Settings, Depends(get_settings)]):
+    """The languages a project's keyword index can use (the Postgres text
+    search configurations: stemming and stop words). ``simple`` only
+    lower-cases words, for any language."""
+    with ingestion_http_errors("List text search languages"):
+        languages = await projects.text_search_languages()
+    return {"default": settings.TEXT_SEARCH_LANGUAGE, "languages": languages}
 
 
 @data_router.post("/preview", response_model=PreviewResponse, responses={

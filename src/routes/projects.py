@@ -68,6 +68,7 @@ async def create_project(request: CreateProjectRequest, projects: Projects):
             description=request.description,
             collection_name=request.collection_name,
             chunking=request.chunking.to_options() if request.chunking else None,
+            text_search_language=request.text_search_language,
         )
     return project.to_dict()
 
@@ -91,14 +92,16 @@ async def get_project(project_id: ProjectId, projects: Projects):
                        responses={**PROJECT_NOT_FOUND, 409: {"description": "The name is taken."}})
 async def update_project(project_id: ProjectId, request: UpdateProjectRequest,
                          projects: Projects):
-    """Rename a project, or change its description or default chunking
-    (existing documents keep their chunks until re-processed)."""
+    """Rename a project, or change its description, default chunking
+    (existing documents keep their chunks until re-processed) or keyword
+    index language (the chunks' full-text index is rebuilt at once)."""
     with ingestion_http_errors("Update project"):
         project = await projects.update_project(
             project_id,
             project_name=request.project_name,
             description=request.description,
             chunking=request.chunking.to_options() if request.chunking is not None else None,
+            text_search_language=request.text_search_language,
         )
     return project.to_dict()
 

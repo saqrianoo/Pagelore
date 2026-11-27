@@ -82,6 +82,12 @@ class Settings(BaseSettings):
     # section); the stored chunk text stays clean.
     CHUNK_CONTEXTUAL_HEADER: bool = False
 
+    # ========================= Retrieval Config =========================
+    # Postgres text search configuration for new projects' keyword index
+    # (stemming and stop words): english, arabic, french, ..., or simple (no
+    # stemming, any language). A project can set its own.
+    TEXT_SEARCH_LANGUAGE: str = "english"
+
     # OCR of images and scanned PDF pages (uv sync --extra ocr, plus tesseract):
     # tesseract language codes joined by '+', e.g. "eng+ara".
     OCR_LANGUAGES: str = "eng"

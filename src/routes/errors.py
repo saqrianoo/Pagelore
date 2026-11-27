@@ -14,6 +14,7 @@ from controllers import (
     ProjectExistsError,
     ProjectNotFoundError,
     ReindexConflictError,
+    UnknownTextSearchLanguageError,
     UnregisteredCollectionError,
 )
 from stores.chunking.splitting import ChunkingError
@@ -37,7 +38,7 @@ def ingestion_http_errors(action: str):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except FileTooLargeError as e:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(e))
-    except (LoaderError, ChunkingError, ProcessingError) as e:
+    except (LoaderError, ChunkingError, ProcessingError, UnknownTextSearchLanguageError) as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
     except EmbeddingError as e:
         logger.error(f"{action}: {e}")

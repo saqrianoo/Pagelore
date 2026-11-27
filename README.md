@@ -52,6 +52,7 @@ Every file gets its own result: `indexed`, `duplicate`, `unsupported`,
 |---|---|
 | `GET  /api/v1/data/file-types` | Supported types (and whether each is usable here), strategies, defaults, limits |
 | `POST /api/v1/data/preview` | Chunk one file without storing it, to try out options |
+| `GET  /api/v1/data/text-search-languages` | Languages the keyword index can stem (a project's `text_search_language`) |
 | `POST/GET/PATCH/DELETE /api/v1/projects[/{id}]` | Projects |
 | `POST /api/v1/projects/{id}/documents` | Upload (multipart; ZIP and TAR archives are expanded) |
 | `GET  /api/v1/projects/{id}/documents[/{doc}]` | List and get documents (`with_sections=true` adds the extracted text) |
@@ -165,20 +166,67 @@ read from Postgres, so results always match the stored documents.
 
 | Option | |
 |---|---|
-| `query` or `vector` | Text embedded with the collection's model, or a vector from that same model |
+| `mode` | `vector` (default), `keyword` or `hybrid`; see [Hybrid search](#hybrid-search) |
+| `query` or `vector` | Text embedded with the collection's model, or a vector from that same model. The keyword and hybrid modes need `query`; hybrid also takes `vector` instead of embedding the query. |
 | `top_k` | Results to return (1-100, default 5) |
-| `score_threshold` | Drop results scoring below it |
+| `score_threshold` | Drop results scoring below it (the scale depends on the mode) |
 | `filters` | `document_ids`, `exclude_document_ids`, `file_extensions`, `created_after` / `created_before` (upload time), `page_from` / `page_to` (chunks without page numbers are left out) |
 | `neighbors` | Add `context`: each result with this many chunks before and after it, merged without repeating overlaps (0-10) |
 | `diversity` | 0 ranks by score only. Higher values trade relevance for variety (maximal marginal relevance, 0-1). |
 | `max_per_document` | At most this many results from one document |
 | `dedupe` | Drop results whose text repeats a better one (default on) |
-| `candidates` | How many records to fetch from the vector DB before filtering (default: derived from the other options, at most 500) |
+| `candidates` | How many records to fetch from each list (vector DB, keyword index) before filtering (default: derived from the other options, at most 500) |
 
 `POST /api/v1/retrieve` takes the same options plus `project_ids` and ranks
 results from several projects together. A project whose index does not match
 the configured vector DB or embedding model returns 409 with the reason; fix it
 with `POST /projects/{id}/reindex`.
+
+### Hybrid search
+
+Embeddings find chunks that mean the same thing in other words. They are weak
+on exact tokens: names, error codes, part numbers, rare terms. Keyword search
+is the opposite. Every chunk also gets a Postgres full-text vector (a
+`tsvector` with a GIN index, built when the chunk is stored), so both are
+available:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: application/json' \
+     -d '{"query": "error XK-2041 license server", "mode": "hybrid", "alpha": 0.5}'
+```
+
+- **`keyword`** ranks the chunks containing the query words with
+  [BM25](https://en.wikipedia.org/wiki/Okapi_BM25) (k1 1.2, b 0.75): words that
+  are rare in the project weigh more, and repeats in a long chunk weigh less.
+  Postgres' own `ts_rank` has no document frequency, so Pagelore computes BM25
+  in SQL from the matching chunks' vectors. Words are stemmed and stop words
+  dropped according to the project's language. `stats.keyword_terms` shows
+  what was searched.
+- **`keyword_match`**: `any` (default) matches chunks with any query word,
+  best first. `all` uses web search syntax: every word must appear,
+  `"quoted phrases"` are matched in order, `-word` excludes, and `or` gives
+  alternatives.
+- **`hybrid`** runs both searches and fuses the lists. `fusion: "rrf"`
+  (default) is reciprocal rank fusion: each list adds `weight / (rrf_k + rank)`
+  (`rrf_k` defaults to 60). It uses ranks only, so the score scales do not
+  matter. `fusion: "relative_score"` scales each list's scores to 0-1 and adds
+  them with the weights. `alpha` is the vector list's weight and the keyword
+  list gets `1 - alpha`. Each hybrid result reports its `vector_score` /
+  `vector_rank` and `keyword_score` / `keyword_rank`; a field is absent when
+  the chunk was not in that list.
+
+Filters, `dedupe`, `neighbors` and `max_per_document` work in every mode.
+`diversity` uses the embeddings in the vector mode and word overlap otherwise.
+The keyword index lives in Postgres and is always in step with the chunks, so
+the keyword mode keeps working while the vector index needs a reindex.
+
+A project's `text_search_language` (default `TEXT_SEARCH_LANGUAGE`, `english`)
+picks the stemmer. Set it when you create the project or `PATCH` it later,
+which rebuilds the project's keyword index. Use `simple` for no stemming, or
+for languages Postgres has no stemmer for. `GET
+/api/v1/data/text-search-languages` lists the choices (english, arabic,
+german, french, ... on a standard install). Projects with different
+languages can be searched together: each is searched with its own language.
 
 ### Limitations
 
@@ -189,6 +237,9 @@ with `POST /projects/{id}/reindex`.
   encoding, the Whisper model) on first use. OCR languages other than English
   need their Tesseract package (e.g. `tesseract-ocr-ara`).
 - Encrypted PDFs and archives, and nested archives, are not read.
+- BM25 scores are not comparable across projects with different
+  `text_search_language`s, or with vector scores. Use hybrid's fusion, not
+  `score_threshold`, to mix them.
 
 ## Tests
 

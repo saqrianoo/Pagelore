@@ -1,12 +1,13 @@
 from typing import List, Optional, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import cast, func, select, text, update
+from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
-from .db_schemes import Project
+from .db_schemes import DataChunk, Project
 
 # Fields ``update_project`` may change.
-UPDATABLE_FIELDS = ("project_name", "description", "chunking")
+UPDATABLE_FIELDS = ("project_name", "description", "chunking", "text_search_language")
 
 
 class ProjectModel(BaseDataModel):
@@ -30,7 +31,8 @@ class ProjectModel(BaseDataModel):
 
     def create_project(self, project_name: str, description: Optional[str] = None,
                              collection_name: Optional[str] = None,
-                             chunking: Optional[dict] = None) -> Project:
+                             chunking: Optional[dict] = None,
+                             text_search_language: Optional[str] = None) -> Project:
         """Insert a project. Its collection is ``pagelore_project_<id>``
         unless ``collection_name`` is given. Raises ``IntegrityError`` if the
         name is taken."""
@@ -41,6 +43,7 @@ class ProjectModel(BaseDataModel):
                     description=self.strip_nul(description),
                     collection_name=collection_name,
                     chunking=chunking,
+                    text_search_language=text_search_language,
                 )
                 session.add(project)
                 session.flush()  # assigns project_id
@@ -72,8 +75,10 @@ class ProjectModel(BaseDataModel):
         return list(projects), total
 
     def update_project(self, project_id: int, **values) -> Optional[Project]:
-        """Change ``project_name``, ``description`` or ``chunking``; returns
-        None if the project does not exist."""
+        """Change ``project_name``, ``description``, ``chunking`` or
+        ``text_search_language`` (which rebuilds the chunks' full-text index
+        in the same transaction); returns None if the project does not
+        exist."""
         unknown = set(values) - set(UPDATABLE_FIELDS)
         if unknown:
             raise ValueError(f"Can not update {sorted(unknown)}.")
@@ -82,10 +87,22 @@ class ProjectModel(BaseDataModel):
                 project = session.get(Project, project_id, with_for_update=True)
                 if project is None:
                     return None
+                language = values.get("text_search_language")
+                if language is not None and language != project.text_search_language:
+                    session.execute(
+                        update(DataChunk).where(DataChunk.project_id == project_id).values(
+                            search_vector=func.to_tsvector(cast(language, REGCONFIG),
+                                                           DataChunk.chunk_text)))
                 for name, value in values.items():
                     setattr(project, name, self.strip_nul(value))
             session.refresh(project)
         return project
+
+    def text_search_languages(self) -> List[str]:
+        """The Postgres text search configurations (english, arabic, simple, ...)."""
+        with self.db_client() as session:
+            return list(session.execute(
+                text("SELECT cfgname FROM pg_ts_config ORDER BY cfgname")).scalars().all())
 
     def delete_project(self, project_id: int) -> bool:
         """Delete a project; its documents and chunks go with it (ON DELETE CASCADE)."""

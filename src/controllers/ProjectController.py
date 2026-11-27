@@ -24,6 +24,12 @@ class ProjectExistsError(Exception):
         super().__init__(f"A project named '{project_name}' already exists.")
 
 
+class UnknownTextSearchLanguageError(ValueError):
+    def __init__(self, language: str, available: List[str]):
+        super().__init__(f"Unknown text search language '{language}'. Available: "
+                         f"{', '.join(available)}.")
+
+
 def chunking_overrides(options: Optional[dict]) -> Optional[dict]:
     """Validate chunking options (against the configured defaults) and keep
     only the ones that were set, normalized. Raises ``ChunkingError``."""
@@ -54,9 +60,10 @@ class ProjectController(BaseController):
 
     async def create_project(self, project_name: str, description: Optional[str] = None,
                                    collection_name: Optional[str] = None,
-                                   chunking: Optional[dict] = None) -> Project:
+                                   chunking: Optional[dict] = None,
+                                   text_search_language: Optional[str] = None) -> Project:
         return await run_in_threadpool(self._create_project, project_name, description,
-                                       collection_name, chunking)
+                                       collection_name, chunking, text_search_language)
 
     async def get_project(self, project_id: int) -> Project:
         return await run_in_threadpool(self._get_project, project_id)
@@ -70,6 +77,9 @@ class ProjectController(BaseController):
     async def delete_project(self, project_id: int) -> None:
         await run_in_threadpool(self._delete_project, project_id)
 
+    async def text_search_languages(self) -> List[str]:
+        return await run_in_threadpool(self.project_model.text_search_languages)
+
     # ------------------------- sync implementation -------------------------
 
     def _get_project(self, project_id: int) -> Project:
@@ -78,13 +88,25 @@ class ProjectController(BaseController):
             raise ProjectNotFoundError(project_id)
         return project
 
+    def _text_search_language(self, language: Optional[str]) -> str:
+        """``language`` (default: the configured one), checked against the
+        database's text search configurations."""
+        language = (language or get_settings().TEXT_SEARCH_LANGUAGE).strip().lower()
+        available = self.project_model.text_search_languages()
+        if language not in available:
+            raise UnknownTextSearchLanguageError(language, available)
+        return language
+
     def _create_project(self, project_name: str, description: Optional[str],
-                              collection_name: Optional[str], chunking: Optional[dict]) -> Project:
+                              collection_name: Optional[str], chunking: Optional[dict],
+                              text_search_language: Optional[str] = None) -> Project:
         chunking = chunking_overrides(chunking)
+        language = self._text_search_language(text_search_language)
         try:
             project = self.project_model.create_project(
                 project_name=project_name, description=description,
                 collection_name=collection_name, chunking=chunking,
+                text_search_language=language,
             )
         except IntegrityError:
             raise ProjectExistsError(project_name)
@@ -103,6 +125,9 @@ class ProjectController(BaseController):
         if "chunking" in values:
             # An empty dict resets the project to the configured defaults.
             values["chunking"] = chunking_overrides(values["chunking"])
+        if "text_search_language" in values:
+            values["text_search_language"] = self._text_search_language(
+                values["text_search_language"])
         try:
             project = self.project_model.update_project(project_id, **values)
         except IntegrityError:

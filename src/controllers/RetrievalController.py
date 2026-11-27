@@ -4,7 +4,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from starlette.concurrency import run_in_threadpool
@@ -21,6 +21,12 @@ MAX_CANDIDATES = 500
 # Up to this many allowed documents are sent to the vector DB as a filter;
 # beyond it, hits are filtered afterwards (from a larger candidate pool).
 MAX_PUSHED_DOCUMENT_IDS = 1000
+
+MODES = ("vector", "keyword", "hybrid")
+FUSIONS = ("rrf", "relative_score")
+KEYWORD_MATCHES = ("any", "all")
+# Reciprocal rank fusion constant: 60 as in the original paper.
+DEFAULT_RRF_K = 60
 
 
 class IndexNotReadyError(Exception):
@@ -77,11 +83,19 @@ class Candidate:
     chunk: DataChunk
     score: float
     vector: Optional[List[float]] = None
+    # Hybrid: the chunk's score and 1-based rank in each list (None when the
+    # list did not return it).
+    vector_score: Optional[float] = None
+    keyword_score: Optional[float] = None
+    vector_rank: Optional[int] = None
+    keyword_rank: Optional[int] = None
 
 
 @dataclass
 class RetrievalOptions:
     top_k: int = 5
+    # vector: embeddings; keyword: Postgres full-text (BM25); hybrid: both, fused.
+    mode: str = "vector"
     score_threshold: Optional[float] = None
     neighbors: int = 0
     diversity: float = 0.0
@@ -89,6 +103,29 @@ class RetrievalOptions:
     dedupe: bool = True
     candidates: Optional[int] = None
     filters: RetrievalFilters = field(default_factory=RetrievalFilters)
+    # Hybrid: weight of the vector list (1 - alpha for the keyword list).
+    alpha: float = 0.5
+    fusion: str = "rrf"
+    rrf_k: int = DEFAULT_RRF_K
+    # Keyword: "any" query word, or "all" (web search syntax).
+    keyword_match: str = "any"
+
+    def __post_init__(self):
+        for name, allowed in (("mode", MODES), ("fusion", FUSIONS),
+                              ("keyword_match", KEYWORD_MATCHES)):
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"Unknown {name} '{getattr(self, name)}'; use one of "
+                                 f"{', '.join(allowed)}.")
+        if not 0.0 <= self.alpha <= 1.0:
+            raise ValueError("alpha must be between 0 and 1.")
+
+    @property
+    def uses_vectors(self) -> bool:
+        return self.mode in ("vector", "hybrid")
+
+    @property
+    def uses_keywords(self) -> bool:
+        return self.mode in ("keyword", "hybrid")
 
 
 # ------------------------- pure helpers -------------------------
@@ -188,19 +225,19 @@ def _unit_rows(vectors) -> np.ndarray:
     return matrix / norms
 
 
-def mmr_select(query_vector: Sequence[float], vectors: Sequence[Sequence[float]], k: int,
-               lambda_mult: float, groups: Optional[Sequence[Any]] = None,
-               max_per_group: Optional[int] = None) -> List[int]:
-    """Maximal marginal relevance: indexes of ``k`` vectors, each chosen for
-    being close to the query and far from the ones already chosen.
-    ``lambda_mult`` 1 is pure relevance, 0 pure diversity. At most
-    ``max_per_group`` indexes share a ``groups`` value."""
-    if not len(vectors) or k <= 0:
+def mmr_order(relevance: Sequence[float], similarity_to: Callable[[int], np.ndarray], k: int,
+              lambda_mult: float, groups: Optional[Sequence[Any]] = None,
+              max_per_group: Optional[int] = None) -> List[int]:
+    """Maximal marginal relevance: indexes of ``k`` candidates, each chosen
+    for its ``relevance`` and for being unlike the ones already chosen
+    (``similarity_to(i)``: the similarity of candidate ``i`` to every
+    candidate). ``lambda_mult`` 1 is pure relevance, 0 pure diversity. At
+    most ``max_per_group`` indexes share a ``groups`` value."""
+    relevance = np.asarray(relevance, dtype=np.float32)
+    if not len(relevance) or k <= 0:
         return []
-    candidates = _unit_rows(vectors)
-    relevance = candidates @ _unit_rows([query_vector])[0]
-    closest_chosen = np.full(len(candidates), -np.inf, dtype=np.float32)
-    available = np.ones(len(candidates), dtype=bool)
+    closest_chosen = np.full(len(relevance), -np.inf, dtype=np.float32)
+    available = np.ones(len(relevance), dtype=bool)
     per_group: Dict[Any, int] = defaultdict(int)
     chosen: List[int] = []
     while len(chosen) < k and available.any():
@@ -214,8 +251,70 @@ def mmr_select(query_vector: Sequence[float], vectors: Sequence[Sequence[float]]
                 continue
             per_group[groups[best]] += 1
         chosen.append(best)
-        closest_chosen = np.maximum(closest_chosen, candidates @ candidates[best])
+        closest_chosen = np.maximum(closest_chosen, similarity_to(best))
     return chosen
+
+
+def mmr_select(query_vector: Sequence[float], vectors: Sequence[Sequence[float]], k: int,
+               lambda_mult: float, groups: Optional[Sequence[Any]] = None,
+               max_per_group: Optional[int] = None) -> List[int]:
+    """MMR over embeddings: relevance and similarity are cosine similarities."""
+    if not len(vectors) or k <= 0:
+        return []
+    candidates = _unit_rows(vectors)
+    relevance = candidates @ _unit_rows([query_vector])[0]
+    return mmr_order(relevance, lambda i: candidates @ candidates[i], k, lambda_mult,
+                     groups, max_per_group)
+
+
+def word_set(text: str) -> frozenset:
+    return frozenset(re.findall(r"\w+", text.lower()))
+
+
+def mmr_select_lexical(scores: Sequence[float], texts: Sequence[str], k: int,
+                       lambda_mult: float, groups: Optional[Sequence[Any]] = None,
+                       max_per_group: Optional[int] = None) -> List[int]:
+    """MMR without embeddings (keyword and hybrid results): relevance is the
+    score relative to the best one, similarity the word overlap (Jaccard)."""
+    if not len(texts) or k <= 0:
+        return []
+    scores = np.asarray(scores, dtype=np.float32)
+    top = float(scores.max())
+    relevance = scores / top if top > 0 else np.ones_like(scores)
+    words = [word_set(text) for text in texts]
+
+    def similarity_to(i: int) -> np.ndarray:
+        chosen = words[i]
+        return np.array([len(chosen & other) / len(chosen | other) if chosen | other else 1.0
+                         for other in words], dtype=np.float32)
+
+    return mmr_order(relevance, similarity_to, k, lambda_mult, groups, max_per_group)
+
+
+def fuse_rrf(rankings: Sequence[Sequence[Any]], weights: Sequence[float],
+             k: int = DEFAULT_RRF_K) -> Dict[Any, float]:
+    """Weighted reciprocal rank fusion: each key scores
+    ``sum(weight / (k + rank))`` over the rankings (best first) it is in."""
+    fused: Dict[Any, float] = defaultdict(float)
+    for ranking, weight in zip(rankings, weights):
+        for rank, key in enumerate(ranking, start=1):
+            fused[key] += weight / (k + rank)
+    return dict(fused)
+
+
+def fuse_relative(scored: Sequence[Sequence[Tuple[Any, float]]],
+                  weights: Sequence[float]) -> Dict[Any, float]:
+    """Relative score fusion: each list's scores are min-max scaled to 0..1
+    (all 1 when they are equal), then summed with the weights."""
+    fused: Dict[Any, float] = defaultdict(float)
+    for items, weight in zip(scored, weights):
+        if not items:
+            continue
+        values = [score for _, score in items]
+        low, high = min(values), max(values)
+        for key, score in items:
+            fused[key] += weight * ((score - low) / (high - low) if high > low else 1.0)
+    return dict(fused)
 
 
 def top_by_score(candidates: Sequence[Candidate], k: int,
@@ -237,11 +336,13 @@ def top_by_score(candidates: Sequence[Candidate], k: int,
 # ------------------------- controller -------------------------
 
 class RetrievalController(BaseController):
-    """Semantic search over projects: the query is embedded with the
-    collection's model, the vector DB returns candidate chunks, which are
-    read back from Postgres (the source of truth for text and location),
-    filtered, de-duplicated, optionally diversified (MMR), and returned
-    with citations and surrounding context."""
+    """Search over projects. ``vector``: the query is embedded with the
+    collection's model and the vector DB returns candidate chunks.
+    ``keyword``: the Postgres full-text index ranks chunks with BM25.
+    ``hybrid``: both lists, fused (reciprocal rank or relative score).
+    Candidates are read back from Postgres (the source of truth for text and
+    location), filtered, de-duplicated, optionally diversified (MMR), and
+    returned with citations and surrounding context."""
 
     def __init__(self, process_controller: ProcessController):
         super().__init__()
@@ -255,10 +356,14 @@ class RetrievalController(BaseController):
     async def retrieve(self, project_ids: Sequence[int], query: Optional[str] = None,
                              vector: Optional[List[float]] = None,
                              options: Optional[RetrievalOptions] = None) -> dict:
-        if (query is None) == (vector is None):
+        options = options or RetrievalOptions()
+        if options.uses_keywords and not query:
+            raise ValueError(f"The {options.mode} mode needs a text query.")
+        if options.mode == "keyword" and vector is not None:
+            raise ValueError("The keyword mode takes a text query, not a vector.")
+        if options.mode == "vector" and (query is None) == (vector is None):
             raise ValueError("Give exactly one of query or vector.")
-        return await run_in_threadpool(self.retrieve_sync, project_ids, query, vector,
-                                       options or RetrievalOptions())
+        return await run_in_threadpool(self.retrieve_sync, project_ids, query, vector, options)
 
     # ------------------------- sync implementation -------------------------
 
@@ -271,19 +376,25 @@ class RetrievalController(BaseController):
             projects.append(project)
         return projects
 
-    def _check_indexes(self, projects: List[Project]) -> List[str]:
-        """Raise if a project can not be searched; warnings for the rest."""
+    def _check_indexes(self, projects: List[Project], uses_vectors: bool = True) -> List[str]:
+        """Raise if a project's vectors can not be searched; warnings for the
+        rest. The keyword index is in Postgres, always in step with the
+        chunks, so the keyword mode only reports documents being indexed."""
         warnings = []
         for project in projects:
-            state = self.process_controller.index_state(project)
-            if state.problem is not None:
-                raise IndexNotReadyError(state)
-            counts = state.documents
-            if counts.get("stale"):
-                warnings.append(
-                    f"Project {project.project_id}: {counts['stale']} document(s) were indexed "
-                    "into another collection or with another embedding model and may be "
-                    f"missing from the results (POST /api/v1/projects/{project.project_id}/reindex).")
+            if uses_vectors:
+                state = self.process_controller.index_state(project)
+                if state.problem is not None:
+                    raise IndexNotReadyError(state)
+                counts = state.documents
+                if counts.get("stale"):
+                    warnings.append(
+                        f"Project {project.project_id}: {counts['stale']} document(s) were "
+                        "indexed into another collection or with another embedding model and "
+                        "may be missing from the results "
+                        f"(POST /api/v1/projects/{project.project_id}/reindex).")
+            else:
+                counts = self.document_model.count_index_states(project.project_id, None)
             busy = counts.get("pending", 0) + counts.get("processing", 0)
             if busy:
                 warnings.append(f"Project {project.project_id}: {busy} document(s) are still "
@@ -292,7 +403,7 @@ class RetrievalController(BaseController):
 
     def _query_vector(self, query: Optional[str], vector: Optional[List[float]]) -> List[float]:
         embedder = self.vectordb_controller.embedding_client
-        if query is not None:
+        if vector is None:
             return embedder.embed_query(query)
         size = embedder.get_dimension()
         if len(vector) != size:
@@ -311,20 +422,79 @@ class RetrievalController(BaseController):
             wanted = max(options.top_k * 2, options.top_k + 10)
         return min(wanted, MAX_CANDIDATES)
 
+    def _vector_hits(self, projects: List[Project], query_vector: List[float], limit: int,
+                           allowed: Optional[set], with_vectors: bool, stats: dict
+                           ) -> List[Tuple[int, float, Optional[List[float]]]]:
+        """``[(chunk_id, score, vector)]`` from the vector DB, best first:
+        one search per collection (projects may share one)."""
+        push_documents = allowed is not None and len(allowed) <= MAX_PUSHED_DOCUMENT_IDS
+        by_collection: Dict[str, List[int]] = defaultdict(list)
+        for project in projects:
+            by_collection[project.collection_name].append(project.project_id)
+        hits = []
+        for collection_name, collection_projects in by_collection.items():
+            search_filters: Dict[str, Any] = {"project_id": collection_projects}
+            if push_documents:
+                search_filters["document_id"] = sorted(allowed)
+            found = self.vectordb_controller.vectordb_client.search_by_vector(
+                collection_name=collection_name, vector=query_vector, limit=limit,
+                filters=search_filters, with_vectors=with_vectors)
+            if found is None:
+                raise CollectionNotFoundError(collection_name)
+            hits.extend(found)
+        hits.sort(key=lambda hit: hit["score"], reverse=True)
+        stats["vector_candidates"] = len(hits)
+
+        results = []
+        for hit in hits:
+            try:
+                chunk_id = int(hit["id"])
+            except (TypeError, ValueError):
+                stats["missing_chunk"] += 1  # a record not written by Pagelore
+                continue
+            results.append((chunk_id, hit["score"], hit.get("vector")))
+        return results
+
+    def _keyword_hits(self, projects: List[Project], query: str, limit: int,
+                            allowed: Optional[set], options: RetrievalOptions,
+                            stats: dict, warnings: List[str]) -> List[Tuple[int, float]]:
+        """``[(chunk_id, bm25 score)]`` from the Postgres full-text index,
+        best first: one search per text search language."""
+        by_language: Dict[str, List[int]] = defaultdict(list)
+        for project in projects:
+            by_language[project.text_search_language].append(project.project_id)
+        filters = options.filters
+        hits, terms = [], {}
+        for language, language_projects in by_language.items():
+            found, terms[language] = self.chunk_model.keyword_search(
+                language_projects, query, language, limit=limit, match=options.keyword_match,
+                document_ids=sorted(allowed) if allowed is not None else None,
+                page_from=filters.page_from, page_to=filters.page_to)
+            hits.extend(found)
+        hits.sort(key=lambda hit: hit[1], reverse=True)
+        hits = hits[:limit]
+        stats["keyword_candidates"] = len(hits)
+        stats["keyword_terms"] = sorted({t for words in terms.values() for t in words})
+        if not stats["keyword_terms"]:
+            warnings.append("The query has no words the keyword index can match (only stop "
+                            f"words in {', '.join(sorted(terms))}).")
+        return hits
+
     def retrieve_sync(self, project_ids: Sequence[int], query: Optional[str],
                             vector: Optional[List[float]], options: RetrievalOptions) -> dict:
         started = time.perf_counter()
         projects = self._projects(project_ids)
         project_ids = [p.project_id for p in projects]
         filters = options.filters
-        warnings = self._check_indexes(projects)
-        stats = {"candidates": 0, "missing_chunk": 0, "filtered": 0,
-                 "below_threshold": 0, "duplicate": 0}
+        warnings = self._check_indexes(projects, options.uses_vectors)
+        stats: Dict[str, Any] = {"candidates": 0, "missing_chunk": 0, "filtered": 0,
+                                 "below_threshold": 0, "duplicate": 0}
 
         def response(results, documents):
             stats["took_ms"] = round((time.perf_counter() - started) * 1000, 1)
-            return {"query": query, "project_ids": project_ids, "results": results,
-                    "documents": documents, "stats": stats, "warnings": warnings}
+            return {"query": query, "mode": options.mode, "project_ids": project_ids,
+                    "results": results, "documents": documents, "stats": stats,
+                    "warnings": warnings}
 
         allowed = None
         if filters.filters_documents:
@@ -338,74 +508,88 @@ class RetrievalController(BaseController):
             ))
             if not allowed:
                 return response([], [])
-        push_documents = allowed is not None and len(allowed) <= MAX_PUSHED_DOCUMENT_IDS
 
-        query_vector = self._query_vector(query, vector)
         diversify = options.diversity > 0
         post_filtered = diversify or options.max_per_document is not None or \
-            filters.filters_pages or (allowed is not None and not push_documents)
+            filters.filters_pages or options.mode == "hybrid" or \
+            (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
         limit = self._candidate_count(options, post_filtered)
 
-        # One search per collection (projects may share one).
-        by_collection: Dict[str, List[int]] = defaultdict(list)
-        for project in projects:
-            by_collection[project.collection_name].append(project.project_id)
-        hits = []
-        for collection_name, collection_projects in by_collection.items():
-            search_filters: Dict[str, Any] = {"project_id": collection_projects}
-            if push_documents:
-                search_filters["document_id"] = sorted(allowed)
-            found = self.vectordb_controller.vectordb_client.search_by_vector(
-                collection_name=collection_name, vector=query_vector, limit=limit,
-                filters=search_filters, with_vectors=diversify)
-            if found is None:
-                raise CollectionNotFoundError(collection_name)
-            hits.extend(found)
-        hits.sort(key=lambda hit: hit["score"], reverse=True)
-        stats["candidates"] = len(hits)
+        query_vector = None
+        vector_hits: List[Tuple[int, float, Optional[List[float]]]] = []
+        keyword_hits: List[Tuple[int, float]] = []
+        if options.uses_vectors:
+            query_vector = self._query_vector(query, vector)
+            vector_hits = self._vector_hits(
+                projects, query_vector, limit, allowed,
+                with_vectors=diversify and options.mode == "vector", stats=stats)
+        if options.uses_keywords:
+            keyword_hits = self._keyword_hits(projects, query, limit, allowed, options,
+                                              stats, warnings)
+        stats["candidates"] = len(vector_hits) + len(keyword_hits)
 
-        chunk_ids = []
-        for hit in hits:
-            try:
-                chunk_ids.append(int(hit["id"]))
-            except (TypeError, ValueError):
-                chunk_ids.append(None)  # a record not written by Pagelore
         chunks = {c.chunk_id: c for c in self.chunk_model.get_chunks(
-            [i for i in chunk_ids if i is not None], project_ids=project_ids)}
+            list(dict.fromkeys([h[0] for h in vector_hits] + [h[0] for h in keyword_hits])),
+            project_ids=project_ids)}
 
-        candidates: List[Candidate] = []
-        seen_ids, seen_texts = set(), set()
-        for hit, chunk_id in zip(hits, chunk_ids):
+        def usable(chunk_id: int, seen: set) -> Optional[DataChunk]:
+            """The hit's chunk, unless it is gone, repeated or filtered out."""
             chunk = chunks.get(chunk_id)
-            if chunk is None or chunk_id in seen_ids:
+            if chunk is None or chunk_id in seen:
                 stats["missing_chunk"] += 1
-                continue
-            seen_ids.add(chunk_id)
+                return None
+            seen.add(chunk_id)
             if (allowed is not None and chunk.document_id not in allowed) or \
                     (filters.filters_pages and not filters.page_matches(chunk.chunk_metadata)):
                 stats["filtered"] += 1
-                continue
-            if options.score_threshold is not None and hit["score"] < options.score_threshold:
+                return None
+            return chunk
+
+        seen_vector, seen_keyword = set(), set()
+        vector_list = [(cid, score, vec) for cid, score, vec in vector_hits
+                       if usable(cid, seen_vector) is not None]
+        keyword_list = [(cid, score) for cid, score in keyword_hits
+                        if usable(cid, seen_keyword) is not None]
+
+        if options.mode == "vector":
+            ranked = [Candidate(chunks[cid], score, vector=vec) for cid, score, vec in vector_list]
+        elif options.mode == "keyword":
+            ranked = [Candidate(chunks[cid], score) for cid, score in keyword_list]
+        else:
+            ranked = self._fuse(chunks, vector_list, keyword_list, options)
+
+        candidates: List[Candidate] = []
+        seen_texts = set()
+        for candidate in ranked:
+            if options.score_threshold is not None and candidate.score < options.score_threshold:
                 stats["below_threshold"] += 1
                 continue
             if options.dedupe:
-                key = dedupe_key(chunk.chunk_text)
+                key = dedupe_key(candidate.chunk.chunk_text)
                 if key in seen_texts:
                     stats["duplicate"] += 1
                     continue
                 seen_texts.add(key)
-            candidates.append(Candidate(chunk=chunk, score=hit["score"], vector=hit.get("vector")))
+            candidates.append(candidate)
 
-        if diversify and candidates and all(c.vector is not None for c in candidates):
-            order = mmr_select(query_vector, [c.vector for c in candidates], options.top_k,
-                               lambda_mult=1.0 - options.diversity,
-                               groups=[c.chunk.document_id for c in candidates],
-                               max_per_group=options.max_per_document)
-            selected = [candidates[i] for i in order]
-        else:
-            if diversify and candidates:
+        groups = [c.chunk.document_id for c in candidates]
+        if diversify and candidates and options.mode == "vector":
+            if all(c.vector is not None for c in candidates):
+                order = mmr_select(query_vector, [c.vector for c in candidates], options.top_k,
+                                   lambda_mult=1.0 - options.diversity, groups=groups,
+                                   max_per_group=options.max_per_document)
+                selected = [candidates[i] for i in order]
+            else:
                 warnings.append("The vector DB did not return stored vectors, so the results "
                                 "are ranked by score only (diversity ignored).")
+                selected = top_by_score(candidates, options.top_k, options.max_per_document)
+        elif diversify and candidates:
+            order = mmr_select_lexical([c.score for c in candidates],
+                                       [c.chunk.chunk_text for c in candidates], options.top_k,
+                                       lambda_mult=1.0 - options.diversity, groups=groups,
+                                       max_per_group=options.max_per_document)
+            selected = [candidates[i] for i in order]
+        else:
             selected = top_by_score(candidates, options.top_k, options.max_per_document)
 
         documents = {d.document_id: d for d in self.document_model.get_documents(
@@ -430,6 +614,11 @@ class RetrievalController(BaseController):
                 "metadata": metadata,
                 "citation": format_citation(file_name, metadata),
             }
+            if options.mode == "hybrid":
+                result.update(vector_score=candidate.vector_score,
+                              vector_rank=candidate.vector_rank,
+                              keyword_score=candidate.keyword_score,
+                              keyword_rank=candidate.keyword_rank)
             if chunk.chunk_id in contexts:
                 result["context"], result["context_chunks"] = contexts[chunk.chunk_id]
             results.append(result)
@@ -452,6 +641,35 @@ class RetrievalController(BaseController):
                 summary["best_score"] = max(summary["best_score"], candidate.score)
 
         return response(results, list(summaries.values()))
+
+    @staticmethod
+    def _fuse(chunks: Dict[int, DataChunk],
+              vector_list: List[Tuple[int, float, Optional[List[float]]]],
+              keyword_list: List[Tuple[int, float]],
+              options: RetrievalOptions) -> List[Candidate]:
+        """One ranking from the vector and keyword lists, best first."""
+        weights = (options.alpha, 1.0 - options.alpha)
+        vector_scores = [(cid, score) for cid, score, _ in vector_list]
+        if options.fusion == "rrf":
+            fused = fuse_rrf([[cid for cid, _ in vector_scores],
+                              [cid for cid, _ in keyword_list]], weights, options.rrf_k)
+        else:
+            fused = fuse_relative([vector_scores, keyword_list], weights)
+
+        by_vector = {cid: (rank, score) for rank, (cid, score) in enumerate(vector_scores, 1)}
+        by_keyword = {cid: (rank, score) for rank, (cid, score) in enumerate(keyword_list, 1)}
+        ranked = []
+        for chunk_id, score in fused.items():
+            v_rank, v_score = by_vector.get(chunk_id, (None, None))
+            k_rank, k_score = by_keyword.get(chunk_id, (None, None))
+            ranked.append(Candidate(chunks[chunk_id], score, vector_score=v_score,
+                                    vector_rank=v_rank, keyword_score=k_score,
+                                    keyword_rank=k_rank))
+        # Ties (e.g. alpha 0 or 1): the better rank in either list first.
+        ranked.sort(key=lambda c: (-c.score, min(c.vector_rank or MAX_CANDIDATES + 1,
+                                                 c.keyword_rank or MAX_CANDIDATES + 1),
+                                   c.chunk.chunk_id))
+        return ranked
 
     def _contexts(self, selected: List[Candidate], neighbors: int) -> Dict[int, tuple]:
         """Per chunk: its text with ``neighbors`` chunks on each side, and the

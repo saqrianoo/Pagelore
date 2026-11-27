@@ -1,9 +1,9 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from controllers.RetrievalController import (MAX_CANDIDATES, RetrievalFilters,
+from controllers.RetrievalController import (DEFAULT_RRF_K, MAX_CANDIDATES, RetrievalFilters,
                                              RetrievalOptions)
 from .vectordb import Text, Vector, _exactly_one
 
@@ -58,14 +58,33 @@ class RetrievalFiltersModel(BaseModel):
 
 class RetrieveRequest(BaseModel):
     query: Optional[Text] = Field(
-        None, description="Text embedded with the collection's embedding model.")
+        None, description="The search text: embedded with the collection's embedding model "
+                          "and/or matched against the keyword index, depending on `mode`.")
     vector: Optional[Vector] = Field(
         None, description="A query vector computed with the same embedding model, instead of "
-                          "text.")
+                          "embedding `query` (vector mode), or alongside it (hybrid mode).")
+    mode: Literal["vector", "keyword", "hybrid"] = Field(
+        "vector", description="vector: semantic similarity of embeddings. keyword: Postgres "
+                              "full-text search ranked with BM25 (exact words, names, codes). "
+                              "hybrid: both lists fused into one ranking.")
     top_k: int = Field(5, ge=1, le=100, description="Results to return.")
     score_threshold: Optional[float] = Field(
-        None, description="Drop results scoring below this (cosine similarity for most "
-                          "backends: higher is closer).")
+        None, description="Drop results scoring below this. The scale depends on the mode: "
+                          "vector: the backend's similarity (cosine for most: higher is closer); "
+                          "keyword: BM25 (unbounded); hybrid: the fused score.")
+    alpha: float = Field(
+        0.5, ge=0.0, le=1.0, description="Hybrid: the vector list's weight; the keyword list "
+                                         "gets 1 - alpha (1 = vectors only, 0 = keywords only).")
+    fusion: Literal["rrf", "relative_score"] = Field(
+        "rrf", description="Hybrid: rrf adds weight / (rrf_k + rank) from each list (ranks "
+                           "only, robust); relative_score adds the weighted scores, each list "
+                           "min-max scaled to 0-1.")
+    rrf_k: int = Field(DEFAULT_RRF_K, ge=1, le=1000,
+                       description="Hybrid with rrf: higher values flatten the rank curve.")
+    keyword_match: Literal["any", "all"] = Field(
+        "any", description="Keyword / hybrid: any = chunks with any query word, best BM25 "
+                           "first; all = web search syntax: every word must appear, "
+                           "\"quoted phrases\", -excluded words and OR.")
     filters: Optional[RetrievalFiltersModel] = None
     neighbors: int = Field(
         0, ge=0, le=10, description="Add each result's surrounding text: this many chunks "
@@ -78,12 +97,18 @@ class RetrieveRequest(BaseModel):
     dedupe: bool = Field(True, description="Drop results whose text repeats a better one.")
     candidates: Optional[int] = Field(
         None, ge=1, le=MAX_CANDIDATES,
-        description="Records fetched from the vector DB before filtering, de-duplicating and "
-                    "diversifying (default: chosen from top_k and the options).")
+        description="Records fetched from each list (vector DB / keyword index) before "
+                    "filtering, de-duplicating and diversifying (default: chosen from top_k "
+                    "and the options).")
 
     @model_validator(mode="after")
     def _check(self):
-        _exactly_one(self, "query", "vector")
+        if self.mode == "vector":
+            _exactly_one(self, "query", "vector")
+        elif self.query is None:
+            raise ValueError(f"The {self.mode} mode needs a text query.")
+        elif self.mode == "keyword" and self.vector is not None:
+            raise ValueError("The keyword mode takes a text query, not a vector.")
         if self.candidates is not None and self.candidates < self.top_k:
             raise ValueError("candidates must be at least top_k.")
         return self
@@ -91,7 +116,12 @@ class RetrieveRequest(BaseModel):
     def to_options(self) -> RetrievalOptions:
         return RetrievalOptions(
             top_k=self.top_k,
+            mode=self.mode,
             score_threshold=self.score_threshold,
+            alpha=self.alpha,
+            fusion=self.fusion,
+            rrf_k=self.rrf_k,
+            keyword_match=self.keyword_match,
             neighbors=self.neighbors,
             diversity=self.diversity,
             max_per_document=self.max_per_document,
@@ -127,6 +157,12 @@ class RetrievalResult(BaseModel):
         None, description="With `neighbors`: the chunk with its surrounding chunks.")
     context_chunks: Optional[List[int]] = Field(
         None, description="With `neighbors`: [first, last] chunk_index of `context`.")
+    vector_score: Optional[float] = Field(
+        None, description="Hybrid: the score in the vector list (absent if it was not in that list).")
+    vector_rank: Optional[int] = Field(None, description="Hybrid: the rank in the vector list.")
+    keyword_score: Optional[float] = Field(
+        None, description="Hybrid: the BM25 score (absent if no query word matched).")
+    keyword_rank: Optional[int] = Field(None, description="Hybrid: the rank in the keyword list.")
 
 
 class RetrievedDocument(BaseModel):
@@ -142,7 +178,14 @@ class RetrievedDocument(BaseModel):
 
 
 class RetrievalStats(BaseModel):
-    candidates: int = Field(description="Records the vector DB returned.")
+    candidates: int = Field(description="Records the vector DB and / or the keyword index "
+                                        "returned.")
+    vector_candidates: Optional[int] = Field(None, description="Records the vector DB returned.")
+    keyword_candidates: Optional[int] = Field(
+        None, description="Chunks the keyword index matched.")
+    keyword_terms: Optional[List[str]] = Field(
+        None, description="The normalized (stemmed, stop words removed) query words the "
+                          "keyword index searched for.")
     missing_chunk: int = Field(description="Records without a chunk row (deleted meanwhile, "
                                            "or not written by Pagelore).")
     filtered: int = Field(description="Dropped by the document / page filters.")
@@ -153,6 +196,7 @@ class RetrievalStats(BaseModel):
 
 class RetrieveResponse(BaseModel):
     query: Optional[str] = None
+    mode: str
     project_ids: List[int]
     results: List[RetrievalResult]
     documents: List[RetrievedDocument]

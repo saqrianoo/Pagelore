@@ -1,7 +1,8 @@
 from .pagelore_base import SQLAlchemyBase
-from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Integer, Text,
+from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Index, Integer, Text,
                         UniqueConstraint, func)
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.orm import deferred
 
 
 class DataChunk(SQLAlchemyBase):
@@ -21,12 +22,17 @@ class DataChunk(SQLAlchemyBase):
     chunk_index = Column(Integer, nullable=False)
     chunk_text = Column(Text, nullable=False)
     chunk_metadata = Column(JSONB, nullable=True)
+    # Full-text index of chunk_text, built with the project's
+    # text_search_language (keyword and hybrid retrieval). Not loaded with
+    # the chunk.
+    search_vector = deferred(Column(TSVECTOR, nullable=True))
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Also the index for "chunks of a document" (document_id leads).
     __table_args__ = (
         UniqueConstraint("document_id", "chunk_index"),
+        Index("ix_chunks_search_vector", "search_vector", postgresql_using="gin"),
     )
 
     def to_dict(self) -> dict:

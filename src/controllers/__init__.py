@@ -11,7 +11,8 @@ from .ProcessController import (
     ReindexConflictError,
 )
 from .RetrievalController import IndexNotReadyError, RetrievalController
-from .ProjectController import ProjectController, ProjectExistsError, ProjectNotFoundError
+from .ProjectController import (ProjectController, ProjectExistsError, ProjectNotFoundError,
+                                UnknownTextSearchLanguageError)
 from .VectorDBController import (
     CollectionNotFoundError,
     EmbeddingModelMismatchError,

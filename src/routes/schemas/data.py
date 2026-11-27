@@ -9,6 +9,8 @@ from .vectordb import COLLECTION_NAME_PATTERN
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
                                                max_length=128)]
 Description = Annotated[str, StringConstraints(max_length=10_000)]
+TextSearchLanguage = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True,
+                                                     min_length=1, max_length=63)]
 
 Strategy = Literal["auto", "fixed", "token", "recursive", "sentence", "paragraph", "page",
                    "markdown", "code", "semantic", "table", "json"]
@@ -69,6 +71,11 @@ class CreateProjectRequest(BaseModel):
                           "naming the same collection share it.")
     chunking: Optional[ChunkingOptions] = Field(
         None, description="Default chunking for this project's uploads.")
+    text_search_language: Optional[TextSearchLanguage] = Field(
+        None, description="Postgres text search configuration of the keyword index: english, "
+                          "arabic, french, ..., or simple (no stemming, any language). "
+                          "Default: TEXT_SEARCH_LANGUAGE. GET /api/v1/data/text-search-languages "
+                          "lists them.")
 
 
 class UpdateProjectRequest(BaseModel):
@@ -79,6 +86,9 @@ class UpdateProjectRequest(BaseModel):
     chunking: Optional[ChunkingOptions] = Field(
         None, description="Replaces the project's chunking options ({} resets them). "
                           "Applies to new uploads and re-processing.")
+    text_search_language: Optional[TextSearchLanguage] = Field(
+        None, description="Rebuilds the keyword index of the project's chunks in this "
+                          "language (no re-embedding).")
 
 
 class ProjectResponse(BaseModel):
@@ -87,8 +97,14 @@ class ProjectResponse(BaseModel):
     description: Optional[str] = None
     collection_name: Optional[str] = None
     chunking: Optional[Dict[str, Any]] = None
+    text_search_language: str
     created_at: datetime
     updated_at: datetime
+
+
+class TextSearchLanguagesResponse(BaseModel):
+    default: str = Field(description="TEXT_SEARCH_LANGUAGE: the language of new projects.")
+    languages: List[str]
 
 
 class ProjectListResponse(BaseModel):

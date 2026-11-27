@@ -307,7 +307,8 @@ class ProcessController(BaseController):
                                "char_end": chunk.char_end},
         } for chunk in chunks]
         chunk_ids = self.chunk_model.insert_many_chunks(
-            project_id=project.project_id, document_id=document.document_id, chunks=rows)
+            project_id=project.project_id, document_id=document.document_id, chunks=rows,
+            text_search_language=project.text_search_language)
 
         records = []
         for chunk_id, row in zip(chunk_ids, rows):

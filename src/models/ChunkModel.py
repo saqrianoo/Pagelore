@@ -1,9 +1,64 @@
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, delete, func, insert, or_, select
+from sqlalchemy import and_, bindparam, cast, delete, func, insert, or_, select, text
+from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
 from .db_schemes import DataChunk
+
+# BM25 parameters: term frequency saturation and length normalization.
+BM25_K1 = 1.2
+BM25_B = 0.75
+
+
+def tsquery_any(lexemes: Sequence[str]) -> str:
+    """A tsquery matching any of ``lexemes`` (already normalized), as text."""
+    quoted = ("'" + lexeme.replace("\\", "\\\\").replace("'", "''") + "'"
+              for lexeme in lexemes)
+    return " | ".join(quoted)
+
+
+# Ranks the chunks that match a tsquery with BM25: term frequencies come from
+# the chunks' tsvectors, document frequencies from the matching chunks (every
+# chunk holding a query term matches), N from the documents' chunk counts.
+# Chunk length is its number of distinct lexemes, averaged over the matches.
+KEYWORD_SEARCH_SQL = """
+WITH matched AS (
+    SELECT c.chunk_id, c.search_vector AS sv, length(c.search_vector) AS dl
+    FROM chunks AS c
+    JOIN documents AS d ON d.document_id = c.document_id
+    WHERE c.project_id = ANY(:project_ids)
+      AND d.status = 'indexed'
+      AND c.search_vector @@ {tsquery}
+      {conditions}
+),
+terms AS (
+    SELECT m.chunk_id, m.dl, t.lexeme, coalesce(cardinality(t.positions), 1) AS tf
+    FROM matched AS m
+    CROSS JOIN LATERAL unnest(m.sv) AS t(lexeme, positions, weights)
+    WHERE t.lexeme = ANY(:lexemes)
+),
+df AS (
+    SELECT lexeme, count(*) AS n FROM terms GROUP BY lexeme
+),
+corpus AS (
+    SELECT greatest(
+               (SELECT coalesce(sum(d.chunk_count), 0) FROM documents AS d
+                WHERE d.project_id = ANY(:project_ids) AND d.status = 'indexed'
+                {document_conditions}),
+               (SELECT count(*) FROM matched))::float8 AS n,
+           greatest((SELECT avg(dl) FROM matched), 1)::float8 AS avgdl
+)
+SELECT t.chunk_id,
+       sum(ln(1 + (corpus.n - df.n + 0.5) / (df.n + 0.5))
+           * t.tf * (:k1 + 1) / (t.tf + :k1 * (1 - :b + :b * t.dl / corpus.avgdl))) AS score
+FROM terms AS t
+JOIN df USING (lexeme)
+CROSS JOIN corpus
+GROUP BY t.chunk_id
+ORDER BY score DESC, t.chunk_id
+LIMIT :limit
+"""
 
 
 class ChunkModel(BaseDataModel):
@@ -23,27 +78,96 @@ class ChunkModel(BaseDataModel):
         return instance
 
     def insert_many_chunks(self, project_id: int, document_id: int, chunks: List[dict],
+                                 text_search_language: str = "simple",
                                  batch_size: int = INSERT_BATCH_SIZE) -> List[int]:
         """Insert ``[{"chunk_index", "chunk_text", "chunk_metadata"}]`` in one
-        transaction; returns the new ``chunk_id``s in the same order."""
+        transaction, with their full-text index built in
+        ``text_search_language``; returns the new ``chunk_id``s in the same
+        order."""
         rows = [{
-            "project_id": project_id,
-            "document_id": document_id,
-            "chunk_index": chunk["chunk_index"],
-            "chunk_text": self.strip_nul(chunk["chunk_text"]),
-            "chunk_metadata": self.strip_nul(chunk.get("chunk_metadata")),
+            "p_project_id": project_id,
+            "p_document_id": document_id,
+            "p_chunk_index": chunk["chunk_index"],
+            "p_chunk_text": self.strip_nul(chunk["chunk_text"]),
+            "p_chunk_metadata": self.strip_nul(chunk.get("chunk_metadata")),
+            "p_language": text_search_language,
         } for chunk in chunks]
+        statement = insert(DataChunk).values(
+            project_id=bindparam("p_project_id"),
+            document_id=bindparam("p_document_id"),
+            chunk_index=bindparam("p_chunk_index"),
+            chunk_text=bindparam("p_chunk_text"),
+            chunk_metadata=bindparam("p_chunk_metadata", type_=DataChunk.__table__.c.chunk_metadata.type),
+            search_vector=func.to_tsvector(cast(bindparam("p_language"), REGCONFIG),
+                                           bindparam("p_chunk_text")),
+        ).returning(DataChunk.chunk_id, sort_by_parameter_order=True)
 
         chunk_ids: List[int] = []
         with self.db_client() as session:
             with session.begin():
                 for i in range(0, len(rows), batch_size):
                     chunk_ids.extend(session.execute(
-                        insert(DataChunk).returning(DataChunk.chunk_id,
-                                                    sort_by_parameter_order=True),
-                        rows[i:i + batch_size],
-                    ).scalars().all())
+                        statement, rows[i:i + batch_size]).scalars().all())
         return chunk_ids
+
+    def query_terms(self, query: str, text_search_language: str) -> List[str]:
+        """The words of ``query`` as the full-text index stores them
+        (stemmed, without stop words), sorted."""
+        with self.db_client() as session:
+            terms = session.execute(
+                select(func.tsvector_to_array(func.to_tsvector(
+                    cast(text_search_language, REGCONFIG), query)))
+            ).scalar_one()
+        return list(terms or [])
+
+    def keyword_search(self, project_ids: Sequence[int], query: str, text_search_language: str,
+                             limit: int, match: str = "any",
+                             document_ids: Optional[Sequence[int]] = None,
+                             page_from: Optional[int] = None,
+                             page_to: Optional[int] = None) -> Tuple[List[Tuple[int, float]],
+                                                                     List[str]]:
+        """Chunks of indexed documents matching ``query``, best first, as
+        ``[(chunk_id, bm25 score)]``, and the query's terms.
+
+        ``match`` "any": chunks holding at least one query term. "all": web
+        search syntax (``websearch_to_tsquery``): every word, "quoted phrases",
+        ``or``, ``-excluded``."""
+        if match not in ("any", "all"):
+            raise ValueError(f"Unknown keyword match '{match}'; use any or all.")
+        terms = self.query_terms(query, text_search_language)
+        if not terms or not project_ids or (document_ids is not None and not document_ids):
+            return [], terms
+
+        params = {"project_ids": list(project_ids), "lexemes": terms, "limit": limit,
+                  "k1": BM25_K1, "b": BM25_B, "language": text_search_language}
+        if match == "any":
+            tsquery = "CAST(:tsquery AS tsquery)"
+            params["tsquery"] = tsquery_any(terms)
+        else:
+            tsquery = "websearch_to_tsquery(CAST(:language AS regconfig), :query)"
+            params["query"] = query
+
+        conditions, document_conditions = [], ""
+        if document_ids is not None:
+            conditions.append("AND c.document_id = ANY(:document_ids)")
+            document_conditions = "AND d.document_id = ANY(:document_ids)"
+            params["document_ids"] = list(document_ids)
+        # Chunks whose pages overlap the range (as RetrievalFilters.page_matches).
+        if page_from is not None or page_to is not None:
+            conditions.append("AND c.chunk_metadata ? 'page_start'")
+        if page_from is not None:
+            conditions.append("AND coalesce((c.chunk_metadata->>'page_end')::int, "
+                              "(c.chunk_metadata->>'page_start')::int) >= :page_from")
+            params["page_from"] = page_from
+        if page_to is not None:
+            conditions.append("AND (c.chunk_metadata->>'page_start')::int <= :page_to")
+            params["page_to"] = page_to
+
+        sql = KEYWORD_SEARCH_SQL.format(tsquery=tsquery, conditions="\n      ".join(conditions),
+                                        document_conditions=document_conditions)
+        with self.db_client() as session:
+            rows = session.execute(text(sql), params).all()
+        return [(int(row.chunk_id), float(row.score)) for row in rows], terms
 
     def delete_chunks_by_document(self, document_id: int) -> int:
         with self.db_client() as session:

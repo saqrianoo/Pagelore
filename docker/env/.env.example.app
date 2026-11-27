@@ -40,6 +40,8 @@ FILE_KEEP_ORIGINALS=true
 CHUNKING_STRATEGY="auto"
 CHUNK_SIZE=1000
 CHUNK_OVERLAP=200
+# Keyword index language of new projects (english, arabic, ..., simple).
+TEXT_SEARCH_LANGUAGE="english"
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;
 # legacy .doc/.xls/.ppt need LibreOffice (see docker/pagelore/Dockerfile).
 OCR_LANGUAGES="eng"
