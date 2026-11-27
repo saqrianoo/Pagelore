@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from utils.config import get_settings
+from utils.openapi import openapi_with_file_pickers
 from contextlib import ExitStack, asynccontextmanager
 from routes import (base_router, data_router, embeddings_router, ingest_router,
                     projects_router, rerank_router, retrieval_router, vectordb_router)
@@ -130,6 +131,9 @@ app.include_router(ingest_router)
 app.include_router(data_router)
 app.include_router(retrieval_router)
 app.include_router(rerank_router)
+
+# File pickers instead of text boxes for uploads on the /docs page.
+app.openapi = openapi_with_file_pickers(app)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
