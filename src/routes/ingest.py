@@ -1,0 +1,236 @@
+"""Documents from text / JSON, web pages (a URL or a whole site) and S3, and
+re-syncing web and S3 documents with their source."""
+import shutil
+import tempfile
+from collections import Counter
+from typing import Annotated, Any, Dict, List, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Path
+from starlette.concurrency import run_in_threadpool
+
+from controllers import IngestController, IngestReport, ReceivedFile
+from controllers.IngestController import TextItem
+from models.db_schemes import Project
+from models.metadata_filter import validate_metadata
+from stores.sources.web import CrawlOptions
+from .dependencies import get_ingest_controller
+from .errors import ingestion_http_errors
+from .schemas.data import UploadResponse
+from .schemas.ingest import S3IngestRequest, SyncRequest, TextIngestRequest, UrlIngestRequest
+
+ingest_router = APIRouter(
+    prefix="/api/v1/projects",
+    tags=["api_v1", "projects"],
+)
+
+Ingest = Annotated[IngestController, Depends(get_ingest_controller)]
+ProjectId = Annotated[int, Path(ge=1)]
+
+INGEST_RESPONSES = {
+    400: {"description": "A bad URL, key or option."},
+    403: {"description": "The URL or bucket is not allowed (private network, S3_BUCKETS)."},
+    404: {"description": "Project not found."},
+    409: {"description": "The source is not available here (e.g. boto3 not installed)."},
+    422: {"description": "Invalid chunking options."},
+    502: {"description": "The source failed (HTTP error, S3 error)."},
+}
+
+
+def merge_metadata(*parts: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Later parts win; None when every part is None (a new version then
+    keeps the previous version's metadata)."""
+    if all(part is None for part in parts):
+        return None
+    merged: Dict[str, Any] = {}
+    for part in parts:
+        merged.update(part or {})
+    return validate_metadata(merged)
+
+
+def _response(project_id: int, results: List[ReceivedFile], processing: str,
+              report: Optional[IngestReport] = None) -> dict:
+    return {
+        "project_id": project_id,
+        "results": [item.to_dict() for item in results],
+        "counts": dict(Counter(item.status for item in results)),
+        "processing": processing,
+        "stats": report.stats if report else {},
+        "warnings": report.warnings if report else [],
+    }
+
+
+async def finish_ingest(ingest: IngestController, project: Project,
+                        received: List[ReceivedFile], process: bool, background: bool,
+                        chunking: Optional[dict], work_dir: str,
+                        background_tasks: BackgroundTasks) -> str:
+    """Process what was received (inline, or as a background task that
+    deletes ``work_dir`` afterwards); returns the processing mode. Deletes
+    ``work_dir`` itself unless a background task will."""
+    to_process = ingest.select_for_processing(received) if process else []
+    if to_process and background:
+        background_tasks.add_task(ingest.process_and_clean, project, received, chunking,
+                                  work_dir)
+        return "background"
+    try:
+        if to_process:
+            await run_in_threadpool(ingest.process_received, project, received, chunking)
+            return "inline"
+        return "none"
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def _start(ingest: IngestController, project_id: int, chunking) -> tuple:
+    """The project and the request's chunking options (checked before
+    anything is stored)."""
+    project = await run_in_threadpool(ingest.processor.get_project, project_id)
+    options = chunking.to_options() if chunking else None
+    ingest.processor.chunking_config(project, options)
+    return project, options
+
+
+@ingest_router.post("/{project_id}/documents/text", response_model=UploadResponse,
+                    responses=INGEST_RESPONSES)
+async def ingest_text(project_id: ProjectId, request: TextIngestRequest,
+                      background_tasks: BackgroundTasks, ingest: Ingest):
+    """Text, Markdown, HTML or JSON sent in the request: each item becomes a
+    document. Sending an item again with the same ``external_id`` (or
+    ``file_name``) and other content makes a new version of it."""
+    with ingestion_http_errors("Text ingest"):
+        project, options = await _start(ingest, project_id, request.chunking)
+        items = []
+        for item in request.items:
+            is_json = "json_value" in item.model_fields_set
+            items.append(TextItem(
+                content=ingest.json_text(item.json_value) if is_json else item.text,
+                format="json" if is_json else item.format,
+                file_name=item.file_name, external_id=item.external_id,
+                metadata=merge_metadata(request.metadata, item.metadata)))
+        work_dir = tempfile.mkdtemp(prefix="pagelore-text-")
+        try:
+            received = await run_in_threadpool(ingest.ingest_text, project_id, items, work_dir,
+                                               request.on_conflict)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        mode = await finish_ingest(ingest, project, received, request.process,
+                                   request.background, options, work_dir, background_tasks)
+    return _response(project_id, received, mode)
+
+
+@ingest_router.post("/{project_id}/documents/url", response_model=UploadResponse,
+                    responses=INGEST_RESPONSES)
+async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest,
+                      background_tasks: BackgroundTasks, ingest: Ingest):
+    """Fetch web pages or files (any supported type), each becoming a
+    document keyed by its URL. With ``max_depth`` the links of HTML pages
+    are followed (same site by default), and with ``use_sitemaps`` (or a
+    sitemap URL) the sites' sitemaps are read: a whole site is imported, up
+    to ``max_pages``. Pages fetched before are asked for with their ETag /
+    Last-Modified and only re-imported when they changed.
+
+    URLs on private networks are refused (unless URL_ALLOW_PRIVATE_NETWORKS),
+    robots.txt is obeyed (unless ``respect_robots_txt`` is false), and
+    requests are spaced by URL_CRAWL_DELAY_MS.
+
+    ``background`` returns at once: the import is logged and its documents
+    appear in the project as they are stored."""
+    settings = ingest.settings
+    warnings: List[str] = []
+    limit = settings.URL_MAX_PAGES
+    max_pages = request.max_pages or limit
+    if max_pages > limit:
+        warnings.append(f"max_pages was lowered to {limit} (URL_MAX_PAGES).")
+        max_pages = limit
+    crawl = CrawlOptions(max_depth=request.max_depth, max_pages=max_pages,
+                         same_domain=request.same_domain, include=list(request.include),
+                         exclude=list(request.exclude), use_sitemaps=request.use_sitemaps,
+                         respect_robots_txt=request.respect_robots_txt)
+    with ingestion_http_errors("URL ingest"):
+        project, options = await _start(ingest, project_id, request.chunking)
+        seeds = ingest.check_urls(request.urls)  # refuse bad URLs before fetching
+        work_dir = tempfile.mkdtemp(prefix="pagelore-url-")
+
+        def job() -> IngestReport:
+            return ingest.ingest_urls(project_id, seeds, crawl, work_dir, request.metadata,
+                                      request.on_conflict)
+
+        if request.background:
+            background_tasks.add_task(ingest.run_in_background, "URL import", project, job,
+                                      request.process, options, work_dir)
+            return {**_response(project_id, [], "background"), "warnings": warnings}
+        try:
+            report = await run_in_threadpool(job)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        report.warnings = warnings + report.warnings
+        mode = await finish_ingest(ingest, project, report.results, request.process, False,
+                                   options, work_dir, background_tasks)
+    return _response(project_id, report.results, mode, report)
+
+
+@ingest_router.post("/{project_id}/documents/s3", response_model=UploadResponse,
+                    responses=INGEST_RESPONSES)
+async def ingest_s3(project_id: ProjectId, request: S3IngestRequest,
+                    background_tasks: BackgroundTasks, ingest: Ingest):
+    """Import S3 objects (or from S3-compatible storage) under ``prefix``, or
+    exactly ``keys``; each becomes a document keyed ``s3://bucket/key``.
+    Objects whose ETag did not change since they were imported are not
+    downloaded again. Credentials come from the server's S3_* settings;
+    S3_BUCKETS limits the buckets."""
+    with ingestion_http_errors("S3 ingest"):
+        project, options = await _start(ingest, project_id, request.chunking)
+        reader = await run_in_threadpool(ingest.s3_reader)
+        reader.check_bucket(request.bucket)
+        work_dir = tempfile.mkdtemp(prefix="pagelore-s3-")
+
+        def job() -> IngestReport:
+            return ingest.ingest_s3(project_id, request.bucket, work_dir, request.prefix,
+                                    request.keys, request.include, request.exclude,
+                                    request.max_objects, request.metadata, request.on_conflict,
+                                    reader=reader)
+
+        if request.background:
+            background_tasks.add_task(ingest.run_in_background, "S3 import", project, job,
+                                      request.process, options, work_dir)
+            return _response(project_id, [], "background")
+        try:
+            report = await run_in_threadpool(job)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        mode = await finish_ingest(ingest, project, report.results, request.process, False,
+                                   options, work_dir, background_tasks)
+    return _response(project_id, report.results, mode, report)
+
+
+@ingest_router.post("/{project_id}/sync", response_model=UploadResponse,
+                    responses=INGEST_RESPONSES)
+async def sync_project(project_id: ProjectId, request: SyncRequest,
+                       background_tasks: BackgroundTasks, ingest: Ingest):
+    """Re-read the project's web and S3 documents (or ``document_ids``):
+    unchanged ones stay (``unchanged``); changed ones get a new version,
+    indexed with the chunking options of the version it replaces, which is
+    then deleted; gone ones (HTTP 404 / 410, no such key) are ``missing``, or
+    ``deleted`` with ``delete_missing``. New pages or objects are not
+    discovered: import the URL / prefix again for that."""
+    with ingestion_http_errors("Sync"):
+        project = await run_in_threadpool(ingest.processor.get_project, project_id)
+        work_dir = tempfile.mkdtemp(prefix="pagelore-sync-")
+
+        def job() -> IngestReport:
+            return ingest.sync(project, work_dir, request.document_ids, request.delete_missing)
+
+        if request.background:
+            background_tasks.add_task(ingest.run_in_background, "Sync", project, job, True,
+                                      None, work_dir)
+            return _response(project_id, [], "background")
+        try:
+            report = await run_in_threadpool(job)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        mode = await finish_ingest(ingest, project, report.results, True, False, None,
+                                   work_dir, background_tasks)
+    return _response(project_id, report.results, mode, report)

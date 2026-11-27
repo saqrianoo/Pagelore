@@ -3,9 +3,10 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from utils.config import get_settings
 from contextlib import ExitStack, asynccontextmanager
-from routes import (base_router, data_router, embeddings_router, projects_router,
-                    retrieval_router, vectordb_router)
+from routes import (base_router, data_router, embeddings_router, ingest_router,
+                    projects_router, rerank_router, retrieval_router, vectordb_router)
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
+from stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
@@ -86,9 +87,29 @@ async def lifespan(app: FastAPI):
             f"'{embedding_client.model_name}' ({embedding_client.get_dimension()}-d)"
         )
 
+        # Optional reranker (RERANKER_PROVIDER empty = none). Local models
+        # load here; hosted APIs are first called by a request.
+        app.state.reranker_client = None
+        app.state.rerank_by_default = False
+        if settings.RERANKER_PROVIDER:
+            reranker_client = RerankerProviderFactory(config=settings).create(
+                provider=settings.RERANKER_PROVIDER
+            )
+            reranker_client.connect()
+            stack.callback(reranker_client.disconnect)
+            app.state.reranker_client = reranker_client
+            app.state.rerank_by_default = settings.RERANK_BY_DEFAULT
+            logger.info(
+                f"Reranker: {reranker_client.provider_name} '{reranker_client.model_name}'"
+                f"{' (used by default)' if settings.RERANK_BY_DEFAULT else ''}"
+            )
+        elif settings.RERANK_BY_DEFAULT:
+            logger.warning("RERANK_BY_DEFAULT is set but RERANKER_PROVIDER is empty: "
+                           "results are not reranked.")
+
         yield
         # Shutdown: the ExitStack disconnects everything.
-    logger.info("Disconnected from the vector DB, embedding provider and metadata DB")
+    logger.info("Disconnected from the vector DB, embedding provider, reranker and metadata DB")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -105,8 +126,10 @@ app.include_router(base_router)
 app.include_router(vectordb_router)
 app.include_router(embeddings_router)
 app.include_router(projects_router)
+app.include_router(ingest_router)
 app.include_router(data_router)
 app.include_router(retrieval_router)
+app.include_router(rerank_router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

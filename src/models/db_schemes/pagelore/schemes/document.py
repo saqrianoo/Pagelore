@@ -1,13 +1,20 @@
 from .pagelore_base import SQLAlchemyBase
-from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Integer, String, Text,
-                        UniqueConstraint, func)
+from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Index, Integer, String, Text,
+                        UniqueConstraint, func, text)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 
 
 class Document(SQLAlchemyBase):
-    """An uploaded file: what was extracted from it (``sections``, each with
-    its page / slide / sheet / timestamps) and how it was chunked."""
+    """An ingested file (uploaded, sent as text, fetched from a URL or read
+    from S3): what was extracted from it (``sections``, each with its page /
+    slide / sheet / timestamps), how it was chunked, the user's metadata and
+    where it came from.
+
+    ``external_id`` is the document's identity across versions (default: the
+    file name, the URL or ``s3://bucket/key``). A new version is a new row
+    with the same external_id and a higher ``version``; once it is indexed
+    the older rows are deleted with their chunks, vectors and files."""
 
     __tablename__ = "documents"
 
@@ -27,7 +34,20 @@ class Document(SQLAlchemyBase):
     status = Column(String(16), nullable=False, server_default="pending")
     error = Column(Text, nullable=True)
 
+    # Metadata extracted from the file (title, author, ...).
     document_metadata = Column(JSONB, nullable=True)
+    # Metadata the user gave (filterable in retrieval and listings).
+    user_metadata = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+
+    # DocumentSourceEnum value: upload, text, url, s3.
+    source = Column(String(16), nullable=False, server_default="upload")
+    # The URL (after redirects) or s3://bucket/key it was read from.
+    source_uri = Column(Text, nullable=True)
+    # What sync compares: etag, last_modified, content_type, requested_url, ...
+    source_info = Column(JSONB, nullable=True)
+    # The key versions share; not unique (on_conflict=keep_both).
+    external_id = Column(String(2048), nullable=True)
+    version = Column(Integer, nullable=False, server_default="1")
     # LoadedDocument.sections as dicts; re-chunking reads them instead of the file.
     sections = Column(JSONB, nullable=True)
     content_type = Column(String(16), nullable=True)
@@ -52,6 +72,9 @@ class Document(SQLAlchemyBase):
     # Also the index for "documents of a project" (project_id leads).
     __table_args__ = (
         UniqueConstraint("project_id", "file_hash"),
+        # Versions of a document; md5 keeps long URLs under the btree row limit.
+        Index("ix_documents_project_id_external_id", project_id, func.md5(external_id)),
+        Index("ix_documents_user_metadata", user_metadata, postgresql_using="gin"),
     )
 
     def to_dict(self, with_sections: bool = False) -> dict:
@@ -69,6 +92,12 @@ class Document(SQLAlchemyBase):
             "content_type": self.content_type,
             "page_unit": self.page_unit,
             "document_metadata": self.document_metadata,
+            "metadata": self.user_metadata or {},
+            "source": self.source,
+            "source_uri": self.source_uri,
+            "source_info": self.source_info,
+            "external_id": self.external_id,
+            "version": self.version,
             "chunk_count": self.chunk_count,
             "chunking": self.chunking,
             "created_at": self.created_at,

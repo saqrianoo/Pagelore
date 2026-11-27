@@ -1,3 +1,4 @@
+import json
 import logging
 import shutil
 import tempfile
@@ -8,14 +9,16 @@ from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcept
                      Response, UploadFile, status)
 from starlette.concurrency import run_in_threadpool
 
-from controllers import (DataController, IndexState, ProcessController, ProjectController,
-                         ReceivedFile, UploadStatus)
-from models.DocumentModel import is_current
+from controllers import IndexState, IngestController, ProcessController, ProjectController
+from models.DocumentModel import DocumentSource, is_current
 from models.db_schemes import Document
-from models.enums import DocumentStatusEnum
+from models.enums import DocumentSourceEnum, DocumentStatusEnum
+from models.metadata_filter import parse_metadata_json, validate_metadata_filter
+from stores.loaders.LoaderFactory import is_archive
 from .data import chunking_form
-from .dependencies import get_data_controller, get_process_controller, get_project_controller
+from .dependencies import get_ingest_controller, get_process_controller, get_project_controller
 from .errors import ingestion_http_errors
+from .ingest import finish_ingest
 from .schemas.data import (
     ChunkingOptions,
     ChunkListResponse,
@@ -33,6 +36,7 @@ from .schemas.data import (
     UpdateProjectRequest,
     UploadResponse,
 )
+from .schemas.ingest import ON_CONFLICT_DESCRIPTION, OnConflict, UpdateDocumentRequest
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -42,8 +46,8 @@ projects_router = APIRouter(
 )
 
 Projects = Annotated[ProjectController, Depends(get_project_controller)]
-Data = Annotated[DataController, Depends(get_data_controller)]
 Processor = Annotated[ProcessController, Depends(get_process_controller)]
+Ingest = Annotated[IngestController, Depends(get_ingest_controller)]
 ProjectId = Annotated[int, Path(ge=1)]
 DocumentId = Annotated[int, Path(ge=1)]
 Page = Annotated[int, Query(ge=1)]
@@ -188,16 +192,10 @@ def _document_dict(document: Document, state: Optional[IndexState],
     return data
 
 
-def _should_process(item: ReceivedFile) -> bool:
-    """New documents, and re-uploads of documents that never got indexed."""
-    if item.status == UploadStatus.CREATED:
-        return True
-    return item.status == UploadStatus.DUPLICATE and item.document.status in (
-        DocumentStatusEnum.PENDING.value, DocumentStatusEnum.FAILED.value)
-
-
 @projects_router.post("/{project_id}/documents", response_model=UploadResponse,
                       responses={**PROJECT_NOT_FOUND,
+                                 400: {"description": "Bad metadata, or external_id with "
+                                                      "several files."},
                                  422: {"description": "Invalid chunking options."}})
 async def upload_documents(
     project_id: ProjectId,
@@ -205,76 +203,55 @@ async def upload_documents(
                                                         "archives are expanded.")],
     chunking: Annotated[ChunkingOptions, Depends(chunking_form)],
     background_tasks: BackgroundTasks,
-    processor: Processor,
-    data: Data,
+    ingest: Ingest,
     process: Annotated[bool, Form(description="Extract, chunk and index the files "
                                               "(false: only store them).")] = True,
     background: Annotated[bool, Form(description="Return at once and process afterwards; "
                                                  "poll the documents' status.")] = False,
+    metadata: Annotated[Optional[str], Form(
+        description="Your metadata for every file, as a JSON object, e.g. "
+                    "{\"team\": \"legal\", \"year\": 2025}. Omitted: a new version keeps "
+                    "the previous version's.")] = None,
+    external_id: Annotated[Optional[str], Form(
+        max_length=2048, description="Your id for the file (one file, not an archive). "
+                                     "Omitted: the file name.")] = None,
+    on_conflict: Annotated[OnConflict, Form(description=ON_CONFLICT_DESCRIPTION)] =
+        "new_version",
 ):
-    """Upload files: each becomes a document (a file already in the project
-    is reported as a duplicate). Unless ``process`` is false, each is
-    extracted, chunked with the given options (else the project's, else the
-    defaults), embedded and pushed to the project's collection. Every file
-    gets its own result, so one bad file does not fail the others."""
+    """Upload files: each becomes a document. A file already in the project
+    is reported as a duplicate; a file with the name (or ``external_id``) of
+    a document but other content is a new version of it, which replaces the
+    older versions once indexed (``on_conflict``). Unless ``process`` is
+    false, each is extracted, chunked with the given options (else the
+    project's, else the defaults), embedded and pushed to the project's
+    collection. Every file gets its own result, so one bad file does not
+    fail the others."""
     with ingestion_http_errors("Upload"):
-        project = await run_in_threadpool(processor.get_project, project_id)
-        limit = processor.settings.FILE_MAX_FILES_PER_REQUEST
+        project = await run_in_threadpool(ingest.processor.get_project, project_id)
+        limit = ingest.settings.FILE_MAX_FILES_PER_REQUEST
         if len(files) > limit:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail=f"At most {limit} files per request "
                                        "(FILE_MAX_FILES_PER_REQUEST); send a ZIP for more.")
+        if external_id is not None and (len(files) != 1 or is_archive(files[0].filename or "")):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="external_id needs exactly one file (not an archive).")
+        source = DocumentSource(source=DocumentSourceEnum.UPLOAD.value,
+                                external_id=external_id or None,
+                                metadata=parse_metadata_json(metadata), on_conflict=on_conflict)
         options = chunking.to_options()
-        processor.chunking_config(project, options)  # reject bad options before storing
+        ingest.processor.chunking_config(project, options)  # reject bad options before storing
 
         work_dir = tempfile.mkdtemp(prefix="pagelore-upload-")
-        cleanup_now = True
         try:
             received = await run_in_threadpool(
-                data.receive_files, project_id,
-                [(upload.filename, upload.file) for upload in files], work_dir)
-
-            # One run per document: the same file can come twice in one upload
-            # (e.g. alone and inside a ZIP).
-            to_process, seen = [], set()
-            for item in received:
-                if process and _should_process(item) and \
-                        item.document.document_id not in seen:
-                    seen.add(item.document.document_id)
-                    to_process.append(item)
-
-            mode = "none"
-            if to_process and background:
-                mode = "background"
-                for item in to_process:
-                    background_tasks.add_task(processor.process_quietly, project, item.document,
-                                              item.path, options)
-                # Tasks run in order: the temporary files go after the last one.
-                background_tasks.add_task(shutil.rmtree, work_dir, True)
-                cleanup_now = False
-            elif to_process:
-                mode = "inline"
-                processed = {}
-                for item in to_process:
-                    document = await run_in_threadpool(
-                        processor.process_quietly, project, item.document, item.path, options)
-                    processed[document.document_id] = document
-                for item in received:
-                    document = processed.get(item.document.document_id) if item.document else None
-                    if document is None:
-                        continue
-                    item.document = document
-                    if item.status == UploadStatus.DUPLICATE and \
-                            not any(item is run for run in to_process):
-                        continue  # a copy of a file processed above: keep "duplicate"
-                    if document.status == DocumentStatusEnum.INDEXED.value:
-                        item.status = UploadStatus.INDEXED
-                    else:
-                        item.status = UploadStatus.FAILED
-                        item.message = document.error
-        finally:
-            if cleanup_now:
-                shutil.rmtree(work_dir, ignore_errors=True)
+                ingest.data.receive_files, project_id,
+                [(upload.filename, upload.file) for upload in files], work_dir, source)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        mode = await finish_ingest(ingest, project, received, process, background, options,
+                                   work_dir, background_tasks)
 
     return {
         "project_id": project_id,
@@ -293,8 +270,20 @@ async def list_documents(
     stale: Annotated[Optional[bool], Query(
         description="true: only documents indexed into another collection than the one in "
                     "use now; false: all others.")] = None,
+    source: Annotated[Optional[str], Query(pattern="^(upload|text|url|s3)$")] = None,
+    external_id: Annotated[Optional[str], Query(max_length=2048)] = None,
+    metadata: Annotated[Optional[str], Query(
+        description="A metadata filter as JSON, e.g. {\"team\": \"legal\"} or "
+                    "{\"year\": {\"$gte\": 2024}}.")] = None,
 ):
+    """A project's documents, newest first (every version of each)."""
     with ingestion_http_errors("List documents"):
+        metadata_filter = None
+        if metadata is not None and metadata.strip():
+            try:
+                metadata_filter = validate_metadata_filter(json.loads(metadata))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"metadata is not valid JSON: {error}")
         project = await run_in_threadpool(processor.get_project, project_id)
         state = await run_in_threadpool(processor.try_index_state, project)
         if state is None and stale is not None:
@@ -303,7 +292,7 @@ async def list_documents(
                                        "unknown; retry without the stale filter.")
         items, total = await run_in_threadpool(
             processor.document_model.list_documents, project_id, page, page_size, status_filter,
-            stale, state.collection_id if state else None)
+            stale, state.collection_id if state else None, source, external_id, metadata_filter)
     return {"documents": [_document_dict(d, state) for d in items], "total": total,
             "page": page, "page_size": page_size}
 
@@ -319,6 +308,30 @@ async def get_document(project_id: ProjectId, document_id: DocumentId, processor
         document = await run_in_threadpool(processor.get_document, project_id, document_id)
         state = await run_in_threadpool(processor.try_index_state, project)
     return _document_dict(document, state, with_sections=with_sections)
+
+
+@projects_router.patch("/{project_id}/documents/{document_id}", response_model=DocumentResponse,
+                       responses={**DOCUMENT_NOT_FOUND,
+                                  400: {"description": "Bad metadata, or the external_id is "
+                                                       "used by another document."}})
+async def update_document(project_id: ProjectId, document_id: DocumentId,
+                          request: UpdateDocumentRequest, processor: Processor):
+    """Change a document's metadata (merged, or replaced with
+    ``replace_metadata``; a null value removes a key) and / or its
+    ``external_id``. Retrieval filters see the change at once; nothing is
+    re-indexed."""
+    with ingestion_http_errors("Update document"):
+        project = await run_in_threadpool(processor.get_project, project_id)
+        document = await run_in_threadpool(processor.get_document, project_id, document_id)
+        if request.external_id is not None and request.external_id != document.external_id:
+            document = await run_in_threadpool(processor.document_model.set_external_id,
+                                               document_id, request.external_id) or document
+        if request.metadata is not None:
+            document = await run_in_threadpool(processor.document_model.update_metadata,
+                                               document_id, request.metadata,
+                                               request.replace_metadata) or document
+        state = await run_in_threadpool(processor.try_index_state, project)
+    return _document_dict(document, state)
 
 
 @projects_router.delete("/{project_id}/documents/{document_id}",

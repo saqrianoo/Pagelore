@@ -1,5 +1,5 @@
-"""Fakes shared by the tests: an embedding model that needs no download,
-and a PDF writer that needs no library."""
+"""Fakes shared by the tests: an embedding model and a reranker that need
+no download, and a PDF writer that needs no library."""
 import hashlib
 import re
 from pathlib import Path
@@ -33,6 +33,35 @@ def make_hash_embedder(model_name: str = "hash-64"):
     return HashEmbed(model_name=model_name)
 
 
+def word_overlap(query: str, document: str) -> float:
+    """Share of the query's words found in the document."""
+    query_words = set(re.findall(r"\w+", query.lower()))
+    document_words = set(re.findall(r"\w+", document.lower()))
+    return len(query_words & document_words) / len(query_words) if query_words else 0.0
+
+
+def make_fake_reranker(scorer=word_overlap, model_name: str = "fake-reranker",
+                       batch_size=None):
+    """A reranker scoring ``scorer(query, document)``; ``.calls`` records
+    each batch as ``(query, documents)``."""
+    from stores.rerankers.RerankerEnums import RerankerProviderEnums
+    from stores.rerankers.RerankerInterface import RerankerInterface
+
+    class FakeReranker(RerankerInterface):
+        PROVIDER = RerankerProviderEnums.OPENAI_COMPATIBLE
+        MAX_BATCH_SIZE = 50
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = []
+
+        def _rerank(self, query, documents):
+            self.calls.append((query, list(documents)))
+            return [scorer(query, document) for document in documents]
+
+    return FakeReranker(model_name=model_name, batch_size=batch_size)
+
+
 def write_pdf(path: Path, pages):
     """A minimal PDF with one text line per ``\\n`` on each page."""
     objects = ["<< /Type /Catalog /Pages 2 0 R >>"]
@@ -55,3 +84,112 @@ def write_pdf(path: Path, pages):
     body += (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R /Info << /Title (Test Paper) >> "
              f">>\nstartxref\n{xref}\n%%EOF\n")
     path.write_text(body)
+
+
+# ------------------------- sources -------------------------
+
+class FakeClientError(Exception):
+    """Shaped like botocore's ClientError (``.response["Error"]["Code"]``)."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+class FakeS3:
+    """The few boto3 S3 client calls ``S3Reader`` makes, over a dict
+    ``{bucket: {key: bytes}}``. ETags are the md5 of the content (quoted,
+    as S3 sends them)."""
+
+    def __init__(self, buckets=None, page_size: int = 2):
+        from datetime import datetime, timezone
+
+        self.buckets = {b: dict(objects) for b, objects in (buckets or {}).items()}
+        self.page_size = page_size
+        self.modified = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.calls = []
+
+    def put(self, bucket, key, data: bytes):
+        self.buckets.setdefault(bucket, {})[key] = data
+
+    def _etag(self, data: bytes) -> str:
+        return f'"{hashlib.md5(data).hexdigest()}"'
+
+    def _objects(self, bucket):
+        if bucket not in self.buckets:
+            raise FakeClientError("NoSuchBucket")
+        return self.buckets[bucket]
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        client = self
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix=""):
+                client.calls.append(("list", Bucket, Prefix))
+                keys = sorted(k for k in client._objects(Bucket) if k.startswith(Prefix))
+                for start in range(0, max(len(keys), 1), client.page_size):
+                    yield {"Contents": [
+                        {"Key": k, "Size": len(client.buckets[Bucket][k]),
+                         "ETag": client._etag(client.buckets[Bucket][k]),
+                         "LastModified": client.modified}
+                        for k in keys[start:start + client.page_size]]}
+
+        return Paginator()
+
+    def head_object(self, Bucket, Key):
+        self.calls.append(("head", Bucket, Key))
+        objects = self._objects(Bucket)
+        if Key not in objects:
+            raise FakeClientError("404")
+        data = objects[Key]
+        return {"ContentLength": len(data), "ETag": self._etag(data),
+                "LastModified": self.modified}
+
+    def get_object(self, Bucket, Key):
+        import io
+
+        self.calls.append(("get", Bucket, Key))
+        objects = self._objects(Bucket)
+        if Key not in objects:
+            raise FakeClientError("NoSuchKey")
+        return {"Body": io.BytesIO(objects[Key])}
+
+
+class FakeWeb:
+    """A tiny website for ``httpx.MockTransport``: ``pages`` maps a URL to
+    ``(content_type, body)``, ``(status, headers)`` for redirects / errors,
+    or a callable taking the request. ETags (md5 of the body) are sent and
+    honoured (304), and every request is recorded."""
+
+    def __init__(self, pages=None):
+        self.pages = dict(pages or {})
+        self.requests = []
+
+    def handler(self, request):
+        import httpx
+
+        url = str(request.url)
+        self.requests.append((request.method, url, dict(request.headers)))
+        page = self.pages.get(url)
+        if callable(page):
+            return page(request)
+        if page is None:
+            return httpx.Response(404, text="not found")
+        first, second = page
+        if isinstance(first, int):
+            return httpx.Response(first, headers=second)
+        body = second.encode() if isinstance(second, str) else second
+        etag = f'"{hashlib.md5(body).hexdigest()}"'
+        if request.headers.get("if-none-match") == etag:
+            return httpx.Response(304, headers={"etag": etag})
+        return httpx.Response(200, content=body,
+                              headers={"content-type": first, "etag": etag})
+
+    def transport(self):
+        import httpx
+
+        return httpx.MockTransport(self.handler)
+
+    def fetched(self, url):
+        return sum(1 for method, u, _ in self.requests if u == url)

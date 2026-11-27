@@ -14,12 +14,16 @@ from controllers import (
     ProjectExistsError,
     ProjectNotFoundError,
     ReindexConflictError,
+    RerankerNotConfiguredError,
     UnknownTextSearchLanguageError,
     UnregisteredCollectionError,
 )
 from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
 from stores.loaders.LoaderInterface import LoaderError
+from stores.rerankers.RerankerInterface import RerankerError
+from stores.sources.SourceErrors import (SourceError, SourceMissingError, SourceNotAllowedError,
+                                        SourceTooLargeError, SourceUnavailableError)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -34,8 +38,20 @@ def ingestion_http_errors(action: str):
     except (ProjectNotFoundError, DocumentNotFoundError, CollectionNotFoundError) as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except (ProjectExistsError, DocumentBusyError, UnregisteredCollectionError,
-            EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError) as e:
+            EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError,
+            RerankerNotConfiguredError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SourceNotAllowedError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except SourceMissingError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except SourceUnavailableError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except SourceTooLargeError as e:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(e))
+    except SourceError as e:
+        # A web page / S3 request failed: say which and why (no secrets in it).
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
     except FileTooLargeError as e:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(e))
     except (LoaderError, ChunkingError, ProcessingError, UnknownTextSearchLanguageError) as e:
@@ -45,6 +61,12 @@ def ingestion_http_errors(action: str):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The embedding provider failed; see the server logs.",
+        )
+    except RerankerError as e:
+        logger.error(f"{action}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The reranker failed; see the server logs.",
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

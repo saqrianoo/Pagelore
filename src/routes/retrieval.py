@@ -19,8 +19,9 @@ RETRIEVE_ERRORS = {
     400: {"description": "The query vector has the wrong size."},
     404: {"description": "Project not found, or its collection is gone."},
     409: {"description": "The project's index can not be searched with the configured vector "
-                         "DB and embedding model; re-index it."},
-    502: {"description": "The embedding provider failed."},
+                         "DB and embedding model; re-index it. Or reranking was asked for "
+                         "but no reranker is configured."},
+    502: {"description": "The embedding provider or the reranker failed."},
 }
 
 
@@ -33,7 +34,8 @@ async def retrieve(project_id: ProjectId, request: RetrieveRequest, retriever: R
     Filters narrow the documents (ids, file types, upload dates) and pages;
     ``neighbors`` adds each result's surrounding text; ``diversity`` and
     ``max_per_document`` spread results across the content; repeated text is
-    dropped. Chunks are read from Postgres, so results always match the
+    dropped; ``rerank`` rescores the best candidates with the configured
+    reranker. Chunks are read from Postgres, so results always match the
     stored documents."""
     with ingestion_http_errors("Retrieve"):
         return await retriever.retrieve([project_id], query=request.query,

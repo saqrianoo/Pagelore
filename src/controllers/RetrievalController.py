@@ -12,9 +12,11 @@ from starlette.concurrency import run_in_threadpool
 from .BaseController import BaseController
 from .ProcessController import IndexState, ProcessController, loaded_from_document
 from .ProjectController import ProjectNotFoundError
+from .RerankController import RerankerNotConfiguredError
 from .VectorDBController import CollectionNotFoundError
 from models.db_schemes import DataChunk, Project
 from stores.chunking.ChunkerInterface import DocumentText
+from stores.rerankers.RerankerInterface import RerankerInterface
 
 # Most records asked from the vector DB per collection and query.
 MAX_CANDIDATES = 500
@@ -27,6 +29,8 @@ FUSIONS = ("rrf", "relative_score")
 KEYWORD_MATCHES = ("any", "all")
 # Reciprocal rank fusion constant: 60 as in the original paper.
 DEFAULT_RRF_K = 60
+# Most candidates sent to the reranker for one query.
+MAX_RERANK_CANDIDATES = 200
 
 
 class IndexNotReadyError(Exception):
@@ -53,12 +57,17 @@ class RetrievalFilters:
     created_before: Optional[datetime] = None
     page_from: Optional[int] = None
     page_to: Optional[int] = None
+    # A validated metadata filter (models.metadata_filter) on the user metadata.
+    metadata: Optional[dict] = None
+    sources: Optional[List[str]] = None
+    external_ids: Optional[List[str]] = None
 
     @property
     def filters_documents(self) -> bool:
         return any(value is not None for value in (
             self.document_ids, self.file_extensions, self.created_after,
-            self.created_before)) or bool(self.exclude_document_ids)
+            self.created_before, self.sources, self.external_ids)) or \
+            bool(self.exclude_document_ids) or bool(self.metadata)
 
     @property
     def filters_pages(self) -> bool:
@@ -89,6 +98,10 @@ class Candidate:
     keyword_score: Optional[float] = None
     vector_rank: Optional[int] = None
     keyword_rank: Optional[int] = None
+    # Reranked: ``score`` is the reranker's; these are the score and 1-based
+    # rank the candidate had before.
+    retrieval_score: Optional[float] = None
+    retrieval_rank: Optional[int] = None
 
 
 @dataclass
@@ -109,6 +122,13 @@ class RetrievalOptions:
     rrf_k: int = DEFAULT_RRF_K
     # Keyword: "any" query word, or "all" (web search syntax).
     keyword_match: str = "any"
+    # Rerank the best candidates with the configured reranker; None = the
+    # server default (RERANK_BY_DEFAULT).
+    rerank: Optional[bool] = None
+    # How many of the best candidates the reranker scores (default from top_k).
+    rerank_candidates: Optional[int] = None
+    # Drop reranked results scoring below this (on the reranker's scale).
+    rerank_threshold: Optional[float] = None
 
     def __post_init__(self):
         for name, allowed in (("mode", MODES), ("fusion", FUSIONS),
@@ -118,6 +138,17 @@ class RetrievalOptions:
                                  f"{', '.join(allowed)}.")
         if not 0.0 <= self.alpha <= 1.0:
             raise ValueError("alpha must be between 0 and 1.")
+        if self.rerank_candidates is not None and \
+                not self.top_k <= self.rerank_candidates <= MAX_RERANK_CANDIDATES:
+            raise ValueError(f"rerank_candidates must be between top_k and "
+                             f"{MAX_RERANK_CANDIDATES}.")
+
+    @property
+    def rerank_count(self) -> int:
+        """Candidates the reranker scores."""
+        if self.rerank_candidates is not None:
+            return self.rerank_candidates
+        return min(max(self.top_k * 4, 20), max(self.top_k, 100))
 
     @property
     def uses_vectors(self) -> bool:
@@ -255,20 +286,46 @@ def mmr_order(relevance: Sequence[float], similarity_to: Callable[[int], np.ndar
     return chosen
 
 
+def cosine_similarity_to(vectors: Sequence[Sequence[float]]) -> Callable[[int], np.ndarray]:
+    """``f(i)``: the cosine similarity of vector ``i`` to every vector."""
+    rows = _unit_rows(vectors)
+    return lambda i: rows @ rows[i]
+
+
+def word_set(text: str) -> frozenset:
+    return frozenset(re.findall(r"\w+", text.lower()))
+
+
+def jaccard_similarity_to(texts: Sequence[str]) -> Callable[[int], np.ndarray]:
+    """``f(i)``: the word overlap (Jaccard) of text ``i`` with every text."""
+    words = [word_set(text) for text in texts]
+
+    def similarity_to(i: int) -> np.ndarray:
+        chosen = words[i]
+        return np.array([len(chosen & other) / len(chosen | other) if chosen | other else 1.0
+                         for other in words], dtype=np.float32)
+
+    return similarity_to
+
+
+def min_max_scale(scores: Sequence[float]) -> np.ndarray:
+    """Scores scaled to 0..1 (all 1 when they are equal)."""
+    scores = np.asarray(scores, dtype=np.float32)
+    if not len(scores):
+        return scores
+    low, high = float(scores.min()), float(scores.max())
+    return (scores - low) / (high - low) if high > low else np.ones_like(scores)
+
+
 def mmr_select(query_vector: Sequence[float], vectors: Sequence[Sequence[float]], k: int,
                lambda_mult: float, groups: Optional[Sequence[Any]] = None,
                max_per_group: Optional[int] = None) -> List[int]:
     """MMR over embeddings: relevance and similarity are cosine similarities."""
     if not len(vectors) or k <= 0:
         return []
-    candidates = _unit_rows(vectors)
-    relevance = candidates @ _unit_rows([query_vector])[0]
-    return mmr_order(relevance, lambda i: candidates @ candidates[i], k, lambda_mult,
+    relevance = _unit_rows(vectors) @ _unit_rows([query_vector])[0]
+    return mmr_order(relevance, cosine_similarity_to(vectors), k, lambda_mult,
                      groups, max_per_group)
-
-
-def word_set(text: str) -> frozenset:
-    return frozenset(re.findall(r"\w+", text.lower()))
 
 
 def mmr_select_lexical(scores: Sequence[float], texts: Sequence[str], k: int,
@@ -281,14 +338,8 @@ def mmr_select_lexical(scores: Sequence[float], texts: Sequence[str], k: int,
     scores = np.asarray(scores, dtype=np.float32)
     top = float(scores.max())
     relevance = scores / top if top > 0 else np.ones_like(scores)
-    words = [word_set(text) for text in texts]
-
-    def similarity_to(i: int) -> np.ndarray:
-        chosen = words[i]
-        return np.array([len(chosen & other) / len(chosen | other) if chosen | other else 1.0
-                         for other in words], dtype=np.float32)
-
-    return mmr_order(relevance, similarity_to, k, lambda_mult, groups, max_per_group)
+    return mmr_order(relevance, jaccard_similarity_to(texts), k, lambda_mult, groups,
+                     max_per_group)
 
 
 def fuse_rrf(rankings: Sequence[Sequence[Any]], weights: Sequence[float],
@@ -341,12 +392,17 @@ class RetrievalController(BaseController):
     ``keyword``: the Postgres full-text index ranks chunks with BM25.
     ``hybrid``: both lists, fused (reciprocal rank or relative score).
     Candidates are read back from Postgres (the source of truth for text and
-    location), filtered, de-duplicated, optionally diversified (MMR), and
-    returned with citations and surrounding context."""
+    location), filtered, de-duplicated, optionally reranked with a
+    cross-encoder and diversified (MMR), and returned with citations and
+    surrounding context."""
 
-    def __init__(self, process_controller: ProcessController):
+    def __init__(self, process_controller: ProcessController,
+                       reranker_client: Optional[RerankerInterface] = None,
+                       rerank_by_default: bool = False):
         super().__init__()
         self.process_controller = process_controller
+        self.reranker_client = reranker_client
+        self.rerank_by_default = rerank_by_default
         self.project_model = process_controller.project_model
         self.document_model = process_controller.document_model
         self.chunk_model = process_controller.chunk_model
@@ -412,14 +468,34 @@ class RetrievalController(BaseController):
                              f"'{embedder.model_name}'.")
         return list(vector)
 
+    def _reranker(self, options: RetrievalOptions, query: Optional[str],
+                        warnings: List[str]) -> Optional[RerankerInterface]:
+        """The reranker to use for this request, if any."""
+        wanted = self.rerank_by_default if options.rerank is None else options.rerank
+        if not wanted:
+            return None
+        if self.reranker_client is None:
+            if options.rerank:
+                raise RerankerNotConfiguredError()
+            return None
+        if not query:
+            if options.rerank:
+                raise ValueError("Reranking needs a text query, not only a vector.")
+            warnings.append("Not reranked: the request has a query vector but no text query.")
+            return None
+        return self.reranker_client
+
     @staticmethod
-    def _candidate_count(options: RetrievalOptions, post_filtered: bool) -> int:
+    def _candidate_count(options: RetrievalOptions, post_filtered: bool,
+                         reranked: bool = False) -> int:
         if options.candidates is not None:
             return max(options.candidates, options.top_k)
         if post_filtered:
             wanted = max(options.top_k * 4, 40)
         else:  # room for duplicates and vectors whose chunk is gone
             wanted = max(options.top_k * 2, options.top_k + 10)
+        if reranked:  # the reranker's share, plus room for duplicates
+            wanted = max(wanted, options.rerank_count + 10)
         return min(wanted, MAX_CANDIDATES)
 
     def _vector_hits(self, projects: List[Project], query_vector: List[float], limit: int,
@@ -490,11 +566,13 @@ class RetrievalController(BaseController):
         stats: Dict[str, Any] = {"candidates": 0, "missing_chunk": 0, "filtered": 0,
                                  "below_threshold": 0, "duplicate": 0}
 
+        reranked_by = None
+
         def response(results, documents):
             stats["took_ms"] = round((time.perf_counter() - started) * 1000, 1)
             return {"query": query, "mode": options.mode, "project_ids": project_ids,
-                    "results": results, "documents": documents, "stats": stats,
-                    "warnings": warnings}
+                    "reranker": reranked_by, "results": results, "documents": documents,
+                    "stats": stats, "warnings": warnings}
 
         allowed = None
         if filters.filters_documents:
@@ -505,15 +583,19 @@ class RetrievalController(BaseController):
                 file_extensions=filters.file_extensions,
                 created_after=filters.created_after,
                 created_before=filters.created_before,
+                metadata=filters.metadata,
+                sources=filters.sources,
+                external_ids=filters.external_ids,
             ))
             if not allowed:
                 return response([], [])
 
+        reranker = self._reranker(options, query, warnings)
         diversify = options.diversity > 0
         post_filtered = diversify or options.max_per_document is not None or \
             filters.filters_pages or options.mode == "hybrid" or \
             (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
-        limit = self._candidate_count(options, post_filtered)
+        limit = self._candidate_count(options, post_filtered, reranked=reranker is not None)
 
         query_vector = None
         vector_hits: List[Tuple[int, float, Optional[List[float]]]] = []
@@ -572,8 +654,23 @@ class RetrievalController(BaseController):
                 seen_texts.add(key)
             candidates.append(candidate)
 
+        if reranker is not None and candidates:
+            candidates = self._rerank(reranker, query, candidates, options, stats)
+            reranked_by = {"provider": reranker.provider_name, "model": reranker.model_name}
+
         groups = [c.chunk.document_id for c in candidates]
-        if diversify and candidates and options.mode == "vector":
+        if diversify and candidates and reranked_by is not None:
+            # Relevance from the reranker; similarity from the stored vectors
+            # when the vector DB returned them, else from the words.
+            if options.mode == "vector" and all(c.vector is not None for c in candidates):
+                similarity_to = cosine_similarity_to([c.vector for c in candidates])
+            else:
+                similarity_to = jaccard_similarity_to([c.chunk.chunk_text for c in candidates])
+            order = mmr_order(min_max_scale([c.score for c in candidates]), similarity_to,
+                              options.top_k, lambda_mult=1.0 - options.diversity, groups=groups,
+                              max_per_group=options.max_per_document)
+            selected = [candidates[i] for i in order]
+        elif diversify and candidates and options.mode == "vector":
             if all(c.vector is not None for c in candidates):
                 order = mmr_select(query_vector, [c.vector for c in candidates], options.top_k,
                                    lambda_mult=1.0 - options.diversity, groups=groups,
@@ -614,6 +711,9 @@ class RetrievalController(BaseController):
                 "metadata": metadata,
                 "citation": format_citation(file_name, metadata),
             }
+            if candidate.retrieval_rank is not None:
+                result.update(retrieval_score=candidate.retrieval_score,
+                              retrieval_rank=candidate.retrieval_rank)
             if options.mode == "hybrid":
                 result.update(vector_score=candidate.vector_score,
                               vector_rank=candidate.vector_rank,
@@ -631,7 +731,12 @@ class RetrievalController(BaseController):
                     "file_name": document.file_name,
                     "file_extension": document.file_extension,
                     "mime_type": document.mime_type,
-                    "metadata": document.document_metadata or {},
+                    "metadata": document.user_metadata or {},
+                    "document_metadata": document.document_metadata or {},
+                    "source": document.source,
+                    "source_uri": document.source_uri,
+                    "external_id": document.external_id,
+                    "version": document.version,
                     "created_at": document.created_at,
                     "hits": 0,
                     "best_score": candidate.score,
@@ -641,6 +746,26 @@ class RetrievalController(BaseController):
                 summary["best_score"] = max(summary["best_score"], candidate.score)
 
         return response(results, list(summaries.values()))
+
+    @staticmethod
+    def _rerank(reranker: RerankerInterface, query: str, candidates: List[Candidate],
+                options: RetrievalOptions, stats: dict) -> List[Candidate]:
+        """The best ``rerank_count`` candidates, scored and ordered by the
+        reranker (the rest are dropped), above ``rerank_threshold``."""
+        pool = candidates[:options.rerank_count]
+        started = time.perf_counter()
+        scores = reranker.score(query, [c.chunk.chunk_text for c in pool])
+        stats["reranked"] = len(pool)
+        stats["rerank_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        for rank, (candidate, score) in enumerate(zip(pool, scores), start=1):
+            candidate.retrieval_score, candidate.retrieval_rank = candidate.score, rank
+            candidate.score = score
+        pool.sort(key=lambda c: (-c.score, c.retrieval_rank))
+        if options.rerank_threshold is not None:
+            kept = [c for c in pool if c.score >= options.rerank_threshold]
+            stats["below_rerank_threshold"] = len(pool) - len(kept)
+            pool = kept
+        return pool
 
     @staticmethod
     def _fuse(chunks: Dict[int, DataChunk],

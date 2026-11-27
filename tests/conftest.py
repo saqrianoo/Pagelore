@@ -28,11 +28,22 @@ os.environ.setdefault("POSTGRES_PASSWORD", "unused")
 os.environ["VECTOR_DB_BACKEND"] = "QDRANT"
 os.environ["FILE_MAX_SIZE_MB"] = "5"
 os.environ["ARCHIVE_MAX_FILES"] = "50"
+# Crawls in tests need no politeness pause.
+os.environ["URL_CRAWL_DELAY_MS"] = "0"
+os.environ["URL_ALLOW_PRIVATE_NETWORKS"] = "false"
+os.environ.pop("S3_BUCKETS", None)
 
-from fakes import make_hash_embedder, write_pdf  # noqa: E402
+from fakes import make_fake_reranker, make_hash_embedder, write_pdf  # noqa: E402
 
 TEST_DATABASE_ENV = "PAGELORE_TEST_DATABASE_URL"
 TABLES = "projects, documents, chunks, collections"
+
+
+@pytest.fixture
+def make_reranker():
+    """``make_reranker(scorer)``: a fake reranker, scoring with ``scorer(query, text)``
+    (default: the share of query words in the text)."""
+    return make_fake_reranker
 
 
 @pytest.fixture
@@ -142,10 +153,15 @@ def app_env(pg_engine, tmp_path, monkeypatch):
     embedder = make_hash_embedder()
     app = main.app
     saved = {key: getattr(app.state, key, None)
-             for key in ("db_client", "vectordb_client", "embedding_client")}
+             for key in ("db_client", "vectordb_client", "embedding_client", "reranker_client",
+                         "rerank_by_default", "web_transport", "s3_client")}
     app.state.db_client = sessionmaker(pg_engine, expire_on_commit=False)
     app.state.vectordb_client = vectordb
     app.state.embedding_client = embedder
+    app.state.reranker_client = None  # tests that rerank set one
+    app.state.rerank_by_default = False
+    app.state.web_transport = None  # tests that fetch pages set an httpx.MockTransport
+    app.state.s3_client = None      # tests that read S3 set a FakeS3
 
     env = SimpleNamespace(app=app, client=TestClient(app), engine=pg_engine, vectordb=vectordb,
                           embedder=embedder, files_dir=files_dir, tmp_path=tmp_path)

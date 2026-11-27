@@ -1,9 +1,13 @@
+from typing import Optional
+
 from fastapi import Request
 
-from controllers import (DataController, EmbeddingController, ProcessController,
-                         ProjectController, RetrievalController, VectorDBController)
+from controllers import (DataController, EmbeddingController, IngestController,
+                         ProcessController, ProjectController, RerankController, RetrievalController,
+                         VectorDBController)
 from models import ChunkModel, CollectionModel, DocumentModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
+from stores.rerankers.RerankerInterface import RerankerInterface
 from stores.vectordb.VectorDBInterface import VectorDBInterface
 
 
@@ -15,6 +19,11 @@ def get_vectordb_client(request: Request) -> VectorDBInterface:
 
 def get_embedding_client(request: Request) -> EmbeddingInterface:
     return request.app.state.embedding_client
+
+
+def get_reranker_client(request: Request) -> Optional[RerankerInterface]:
+    """``None`` when no reranker is configured (RERANKER_PROVIDER empty)."""
+    return getattr(request.app.state, "reranker_client", None)
 
 
 def get_db_client(request: Request):
@@ -35,6 +44,10 @@ def get_vectordb_controller(request: Request) -> VectorDBController:
 
 def get_embedding_controller(request: Request) -> EmbeddingController:
     return EmbeddingController(embedding_client=get_embedding_client(request))
+
+
+def get_rerank_controller(request: Request) -> RerankController:
+    return RerankController(reranker_client=get_reranker_client(request))
 
 
 def get_project_controller(request: Request) -> ProjectController:
@@ -63,4 +76,19 @@ def get_process_controller(request: Request) -> ProcessController:
 
 
 def get_retrieval_controller(request: Request) -> RetrievalController:
-    return RetrievalController(process_controller=get_process_controller(request))
+    return RetrievalController(
+        process_controller=get_process_controller(request),
+        reranker_client=get_reranker_client(request),
+        rerank_by_default=getattr(request.app.state, "rerank_by_default", False),
+    )
+
+
+def get_ingest_controller(request: Request) -> IngestController:
+    """Tests set ``app.state.web_transport`` (an httpx transport) and
+    ``app.state.s3_client`` (a fake S3 client); otherwise both are made
+    from the settings when needed."""
+    return IngestController(
+        process_controller=get_process_controller(request),
+        web_transport=getattr(request.app.state, "web_transport", None),
+        s3_client=getattr(request.app.state, "s3_client", None),
+    )

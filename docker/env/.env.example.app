@@ -32,6 +32,15 @@ EMBEDDING_API_KEY=
 #   LMSTUDIO  EMBEDDING_URL="http://host.docker.internal:1234/v1"
 EMBEDDING_URL=
 
+# ========================= Reranker Config =========================
+# Empty = no reranker; see src/.env.example for the providers (their extra
+# must be in the image too).
+RERANKER_PROVIDER=
+RERANKER_MODEL=
+RERANKER_API_KEY=
+RERANKER_URL=
+RERANK_BY_DEFAULT=false
+
 # ========================= Ingestion Config =========================
 # Defaults shown; see src/.env.example for every chunking option.
 FILE_MAX_SIZE_MB=100
@@ -45,3 +54,16 @@ TEXT_SEARCH_LANGUAGE="english"
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;
 # legacy .doc/.xls/.ppt need LibreOffice (see docker/pagelore/Dockerfile).
 OCR_LANGUAGES="eng"
+
+# Web pages (POST .../documents/url); see src/.env.example.
+URL_MAX_PAGES=500
+URL_CRAWL_DELAY_MS=250
+URL_ALLOW_PRIVATE_NETWORKS=false
+# S3 (POST .../documents/s3; the image needs the s3 extra). Empty keys:
+# boto3's default chain.
+S3_ACCESS_KEY_ID=
+S3_SECRET_ACCESS_KEY=
+S3_REGION=
+S3_ENDPOINT_URL=
+S3_ADDRESSING_STYLE="auto"
+S3_BUCKETS=

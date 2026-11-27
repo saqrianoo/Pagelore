@@ -11,10 +11,20 @@ cite their sources.
 - **Embedding providers:** sentence-transformers, FastEmbed, Ollama, OpenAI,
   Azure OpenAI, Cohere, Voyage, Gemini, Mistral, Jina, Hugging Face, Bedrock,
   OpenRouter, and any OpenAI-compatible server (LocalAI, LM Studio, vLLM, ...).
-- **Metadata:** Postgres, with migrations managed by Alembic.
-- **Retrieval:** a search API with filters, neighbouring context, diversity
-  (MMR), de-duplication and citations, for any AI app to call. Pagelore does
-  not call an LLM itself.
+- **Sources:** file uploads (ZIP/TAR expanded), text and JSON sent in the
+  request, web pages (one URL or a whole site, following links and
+  sitemaps), and S3 or S3-compatible storage, with re-sync.
+- **Your metadata and versions:** attach JSON metadata to documents and filter
+  on it; send a document again under the same `external_id` and it becomes a
+  new version that replaces the old one.
+- **Database:** Postgres, with migrations managed by Alembic.
+- **Retrieval:** vector, keyword (BM25) and hybrid search with filters,
+  neighbouring context, diversity (MMR), de-duplication and citations, for any
+  AI app to call. Pagelore does not call an LLM itself.
+- **Rerankers:** sentence-transformers and FastEmbed cross-encoders, Cohere,
+  Voyage, Jina, Bedrock, Google Vertex AI, OpenRouter, Hugging Face TEI, and
+  any server with a rerank endpoint (vLLM, llama.cpp, Infinity, LocalAI,
+  Lemonade, LiteLLM, ...).
 
 Requires Python 3.10 or newer. 3.12 is the default.
 
@@ -55,7 +65,12 @@ Every file gets its own result: `indexed`, `duplicate`, `unsupported`,
 | `GET  /api/v1/data/text-search-languages` | Languages the keyword index can stem (a project's `text_search_language`) |
 | `POST/GET/PATCH/DELETE /api/v1/projects[/{id}]` | Projects |
 | `POST /api/v1/projects/{id}/documents` | Upload (multipart; ZIP and TAR archives are expanded) |
-| `GET  /api/v1/projects/{id}/documents[/{doc}]` | List and get documents (`with_sections=true` adds the extracted text) |
+| `POST /api/v1/projects/{id}/documents/text` | Text, Markdown, HTML or JSON in the request body |
+| `POST /api/v1/projects/{id}/documents/url` | Web pages or files by URL, optionally crawling a site |
+| `POST /api/v1/projects/{id}/documents/s3` | S3 objects under a prefix, or by key |
+| `POST /api/v1/projects/{id}/sync` | Re-read web and S3 documents; re-index what changed |
+| `GET  /api/v1/projects/{id}/documents[/{doc}]` | List and get documents (filter by `source`, `external_id`, `metadata`; `with_sections=true` adds the extracted text) |
+| `PATCH /api/v1/projects/{id}/documents/{doc}` | Change a document's metadata or `external_id` |
 | `POST /api/v1/projects/{id}/documents/{doc}/process` | Re-chunk with other options (`reload=true` re-extracts from the kept file) |
 | `POST /api/v1/projects/{id}/documents/{doc}/preview` | How other options would chunk a stored document |
 | `GET  /api/v1/projects/{id}/documents/{doc}/chunks` | Chunks in reading order, with their locations |
@@ -64,6 +79,8 @@ Every file gets its own result: `indexed`, `duplicate`, `unsupported`,
 | `POST /api/v1/projects/{id}/reindex` | Rebuild what is stale or failed (`all=true`: every document) |
 | `POST /api/v1/projects/{id}/retrieve` | The most relevant chunks, with citations (see [Retrieval](#retrieval)) |
 | `POST /api/v1/retrieve` | The same, over several projects |
+| `POST /api/v1/rerank` | Rerank any list of texts with the configured reranker (see [Reranking](#reranking)) |
+| `GET  /api/v1/rerank/model` | The configured reranker |
 
 Each vector's payload holds `chunk_id`, `document_id`, `file_name` and
 `chunk_index`, plus the chunk's location when the format has one: `page_start`
@@ -150,6 +167,90 @@ All strategies take `chunk_size` and `chunk_overlap`. Sizes can be measured in
 file/page/section line in front of it. Defaults come from `src/.env.example`,
 then the project's `chunking`, then the request.
 
+### Metadata and versions
+
+Every document can carry your own metadata: a JSON object of strings,
+numbers, booleans, nulls and lists of those (at most 64 keys, 16 KB). Uploads
+take it as a form field, the other sources in the JSON body:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/documents \
+     -F files=@policy.pdf -F metadata='{"team": "hr", "year": 2025, "tags": ["policy"]}'
+
+# merge into it (null removes a key; "replace_metadata": true replaces it)
+curl -X PATCH localhost:8000/api/v1/projects/1/documents/7 -H 'Content-Type: application/json' \
+     -d '{"metadata": {"year": 2026, "tags": null}}'
+```
+
+Filter on it when listing documents (`?metadata=<JSON>`) or retrieving
+(`filters.metadata`). A filter is a MongoDB-style object: a bare value means
+equal (or "contains", for a list field), and the operators are `$eq`, `$ne`,
+`$in`, `$nin`, `$gt`, `$gte`, `$lt`, `$lte`, `$exists`, `$and`, `$or` and
+`$not`:
+
+```json
+{"team": "hr", "year": {"$gte": 2024}, "$or": [{"tags": "policy"}, {"draft": {"$exists": false}}]}
+```
+
+Each document has an `external_id`, its key in the project: the file name
+for uploads, the URL for web pages, `s3://bucket/key` for S3 objects, or one
+you choose. Sending a document whose `external_id` the project already has:
+
+- with the same content: `duplicate`, nothing changes;
+- with other content: a new `version`. Once it is indexed, the older versions
+  are deleted completely (rows, chunks, vectors and files). If it fails, the
+  old version stays. A new version sent without metadata keeps the old one's.
+
+`on_conflict` changes this: `new_version` (default), `skip` (keep the old one;
+the result is `skipped`) or `keep_both`.
+
+### Text, web pages and S3
+
+```bash
+# text and JSON: each item becomes a document
+curl -X POST localhost:8000/api/v1/projects/1/documents/text -H 'Content-Type: application/json' \
+     -d '{"metadata": {"origin": "crm"},
+          "items": [{"text": "# FAQ\n...", "format": "markdown", "external_id": "faq"},
+                    {"json": {"sku": "A1", "price": 9.5}, "file_name": "a1"}]}'
+
+# a whole site: links up to 3 clicks away and its sitemaps, at most 200 pages
+curl -X POST localhost:8000/api/v1/projects/1/documents/url -H 'Content-Type: application/json' \
+     -d '{"urls": ["https://docs.example.com/"], "max_depth": 3, "use_sitemaps": true,
+          "max_pages": 200, "include": ["/guide/*"], "background": true}'
+
+# S3 (or MinIO, R2, ...): every PDF under a prefix
+curl -X POST localhost:8000/api/v1/projects/1/documents/s3 -H 'Content-Type: application/json' \
+     -d '{"bucket": "contracts", "prefix": "2025/", "include": ["*.pdf"]}'
+
+# later: re-read them all, re-index what changed, delete what is gone
+curl -X POST localhost:8000/api/v1/projects/1/sync -H 'Content-Type: application/json' \
+     -d '{"delete_missing": true}'
+```
+
+- **Web pages** can be HTML or any supported file type (PDF, DOCX, ...).
+  A URL can also be an XML sitemap, whose pages are imported. Links are
+  followed on the same host by default (`same_domain`), robots.txt and robots
+  meta tags are obeyed (`respect_robots_txt`), and requests are spaced by
+  `URL_CRAWL_DELAY_MS` or the site's Crawl-delay. A page fetched before is
+  asked for with its ETag / Last-Modified, and a 304 answer gives `unchanged`.
+  The server refuses URLs that resolve to private, loopback or link-local
+  addresses (403), including after a redirect, and connects only to the
+  address it checked. Set `URL_ALLOW_PRIVATE_NETWORKS=true` only if API users
+  are trusted.
+- **S3** needs `uv sync --extra s3`. Credentials come only from the server's
+  `S3_*` settings (or boto3's default chain), never from requests, and
+  `S3_BUCKETS` limits the buckets requests may read (403 otherwise). An object
+  whose ETag has not changed since its import is `unchanged` and is not
+  downloaded again.
+- **Sync** re-reads the project's web and S3 documents (or `document_ids`).
+  Changed ones become a new version, chunked like the version they replace.
+  Gone ones (HTTP 404/410, no such key) are `missing`, or `deleted` with
+  `delete_missing`.
+
+Every source takes `metadata`, `on_conflict`, `chunking`, `process` and
+`background`, and answers like an upload, with `stats` (pages fetched,
+skipped by robots.txt, ...) and `warnings`.
+
 ## Retrieval
 
 ```bash
@@ -159,8 +260,8 @@ curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: applica
 
 Each result has the chunk `text`, its `score`, `rank`, ids, location
 `metadata` and a `citation` such as `report.pdf, pages 3-4, Refunds > Terms`.
-The response also lists the matched `documents` (with their hit count and best
-score), `stats` (candidates fetched and why some were dropped) and `warnings`
+The response also lists the matched `documents` (with their hit count, best
+score, metadata, source, `external_id` and `version`), `stats` (candidates fetched and why some were dropped) and `warnings`
 (for example, documents that are stale or still being indexed). Chunk text is
 read from Postgres, so results always match the stored documents.
 
@@ -170,12 +271,13 @@ read from Postgres, so results always match the stored documents.
 | `query` or `vector` | Text embedded with the collection's model, or a vector from that same model. The keyword and hybrid modes need `query`; hybrid also takes `vector` instead of embedding the query. |
 | `top_k` | Results to return (1-100, default 5) |
 | `score_threshold` | Drop results scoring below it (the scale depends on the mode) |
-| `filters` | `document_ids`, `exclude_document_ids`, `file_extensions`, `created_after` / `created_before` (upload time), `page_from` / `page_to` (chunks without page numbers are left out) |
+| `filters` | `metadata` (see [Metadata and versions](#metadata-and-versions)), `sources` (`upload`, `text`, `url`, `s3`), `external_ids`, `document_ids`, `exclude_document_ids`, `file_extensions`, `created_after` / `created_before` (upload time), `page_from` / `page_to` (chunks without page numbers are left out) |
 | `neighbors` | Add `context`: each result with this many chunks before and after it, merged without repeating overlaps (0-10) |
 | `diversity` | 0 ranks by score only. Higher values trade relevance for variety (maximal marginal relevance, 0-1). |
 | `max_per_document` | At most this many results from one document |
 | `dedupe` | Drop results whose text repeats a better one (default on) |
 | `candidates` | How many records to fetch from each list (vector DB, keyword index) before filtering (default: derived from the other options, at most 500) |
+| `rerank`, `rerank_candidates`, `rerank_threshold` | Rescore the best candidates with the reranker; see [Reranking](#reranking) |
 
 `POST /api/v1/retrieve` takes the same options plus `project_ids` and ranks
 results from several projects together. A project whose index does not match
@@ -228,6 +330,70 @@ for languages Postgres has no stemmer for. `GET
 german, french, ... on a standard install). Projects with different
 languages can be searched together: each is searched with its own language.
 
+### Reranking
+
+A reranker (cross-encoder) reads the query together with each candidate chunk
+and scores how well the chunk answers it. That is slower than comparing
+embeddings but more accurate, so it is used on a short list: retrieval finds
+the candidates, the reranker puts them in order.
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: application/json' \
+     -d '{"query": "What is the refund policy?", "mode": "hybrid", "rerank": true}'
+```
+
+Set `RERANKER_PROVIDER` (and usually `RERANKER_MODEL`) and restart. The
+provider names are the same as the embedding providers:
+
+| `RERANKER_PROVIDER` | Extra | Default model | Notes |
+|---|---|---|---|
+| `SENTENCE_TRANSFORMERS` | `sentence-transformers` | `cross-encoder/ms-marco-MiniLM-L6-v2` | Any CrossEncoder (bge-reranker, mxbai-rerank, ...), run locally. `RERANKER_DEVICE`, `RERANKER_MAX_LENGTH`, `RERANKER_TRUST_REMOTE_CODE` |
+| `FASTEMBED` | `fastembed` | `Xenova/ms-marco-MiniLM-L-6-v2` | ONNX cross-encoders, no torch |
+| `COHERE` | `cohere` | `rerank-v3.5` | `RERANKER_URL` for Cohere on Azure AI Foundry |
+| `VOYAGE` | `voyage` | `rerank-2.5` | |
+| `JINA` | `jina` | `jina-reranker-v2-base-multilingual` | |
+| `BEDROCK` | `bedrock` | `amazon.rerank-v1:0` | AWS credentials and `AWS_REGION`; also `cohere.rerank-v3-5:0` or a full model ARN |
+| `GEMINI` | `gemini` | `semantic-ranker-default@latest` | The Vertex AI Ranking API. Uses Application Default Credentials (not an API key) and `GOOGLE_CLOUD_PROJECT` |
+| `OPENROUTER` | `rerank-http` | `cohere/rerank-v3.5` | Needs `RERANKER_API_KEY` |
+| `HUGGINGFACE` | `rerank-http` | - | A Text Embeddings Inference server or Inference Endpoint at `RERANKER_URL` |
+| `OPENAI_COMPATIBLE` | `rerank-http` | - | Any server with a Cohere/Jina-style `POST /rerank`: vLLM, llama.cpp (`--reranking`), Infinity, Together, ... `RERANKER_URL` is required |
+| `LOCALAI`, `LEMONADE`, `LITELLM` | `rerank-http` | - | Their rerank endpoints, at their default local URLs unless `RERANKER_URL` is set |
+
+OpenAI, Azure OpenAI, Mistral, Ollama and LM Studio have no rerank API, so
+those values are refused at startup with the alternatives. For a reranker on
+your own machine, serve it with llama.cpp or LocalAI, or use
+`SENTENCE_TRANSFORMERS` / `FASTEMBED`.
+
+Retrieve options:
+
+- **`rerank`**: `true` reranks this request; `false` skips it. When it is
+  absent, `RERANK_BY_DEFAULT` decides (off by default). Asking for `rerank`
+  with no reranker configured returns 409; a reranker that fails returns 502.
+- **`rerank_candidates`**: how many of the best candidates (after filters and
+  de-duplication) the reranker scores, `top_k` to 200. The default is
+  `4 x top_k`, at least 20, at most 100. Candidates outside the pool are
+  dropped.
+- **`rerank_threshold`**: drop results the reranker scores below this. The
+  scale is the model's: 0-1 for the hosted APIs, raw logits for some local
+  cross-encoders.
+
+Reranked results carry the reranker's `score`, plus the `retrieval_score` and
+`retrieval_rank` they had before. The response names the `reranker`, and
+`stats` reports `reranked` and `rerank_ms`. `diversity` still works: MMR then
+uses the reranker's scores for relevance. A request with only a `vector` has
+no text to rerank against, so it is not reranked (an error if `rerank` was
+`true`, a warning if it came from `RERANK_BY_DEFAULT`).
+
+`POST /api/v1/rerank` reranks any texts, without a project:
+
+```bash
+curl -X POST localhost:8000/api/v1/rerank -H 'Content-Type: application/json' \
+     -d '{"query": "refund policy", "documents": ["...", "..."], "top_n": 3}'
+```
+
+It returns `[{index, score}]` best first (`return_documents: true` adds the
+text), up to 1000 documents per request.
+
 ### Limitations
 
 - Excel formulas are read from the values Excel cached on its last save. A
@@ -237,9 +403,23 @@ languages can be searched together: each is searched with its own language.
   encoding, the Whisper model) on first use. OCR languages other than English
   need their Tesseract package (e.g. `tesseract-ocr-ara`).
 - Encrypted PDFs and archives, and nested archives, are not read.
+- Web pages are read as served: JavaScript is not run, so pages that build
+  their content in the browser come back mostly empty.
+- A background import (`"background": true`) only logs its outcome. Poll the
+  project's documents to follow it.
+- Sync re-reads the documents a project already has. It does not find new
+  pages or objects; import the URL or prefix again for those.
 - BM25 scores are not comparable across projects with different
   `text_search_language`s, or with vector scores. Use hybrid's fusion, not
   `score_threshold`, to mix them.
+- Local rerankers (`SENTENCE_TRANSFORMERS`, `FASTEMBED`) download their model
+  on first use. Hosted rerankers are not called at startup, so a wrong key
+  shows up on the first rerank (502).
+- On macOS, torch (sentence-transformers, for embeddings or reranking) and
+  `faiss-cpu` each ship their own OpenMP runtime, and loading both in one
+  process aborts it ("OMP: Error #15"; seen with torch 2.15 and faiss-cpu
+  1.16 on Apple silicon). With FAISS on a Mac, use `FASTEMBED` or a hosted
+  provider instead, or another vector DB.
 
 ## Tests
 
@@ -249,8 +429,10 @@ uv run pytest                                   # unit tests; the rest are skipp
 ```
 
 The integration tests drive the API against a throwaway Postgres database, an
-embedded Qdrant in a temporary folder and a fake embedding model, so they need
-no API key or model download. Point them at an empty database whose name
+embedded Qdrant in a temporary folder, a fake embedding model and a fake
+reranker, so they need no API key or model download. Web pages and S3 are
+served by a mock website and a fake S3 client, so nothing goes online. The reranker providers
+are tested with mocked clients. Point them at an empty database whose name
 contains `test`. Its tables are migrated, then truncated before every test.
 
 ```bash

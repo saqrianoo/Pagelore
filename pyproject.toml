@@ -18,6 +18,8 @@ dependencies = [
     "alembic>=1.20",
     "beautifulsoup4>=4.13",
     "fastapi>=0.162.5",
+    # Web page ingestion (POST .../documents/url) and the HTTP providers.
+    "httpx>=0.28.1",
     "markdownify>=1.2.0",
     "numpy>=2.2.6",
     "openpyxl>=3.1.5",
@@ -101,6 +103,16 @@ bedrock = [
 ]
 jina = [
     "httpx>=0.28.1",
+]
+# Rerankers behind an HTTP rerank endpoint: TEI, vLLM / llama.cpp / Infinity
+# (OPENAI_COMPATIBLE), LocalAI, Lemonade, LiteLLM, OpenRouter.
+rerank-http = [
+    "httpx>=0.28.1",
+]
+# ----- optional sources -----
+# S3 and S3-compatible storage (POST .../documents/s3).
+s3 = [
+    "boto3>=1.44.12",
 ]
 # ----- optional file types (core formats need nothing extra) -----
 # Images and scanned PDFs; also needs the tesseract program.

@@ -4926,6 +4926,7 @@ dependencies = [
     { name = "beautifulsoup4" },
     { name = "fastapi", version = "0.162.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "fastapi", version = "0.163.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "httpx" },
     { name = "markdownify" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
@@ -5023,6 +5024,12 @@ pgvector = [
 pinecone = [
     { name = "pinecone" },
 ]
+rerank-http = [
+    { name = "httpx" },
+]
+s3 = [
+    { name = "boto3" },
+]
 sentence-transformers = [
     { name = "sentence-transformers" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' and sys_platform != 'linux'" },
@@ -5051,6 +5058,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.20" },
     { name = "beautifulsoup4", specifier = ">=4.13" },
     { name = "boto3", marker = "extra == 'bedrock'", specifier = ">=1.44.12" },
+    { name = "boto3", marker = "extra == 's3'", specifier = ">=1.44.12" },
     { name = "chromadb", marker = "extra == 'chroma'", specifier = ">=1.5.9" },
     { name = "cohere", marker = "extra == 'cohere'", specifier = ">=7.3.2" },
     { name = "elasticsearch", marker = "extra == 'elasticsearch'", specifier = ">=9.5.1" },
@@ -5060,7 +5068,9 @@ requires-dist = [
     { name = "fastembed", marker = "extra == 'fastembed'", specifier = ">=0.9.1" },
     { name = "faster-whisper", marker = "extra == 'audio'", specifier = ">=1.2.1" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=2.33.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx", marker = "extra == 'jina'", specifier = ">=0.28.1" },
+    { name = "httpx", marker = "extra == 'rerank-http'", specifier = ">=0.28.1" },
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=1.33.0" },
     { name = "lancedb", marker = "extra == 'lancedb'", specifier = ">=0.41.0" },
     { name = "markdownify", specifier = ">=1.2.0" },
@@ -5100,7 +5110,7 @@ requires-dist = [
     { name = "weaviate-client", marker = "python_full_version < '3.11' and extra == 'weaviate'", specifier = ">=4.24.1" },
     { name = "xlrd", specifier = ">=2.0.2" },
 ]
-provides-extras = ["pinecone", "weaviate", "milvus", "pgvector", "faiss", "lancedb", "elasticsearch", "chroma", "sentence-transformers", "fastembed", "openai", "cohere", "voyage", "gemini", "mistral", "ollama", "huggingface", "bedrock", "jina", "ocr", "audio", "parquet", "outlook", "tiktoken"]
+provides-extras = ["pinecone", "weaviate", "milvus", "pgvector", "faiss", "lancedb", "elasticsearch", "chroma", "sentence-transformers", "fastembed", "openai", "cohere", "voyage", "gemini", "mistral", "ollama", "huggingface", "bedrock", "jina", "rerank-http", "s3", "ocr", "audio", "parquet", "outlook", "tiktoken"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.2.0" }]

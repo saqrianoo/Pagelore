@@ -7,10 +7,13 @@ from pydantic import ValidationError
 from controllers.RetrievalController import (Candidate, RetrievalController, RetrievalFilters,
                                              RetrievalOptions, dedupe_key, format_citation,
                                              format_time, fuse_relative, fuse_rrf, has_gap,
-                                             merge_chunks, mmr_select, mmr_select_lexical,
-                                             top_by_score)
+                                             merge_chunks, min_max_scale, mmr_select,
+                                             mmr_select_lexical, top_by_score)
+from controllers.RerankController import RerankerNotConfiguredError
 from models.ChunkModel import tsquery_any
 from routes.schemas.retrieval import MultiRetrieveRequest, RetrieveRequest
+
+from fakes import make_fake_reranker
 
 
 def chunk(index, text, start=None, end=None, document_id=1, chunk_id=None):
@@ -193,6 +196,56 @@ def test_candidate_count():
     assert count(RetrievalOptions(top_k=5), post_filtered=True) == 40
     assert count(RetrievalOptions(top_k=100), post_filtered=True) == 400
     assert count(RetrievalOptions(top_k=10, candidates=3), post_filtered=True) == 10
+    # Reranking fetches the reranker's share plus room for duplicates.
+    assert count(RetrievalOptions(top_k=5), post_filtered=False, reranked=True) == 30
+    assert count(RetrievalOptions(top_k=5, rerank_candidates=200), post_filtered=False,
+                 reranked=True) == 210
+
+
+# ------------------------- reranking -------------------------
+
+def test_min_max_scale():
+    assert min_max_scale([2.0, 4.0, 3.0]).tolist() == [0.0, 1.0, 0.5]
+    assert min_max_scale([-7.0, -7.0]).tolist() == [1.0, 1.0]
+    assert min_max_scale([]).tolist() == []
+
+
+@pytest.mark.parametrize("top_k, expected", [(1, 20), (5, 20), (10, 40), (25, 100), (100, 100)])
+def test_rerank_count_default(top_k, expected):
+    assert RetrievalOptions(top_k=top_k).rerank_count == expected
+
+
+def test_rerank_candidates_bounds():
+    assert RetrievalOptions(top_k=5, rerank_candidates=7).rerank_count == 7
+    with pytest.raises(ValueError, match="rerank_candidates"):
+        RetrievalOptions(top_k=10, rerank_candidates=5)
+    with pytest.raises(ValueError, match="rerank_candidates"):
+        RetrievalOptions(top_k=10, rerank_candidates=201)
+
+
+def test_choosing_the_reranker():
+    reranker = make_fake_reranker()
+
+    def choose(client, by_default, rerank, query="q"):
+        process = SimpleNamespace(project_model=None, document_model=None, chunk_model=None,
+                                  vectordb_controller=None)
+        controller = RetrievalController(process, reranker_client=client,
+                                         rerank_by_default=by_default)
+        warnings = []
+        return controller._reranker(RetrievalOptions(rerank=rerank), query, warnings), warnings
+
+    assert choose(reranker, False, None) == (None, [])
+    assert choose(reranker, False, True) == (reranker, [])
+    assert choose(reranker, True, None) == (reranker, [])
+    assert choose(reranker, True, False) == (None, [])
+    assert choose(None, True, None) == (None, [])  # default on, nothing configured: skip
+    with pytest.raises(RerankerNotConfiguredError):
+        choose(None, False, True)
+    with pytest.raises(ValueError, match="text query"):
+        choose(reranker, False, True, query=None)
+    chosen, warnings = choose(reranker, True, None, query=None)
+    assert chosen is None and warnings == [
+        "Not reranked: the request has a query vector but no text query."]
 
 
 def test_filters_documents_flag():
@@ -223,6 +276,18 @@ def test_request_validation():
         RetrieveRequest(query="x", filters={"file_extensions": [" . "]})
     with pytest.raises(ValidationError):
         MultiRetrieveRequest(query="x", project_ids=[])
+    with pytest.raises(ValidationError, match="at least top_k"):
+        RetrieveRequest(query="x", top_k=10, rerank_candidates=5)
+    with pytest.raises(ValidationError, match="text query"):
+        RetrieveRequest(vector=[0.1], rerank=True)
+    with pytest.raises(ValidationError, match="need reranking"):
+        RetrieveRequest(query="x", rerank=False, rerank_threshold=0.5)
+    with pytest.raises(ValidationError):
+        RetrieveRequest(query="x", rerank_candidates=201)
+    assert RetrieveRequest(vector=[0.1]).to_options().rerank is None
+    reranked = RetrieveRequest(query="x", rerank=True, rerank_candidates=30,
+                               rerank_threshold=0.2).to_options()
+    assert (reranked.rerank, reranked.rerank_count, reranked.rerank_threshold) == (True, 30, 0.2)
     request = RetrieveRequest(query="x", filters={"file_extensions": [".PDF", "pdf", "Docx"]},
                               diversity=0.5)
     options = request.to_options()

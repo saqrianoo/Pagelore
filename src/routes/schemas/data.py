@@ -130,7 +130,19 @@ class DocumentResponse(BaseModel):
     content_type: Optional[str] = None
     page_unit: Optional[str] = Field(None, description="What page numbers count: page, slide, "
                                                        "sheet, table, chapter, message, cell, frame.")
-    document_metadata: Optional[Dict[str, Any]] = None
+    document_metadata: Optional[Dict[str, Any]] = Field(
+        None, description="Metadata extracted from the file (title, author, pages, ...).")
+    metadata: Dict[str, Any] = Field(
+        default_factory=dict, description="Your metadata (filterable in retrieval).")
+    source: str = Field("upload", description="upload | text | url | s3")
+    source_uri: Optional[str] = Field(None, description="The URL (after redirects) or "
+                                                        "s3://bucket/key it was read from.")
+    source_info: Optional[Dict[str, Any]] = Field(
+        None, description="ETag, Last-Modified, content type, fetch time, ...")
+    external_id: Optional[str] = Field(
+        None, description="The key versions share: your id, else the file name, URL or "
+                          "s3:// URI.")
+    version: int = 1
     chunk_count: int
     chunking: Optional[Dict[str, Any]] = Field(None, description="The options used, with "
                                                                  "resolved_strategy.")
@@ -155,19 +167,32 @@ class DocumentListResponse(BaseModel):
 
 class UploadResult(BaseModel):
     file_name: str
-    status: str = Field(description="indexed | created (not processed yet) | duplicate | "
-                                    "unsupported | rejected | failed")
+    status: str = Field(description="indexed | created (not processed yet) | duplicate (the "
+                                    "project has this content) | skipped (on_conflict=skip) | "
+                                    "unchanged (the page / object did not change) | missing "
+                                    "(HTTP 404 / 410, no such key) | deleted (sync with "
+                                    "delete_missing) | unsupported | rejected | failed")
     file_size: Optional[int] = None
     archive: Optional[str] = Field(None, description="The uploaded archive it came from.")
+    source_uri: Optional[str] = Field(None, description="The URL or s3:// URI it was read "
+                                                        "from.")
+    replaces: List[int] = Field(
+        default_factory=list, description="Older versions (same external_id) this document "
+                                          "replaces: deleted once it is indexed.")
     message: Optional[str] = None
     document: Optional[DocumentResponse] = None
 
 
 class UploadResponse(BaseModel):
     project_id: int
-    results: List[UploadResult]
+    results: List[UploadResult] = Field(description="One per file, page or object (empty "
+                                                    "when a web / S3 import runs in the "
+                                                    "background).")
     counts: Dict[str, int]
     processing: Literal["inline", "background", "none"]
+    stats: Dict[str, int] = Field(default_factory=dict,
+                                  description="Web crawl / S3 listing / sync counters.")
+    warnings: List[str] = Field(default_factory=list)
 
 
 class ProcessRequest(BaseModel):

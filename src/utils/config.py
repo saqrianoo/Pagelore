@@ -48,6 +48,26 @@ class Settings(BaseSettings):
     HUGGINGFACE_INFERENCE_PROVIDER: Optional[str] = None  # e.g. hf-inference
     AWS_REGION: Optional[str] = None                      # Bedrock
 
+    # ========================= Reranker Config =========================
+    # Empty = no reranker. One of: SENTENCE_TRANSFORMERS, FASTEMBED, COHERE,
+    # VOYAGE, JINA, BEDROCK, GEMINI (Vertex AI Ranking API), OPENROUTER,
+    # HUGGINGFACE (TEI server), OPENAI_COMPATIBLE, LOCALAI, LEMONADE, LITELLM.
+    # (OPENAI, AZURE_OPENAI, MISTRAL, OLLAMA and LMSTUDIO have no rerank API.)
+    RERANKER_PROVIDER: Optional[str] = None
+    # Empty = the provider's default model
+    RERANKER_MODEL: Optional[str] = None
+    RERANKER_API_KEY: Optional[str] = None
+    # Server / endpoint (rerank server base URL, TEI, Cohere on Azure, ...)
+    RERANKER_URL: Optional[str] = None
+    # Documents per request (capped by each provider's limit)
+    RERANKER_BATCH_SIZE: Optional[int] = None
+    # sentence-transformers
+    RERANKER_DEVICE: Optional[str] = None
+    RERANKER_TRUST_REMOTE_CODE: bool = False
+    RERANKER_MAX_LENGTH: Optional[int] = None             # tokens per query + document pair
+    # Rerank every retrieval unless the request says "rerank": false.
+    RERANK_BY_DEFAULT: bool = False
+
     # ========================= Metadata DB Config =========================
     # Postgres database that records each collection's embedding model (and,
     # later, documents and chunks). Docker Compose runs it; see docker/.
@@ -81,6 +101,37 @@ class Settings(BaseSettings):
     # Embed each chunk with a <document_metadata> header (file, title, page,
     # section); the stored chunk text stays clean.
     CHUNK_CONTEXTUAL_HEADER: bool = False
+
+    # ========================= Web Pages (POST .../documents/url) =========================
+    # Seconds per request (connect, each read).
+    URL_FETCH_TIMEOUT_SECONDS: float = 30
+    # Most pages (and files) one crawl fetches; a request asks for fewer.
+    URL_MAX_PAGES: int = 500
+    # Pause between requests of a crawl, to be gentle with the site.
+    URL_CRAWL_DELAY_MS: int = 250
+    # Allow URLs that resolve to private, loopback, link-local or other
+    # non-public addresses (an intranet wiki). Off: they are refused, so API
+    # users can not make the server read internal services (SSRF).
+    URL_ALLOW_PRIVATE_NETWORKS: bool = False
+    URL_USER_AGENT: str = "PageloreBot/0.1"
+
+    # ========================= S3 (POST .../documents/s3) =========================
+    # Credentials come from these settings only (never from requests); empty =
+    # boto3's default chain (AWS_* environment variables, ~/.aws, an IAM role).
+    # Needs uv sync --extra s3.
+    S3_ACCESS_KEY_ID: Optional[str] = None
+    S3_SECRET_ACCESS_KEY: Optional[str] = None
+    S3_SESSION_TOKEN: Optional[str] = None
+    S3_REGION: Optional[str] = None
+    # S3-compatible storage: MinIO, Cloudflare R2, Backblaze B2, Wasabi, ...
+    S3_ENDPOINT_URL: Optional[str] = None
+    # auto | path | virtual (MinIO usually needs path)
+    S3_ADDRESSING_STYLE: str = "auto"
+    # Comma-separated buckets requests may read; empty = any bucket the
+    # credentials can read.
+    S3_BUCKETS: Optional[str] = None
+    # Most objects one request imports.
+    S3_MAX_OBJECTS: int = 1000
 
     # ========================= Retrieval Config =========================
     # Postgres text search configuration for new projects' keyword index

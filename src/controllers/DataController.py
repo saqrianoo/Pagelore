@@ -11,6 +11,7 @@ from typing import BinaryIO, Iterator, List, Optional, Tuple
 
 from .BaseController import BaseController
 from models import DocumentModel
+from models.DocumentModel import CreateOutcome, DocumentSource
 from models.db_schemes import Document
 from stores.loaders.LoaderFactory import (LoaderFactory, file_extension, guess_mime_type,
                                           is_archive)
@@ -35,6 +36,10 @@ class FileTooLargeError(ValueError):
 class UploadStatus:
     CREATED = "created"            # new document
     DUPLICATE = "duplicate"        # the project already has this exact file
+    SKIPPED = "skipped"            # on_conflict=skip: the external_id exists
+    UNCHANGED = "unchanged"        # the URL / S3 object did not change (not downloaded)
+    MISSING = "missing"            # sync: the URL / S3 object is gone
+    DELETED = "deleted"            # sync: gone, and its document was deleted
     UNSUPPORTED = "unsupported"    # no loader for the file type
     REJECTED = "rejected"          # too large, unsafe archive member, over a limit
     FAILED = "failed"              # processing failed (see the document's error)
@@ -53,6 +58,13 @@ class ReceivedFile:
     message: Optional[str] = None
     # The archive it came from.
     archive: Optional[str] = None
+    # The URL or s3:// URI it was read from.
+    source_uri: Optional[str] = None
+    # Older versions this document replaces once it is indexed.
+    replaces: List[int] = field(default_factory=list)
+    # Chunking options to process it with (sync: the replaced version's);
+    # None: the request's.
+    chunking: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -60,6 +72,8 @@ class ReceivedFile:
             "status": self.status,
             "file_size": self.file_size,
             "archive": self.archive,
+            "source_uri": self.source_uri,
+            "replaces": self.replaces,
             "message": self.message,
             "document": self.document.to_dict() if self.document is not None else None,
         }
@@ -144,17 +158,22 @@ class DataController(BaseController):
 
     # ------------------------- receiving -------------------------
 
-    def receive_files(self, project_id: int, uploads: List[Tuple[str, BinaryIO]],
-                            work_dir: str) -> List[ReceivedFile]:
-        """Store ``(file_name, file object)`` uploads and create their
-        documents. Temporary files go to ``work_dir`` (the caller deletes it
-        after processing)."""
+    def upload_limits(self) -> _Limits:
         settings = self.app_settings
-        limits = _Limits(
+        return _Limits(
             max_file_size=settings.FILE_MAX_SIZE_MB * 1024 * 1024,
             archive_max_files=settings.ARCHIVE_MAX_FILES,
             archive_max_total_size=settings.ARCHIVE_MAX_TOTAL_SIZE_MB * 1024 * 1024,
         )
+
+    def receive_files(self, project_id: int, uploads: List[Tuple[str, BinaryIO]],
+                            work_dir: str,
+                            source: Optional[DocumentSource] = None) -> List[ReceivedFile]:
+        """Store ``(file_name, file object)`` uploads and create their
+        documents (with ``source``'s metadata, external_id and on_conflict).
+        Temporary files go to ``work_dir`` (the caller deletes it after
+        processing)."""
+        limits = self.upload_limits()
         results: List[ReceivedFile] = []
         for index, (raw_name, stream) in enumerate(uploads):
             file_name = safe_file_name(raw_name)
@@ -167,38 +186,50 @@ class DataController(BaseController):
 
             if is_archive(file_name):
                 results.extend(self._receive_archive(project_id, file_name, path, work_dir,
-                                                     limits))
+                                                     limits, source))
             else:
-                results.append(self._register(project_id, file_name, path, size, file_hash))
+                results.append(self.register(project_id, file_name, path, size, file_hash,
+                                             source=source))
         return results
 
-    def _register(self, project_id: int, file_name: str, path: str, size: int,
-                        file_hash: str, archive: Optional[str] = None) -> ReceivedFile:
-        """Create the document of a received file (unless unsupported or a duplicate)."""
+    def register(self, project_id: int, file_name: str, path: str, size: int,
+                       file_hash: str, archive: Optional[str] = None,
+                       source: Optional[DocumentSource] = None) -> ReceivedFile:
+        """Create the document of a received file (unless unsupported, a
+        duplicate, or skipped by ``on_conflict``)."""
+        source_uri = source.source_uri if source is not None else None
         if size == 0:
             return ReceivedFile(file_name, UploadStatus.REJECTED, file_size=0, archive=archive,
-                                message="The file is empty.")
+                                source_uri=source_uri, message="The file is empty.")
         try:
             self.loader_factory.loader_class(file_name, path)
         except UnsupportedFileTypeError as error:
             return ReceivedFile(file_name, UploadStatus.UNSUPPORTED, file_size=size,
-                                archive=archive, message=str(error))
+                                archive=archive, source_uri=source_uri, message=str(error))
 
         extension = file_extension(file_name)
-        document, created = self.document_model.create_document(
+        result = self.document_model.create_document(
             project_id=project_id, file_name=file_name, file_size=size, file_hash=file_hash,
             file_extension=extension[:32] or None, mime_type=guess_mime_type(file_name),
+            source=source,
         )
+        document = result.document
+        if result.outcome == CreateOutcome.SKIPPED:
+            return ReceivedFile(file_name, UploadStatus.SKIPPED, file_size=size,
+                                document=document, archive=archive, source_uri=source_uri,
+                                message=f"Document {document.document_id} has external_id "
+                                        f"'{document.external_id}' (on_conflict=skip).")
         if self.app_settings.FILE_KEEP_ORIGINALS:
             path = self._keep(document, path)
 
-        if not created:
+        if result.outcome == CreateOutcome.DUPLICATE:
             return ReceivedFile(file_name, UploadStatus.DUPLICATE, path=path, file_size=size,
-                                document=document, archive=archive,
-                                message=f"Already uploaded as document {document.document_id} "
+                                document=document, archive=archive, source_uri=source_uri,
+                                message=f"Already stored as document {document.document_id} "
                                         f"('{document.file_name}').")
         return ReceivedFile(file_name, UploadStatus.CREATED, path=path, file_size=size,
-                            document=document, archive=archive)
+                            document=document, archive=archive, source_uri=source_uri,
+                            replaces=result.replaces)
 
     def _keep(self, document: Document, path: str) -> str:
         """Move a received file to the project's folder (named by its hash)."""
@@ -235,7 +266,8 @@ class DataController(BaseController):
     # ------------------------- archives -------------------------
 
     def _receive_archive(self, project_id: int, archive_name: str, path: str,
-                               work_dir: str, limits: _Limits) -> List[ReceivedFile]:
+                               work_dir: str, limits: _Limits,
+                               source: Optional[DocumentSource] = None) -> List[ReceivedFile]:
         results: List[ReceivedFile] = []
         try:
             members = self._archive_members(archive_name, path)
@@ -288,8 +320,8 @@ class DataController(BaseController):
                     continue
                 limits.seen_files += 1
                 limits.seen_bytes += size
-                results.append(self._register(project_id, display, member_path, size, file_hash,
-                                              archive=archive_name))
+                results.append(self.register(project_id, display, member_path, size, file_hash,
+                                             archive=archive_name, source=source))
         except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as error:
             results.append(ReceivedFile(archive_name, UploadStatus.REJECTED,
                                         message=f"The archive can not be read: {error}"))

@@ -1,10 +1,13 @@
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, StringConstraints, field_validator,
+                      model_validator)
 
-from controllers.RetrievalController import (DEFAULT_RRF_K, MAX_CANDIDATES, RetrievalFilters,
+from controllers.RetrievalController import (DEFAULT_RRF_K, MAX_CANDIDATES,
+                                             MAX_RERANK_CANDIDATES, RetrievalFilters,
                                              RetrievalOptions)
+from models.metadata_filter import validate_metadata_filter
 from .vectordb import Text, Vector, _exactly_one
 
 IdList = List[int]
@@ -32,6 +35,22 @@ class RetrievalFiltersModel(BaseModel):
         None, ge=1, description="Chunks whose pages (or slides / sheets) overlap this range; "
                                 "chunks without page numbers are left out.")
     page_to: Optional[int] = Field(None, ge=1)
+    metadata: Optional[Dict[str, Any]] = Field(
+        None, description="Documents whose metadata matches, e.g. {\"team\": \"legal\", "
+                          "\"year\": {\"$gte\": 2024}, \"tags\": {\"$in\": [\"hr\"]}}. "
+                          "Operators: $eq $ne $in $nin $gt $gte $lt $lte $exists, and $and "
+                          "$or $not.")
+    sources: Optional[List[Literal["upload", "text", "url", "s3"]]] = Field(
+        None, min_length=1, description="Documents from these sources.")
+    external_ids: Optional[List[Annotated[str, StringConstraints(min_length=1,
+                                                                 max_length=2048)]]] = Field(
+        None, min_length=1, max_length=1000, description="Documents with these external_ids "
+                                                         "(e.g. URLs).")
+
+    @field_validator("metadata")
+    @classmethod
+    def _check_metadata(cls, value):
+        return None if value is None else validate_metadata_filter(value)
 
     @field_validator("file_extensions")
     @classmethod
@@ -85,6 +104,17 @@ class RetrieveRequest(BaseModel):
         "any", description="Keyword / hybrid: any = chunks with any query word, best BM25 "
                            "first; all = web search syntax: every word must appear, "
                            "\"quoted phrases\", -excluded words and OR.")
+    rerank: Optional[bool] = Field(
+        None, description="Rescore the best candidates with the configured reranker "
+                          "(cross-encoder) and order the results by its score. Needs a text "
+                          "query. Default: the server's RERANK_BY_DEFAULT.")
+    rerank_candidates: Optional[int] = Field(
+        None, ge=1, le=MAX_RERANK_CANDIDATES,
+        description="How many of the best candidates the reranker scores (default: 4 x "
+                    "top_k, at least 20, at most 100); the rest are dropped.")
+    rerank_threshold: Optional[float] = Field(
+        None, description="Drop reranked results scoring below this, on the reranker's "
+                          "scale (0-1 for most rerank APIs).")
     filters: Optional[RetrievalFiltersModel] = None
     neighbors: int = Field(
         0, ge=0, le=10, description="Add each result's surrounding text: this many chunks "
@@ -111,6 +141,13 @@ class RetrieveRequest(BaseModel):
             raise ValueError("The keyword mode takes a text query, not a vector.")
         if self.candidates is not None and self.candidates < self.top_k:
             raise ValueError("candidates must be at least top_k.")
+        if self.rerank_candidates is not None and self.rerank_candidates < self.top_k:
+            raise ValueError("rerank_candidates must be at least top_k.")
+        if self.rerank and self.query is None:
+            raise ValueError("Reranking needs a text query, not only a vector.")
+        if self.rerank is False and (self.rerank_candidates is not None or
+                                     self.rerank_threshold is not None):
+            raise ValueError("rerank_candidates and rerank_threshold need reranking.")
         return self
 
     def to_options(self) -> RetrievalOptions:
@@ -127,6 +164,9 @@ class RetrieveRequest(BaseModel):
             max_per_document=self.max_per_document,
             dedupe=self.dedupe,
             candidates=self.candidates,
+            rerank=self.rerank,
+            rerank_candidates=self.rerank_candidates,
+            rerank_threshold=self.rerank_threshold,
             filters=self.filters.to_filters() if self.filters else RetrievalFilters(),
         )
 
@@ -142,7 +182,8 @@ class MultiRetrieveRequest(RetrieveRequest):
 
 class RetrievalResult(BaseModel):
     rank: int
-    score: float
+    score: float = Field(description="The reranker's score when reranked, else the retrieval "
+                                     "score of the mode.")
     chunk_id: int
     project_id: int
     document_id: int
@@ -163,6 +204,10 @@ class RetrievalResult(BaseModel):
     keyword_score: Optional[float] = Field(
         None, description="Hybrid: the BM25 score (absent if no query word matched).")
     keyword_rank: Optional[int] = Field(None, description="Hybrid: the rank in the keyword list.")
+    retrieval_score: Optional[float] = Field(
+        None, description="Reranked: the score before reranking (vector, BM25 or fused).")
+    retrieval_rank: Optional[int] = Field(
+        None, description="Reranked: the rank before reranking.")
 
 
 class RetrievedDocument(BaseModel):
@@ -171,7 +216,14 @@ class RetrievedDocument(BaseModel):
     file_name: str
     file_extension: Optional[str] = None
     mime_type: Optional[str] = None
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict, description="Your metadata.")
+    document_metadata: Dict[str, Any] = Field(
+        default_factory=dict, description="Metadata extracted from the file (title, author, "
+                                          "...).")
+    source: Optional[str] = None
+    source_uri: Optional[str] = None
+    external_id: Optional[str] = None
+    version: Optional[int] = None
     created_at: Optional[datetime] = None
     hits: int = Field(description="Results from this document.")
     best_score: float
@@ -191,13 +243,23 @@ class RetrievalStats(BaseModel):
     filtered: int = Field(description="Dropped by the document / page filters.")
     below_threshold: int
     duplicate: int
+    reranked: Optional[int] = Field(None, description="Candidates the reranker scored.")
+    rerank_ms: Optional[float] = None
+    below_rerank_threshold: Optional[int] = None
     took_ms: float
+
+
+class RerankerInfo(BaseModel):
+    provider: str
+    model: str
 
 
 class RetrieveResponse(BaseModel):
     query: Optional[str] = None
     mode: str
     project_ids: List[int]
+    reranker: Optional[RerankerInfo] = Field(None, description="Present when the results "
+                                                               "were reranked.")
     results: List[RetrievalResult]
     documents: List[RetrievedDocument]
     stats: RetrievalStats

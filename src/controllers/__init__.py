@@ -1,6 +1,7 @@
 from .BaseController import BaseController
 from .DataController import DataController, FileTooLargeError, ReceivedFile, UploadStatus
 from .EmbeddingController import EmbeddingController
+from .IngestController import IngestController, IngestReport, TextItem
 from .ProcessController import (
     DocumentBusyError,
     DocumentNotFoundError,
@@ -10,6 +11,7 @@ from .ProcessController import (
     ProcessingError,
     ReindexConflictError,
 )
+from .RerankController import RerankController, RerankerNotConfiguredError
 from .RetrievalController import IndexNotReadyError, RetrievalController
 from .ProjectController import (ProjectController, ProjectExistsError, ProjectNotFoundError,
                                 UnknownTextSearchLanguageError)

@@ -237,7 +237,27 @@ class ProcessController(BaseController):
         )
         self.logger.info(f"Indexed document {document.document_id} ('{document.file_name}'): "
                          f"{count} {strategy} chunks in {time.monotonic() - started:.1f}s")
+        self.retire_older_versions(project, document)
         return document
+
+    def retire_older_versions(self, project: Project, document: Document) -> List[int]:
+        """Delete the versions an indexed document replaces (same
+        external_id, lower version): rows, chunks, vectors and kept files.
+        Old versions are not kept; failures are logged, not raised (the new
+        version is indexed either way)."""
+        deleted = []
+        for older in self.document_model.older_versions(document):
+            try:
+                self.delete_document_sync(project, older)
+                deleted.append(older.document_id)
+            except Exception as error:
+                self.logger.error(f"Could not delete document {older.document_id}, replaced by "
+                                  f"version {document.version} (document "
+                                  f"{document.document_id}): {error}")
+        if deleted:
+            self.logger.info(f"Document {document.document_id} ('{document.external_id}' "
+                             f"version {document.version}) replaced documents {deleted}")
+        return deleted
 
     def process_quietly(self, project: Project, document: Document,
                               file_path: Optional[str] = None, chunking: Optional[dict] = None,
