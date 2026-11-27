@@ -154,9 +154,54 @@ flowchart LR
 **Requirements:** Python 3.10 or newer (3.12 is the default),
 [uv](https://docs.astral.sh/uv/) and Docker (for Postgres and Qdrant).
 
+**1. Set up the env files first.** Copy the examples, then edit them. Every
+option is documented in its file.
+
 ```bash
 git clone https://github.com/ahmedhassan456/Pagelore.git && cd Pagelore
 
+cp src/.env.example src/.env                                     # the app (./run.sh)
+cp docker/env/.env.example.postgres docker/env/.env.postgres     # Postgres and pgAdmin
+cp docker/env/.env.example.app docker/env/.env.app               # the app in Docker (./run.sh docker)
+```
+
+| File | Set at least |
+|---|---|
+| `src/.env` | `EMBEDDING_PROVIDER` / `EMBEDDING_MODEL` (and `EMBEDDING_URL` or `EMBEDDING_API_KEY` if your provider needs one), `VECTOR_DB_BACKEND` / `VECTOR_DB_URL`, and `POSTGRES_*` |
+| `docker/env/.env.postgres` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and the pgAdmin login |
+| `docker/env/.env.app` | The same settings as `src/.env`, for the API container (hosts are the service names: `postgres`, `qdrant`) |
+
+The Postgres credentials must match: `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`
+and `POSTGRES_MAIN_DATABASE` in `src/.env` and `docker/env/.env.app` are the
+`POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` of
+`docker/env/.env.postgres`. In `src/.env`, `POSTGRES_PORT` is the host port:
+5432, or `POSTGRES_HOST_PORT` if you set it in `docker/.env`. Postgres takes
+its credentials only when it first creates its data volume, so set them before
+the first start. If you skip this step, `run.sh` copies any missing file from
+its example and runs with the example values.
+
+**2. Run it:**
+
+```bash
+# Install, start Postgres and Qdrant, create the tables and run the API
+./run.sh --extras sentence-transformers
+```
+
+After that, `./run.sh` alone starts everything again. `--extras` takes the
+extras for your embedding provider / vector DB (see `pyproject.toml`, e.g.
+`--extras ollama,ocr`) and installs only those.
+
+| Command | What it does |
+|---|---|
+| `./run.sh` | Postgres + Qdrant in Docker, migrations, then the API with uv (auto reload) |
+| `./run.sh docker` | Everything in Docker (see [below](#run-everything-in-docker)) |
+| `./run.sh stop` | Stop the Docker services; their data is kept |
+| `./run.sh --help` | All options: `--no-db`, `--no-migrate`, `--no-reload`, `--host`, `--port` |
+
+<details>
+<summary>Or step by step</summary>
+
+```bash
 # 1. Install, with the extras for your embedding provider / vector DB (see pyproject.toml)
 uv sync --extra sentence-transformers
 
@@ -177,6 +222,8 @@ cd ../../../..
 # 5. Run the API
 cd src && uv run uvicorn main:app --reload
 ```
+
+</details>
 
 The interactive API docs are at **http://localhost:8000/docs**.
 
@@ -224,6 +271,12 @@ Pass the `text` and `citation` of each result to your LLM. The rest of this
 page covers every option.
 
 ### Run everything in Docker
+
+```bash
+./run.sh docker
+```
+
+or by hand:
 
 ```bash
 cp docker/env/.env.example.postgres docker/env/.env.postgres
@@ -802,6 +855,7 @@ Pagelore/
 ├── tests/
 │   ├── unit/                   # Pure logic, providers with mocked clients
 │   └── integration/            # The API against Postgres and embedded vector DBs
+├── run.sh                      # Starts the app locally or in Docker (./run.sh --help)
 └── pyproject.toml              # Dependencies and optional extras (uv)
 ```
 
