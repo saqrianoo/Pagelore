@@ -14,7 +14,7 @@ from .ProcessController import IndexState, ProcessController, loaded_from_docume
 from .ProjectController import ProjectNotFoundError
 from .RerankController import RerankerNotConfiguredError
 from .VectorDBController import CollectionNotFoundError
-from models.db_schemes import DataChunk, Project
+from models.db_schemes import DataChunk, ParentChunk, Project
 from stores.chunking.ChunkerInterface import DocumentText
 from stores.rerankers.RerankerInterface import RerankerInterface
 
@@ -102,6 +102,21 @@ class Candidate:
     # rank the candidate had before.
     retrieval_score: Optional[float] = None
     retrieval_rank: Optional[int] = None
+    # Small-to-big: the chunk's parent, returned in its place, and the
+    # parent's matching chunks with their scores, best (this one) first.
+    parent: Optional[ParentChunk] = None
+    matches: List[Tuple[DataChunk, float]] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        """What the result returns: the parent's text, else the chunk's."""
+        return self.parent.parent_text if self.parent is not None else self.chunk.chunk_text
+
+    @property
+    def metadata(self) -> dict:
+        if self.parent is not None:
+            return self.parent.parent_metadata or {}
+        return self.chunk.chunk_metadata or {}
 
 
 @dataclass
@@ -114,6 +129,9 @@ class RetrievalOptions:
     diversity: float = 0.0
     max_per_document: Optional[int] = None
     dedupe: bool = True
+    # Small-to-big: return each matching chunk's parent (when its document
+    # has parents), one result per parent.
+    return_parents: bool = True
     candidates: Optional[int] = None
     filters: RetrievalFilters = field(default_factory=RetrievalFilters)
     # Hybrid: weight of the vector list (1 - alpha for the keyword list).
@@ -384,6 +402,34 @@ def top_by_score(candidates: Sequence[Candidate], k: int,
     return chosen
 
 
+def collapse_to_parents(candidates: Sequence[Candidate],
+                        parents: Dict[int, ParentChunk]) -> Tuple[List[Candidate], int]:
+    """Small-to-big: candidates (best first) whose chunk has a parent become
+    one candidate per parent, ranked and scored by its best chunk, with
+    every matching chunk in ``matches``. Chunks without a parent stay as
+    they are. Returns the candidates and how many were folded into a
+    better one."""
+    collapsed: List[Candidate] = []
+    by_parent: Dict[int, Candidate] = {}
+    merged = 0
+    for candidate in candidates:
+        parent = parents.get(candidate.chunk.parent_id) \
+            if candidate.chunk.parent_id is not None else None
+        if parent is None:
+            collapsed.append(candidate)
+            continue
+        best = by_parent.get(parent.parent_id)
+        if best is None:
+            candidate.parent = parent
+            candidate.matches = [(candidate.chunk, candidate.score)]
+            by_parent[parent.parent_id] = candidate
+            collapsed.append(candidate)
+        else:
+            best.matches.append((candidate.chunk, candidate.score))
+            merged += 1
+    return collapsed, merged
+
+
 # ------------------------- controller -------------------------
 
 class RetrievalController(BaseController):
@@ -391,7 +437,8 @@ class RetrievalController(BaseController):
     collection's model and the vector DB returns candidate chunks.
     ``keyword``: the Postgres full-text index ranks chunks with BM25.
     ``hybrid``: both lists, fused (reciprocal rank or relative score).
-    Candidates are read back from Postgres (the source of truth for text and
+    Small-to-big: chunks with a parent are returned as their parent, one
+    result per parent. Candidates are read back from Postgres (the source of truth for text and
     location), filtered, de-duplicated, optionally reranked with a
     cross-encoder and diversified (MMR), and returned with citations and
     surrounding context."""
@@ -592,8 +639,11 @@ class RetrievalController(BaseController):
 
         reranker = self._reranker(options, query, warnings)
         diversify = options.diversity > 0
+        # Small-to-big: chunks of one parent become one result, so more
+        # candidates are needed for top_k results.
+        use_parents = options.return_parents and self.chunk_model.has_parents(project_ids)
         post_filtered = diversify or options.max_per_document is not None or \
-            filters.filters_pages or options.mode == "hybrid" or \
+            filters.filters_pages or options.mode == "hybrid" or use_parents or \
             (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
         limit = self._candidate_count(options, post_filtered, reranked=reranker is not None)
 
@@ -640,14 +690,20 @@ class RetrievalController(BaseController):
         else:
             ranked = self._fuse(chunks, vector_list, keyword_list, options)
 
+        if options.score_threshold is not None:
+            kept = [c for c in ranked if c.score >= options.score_threshold]
+            stats["below_threshold"] = len(ranked) - len(kept)
+            ranked = kept
+        if use_parents:
+            ranked, stats["parent_merged"] = collapse_to_parents(
+                ranked, self.chunk_model.get_parents(
+                    c.chunk.parent_id for c in ranked if c.chunk.parent_id is not None))
+
         candidates: List[Candidate] = []
         seen_texts = set()
         for candidate in ranked:
-            if options.score_threshold is not None and candidate.score < options.score_threshold:
-                stats["below_threshold"] += 1
-                continue
             if options.dedupe:
-                key = dedupe_key(candidate.chunk.chunk_text)
+                key = dedupe_key(candidate.text)
                 if key in seen_texts:
                     stats["duplicate"] += 1
                     continue
@@ -665,7 +721,7 @@ class RetrievalController(BaseController):
             if options.mode == "vector" and all(c.vector is not None for c in candidates):
                 similarity_to = cosine_similarity_to([c.vector for c in candidates])
             else:
-                similarity_to = jaccard_similarity_to([c.chunk.chunk_text for c in candidates])
+                similarity_to = jaccard_similarity_to([c.text for c in candidates])
             order = mmr_order(min_max_scale([c.score for c in candidates]), similarity_to,
                               options.top_k, lambda_mult=1.0 - options.diversity, groups=groups,
                               max_per_group=options.max_per_document)
@@ -682,7 +738,7 @@ class RetrievalController(BaseController):
                 selected = top_by_score(candidates, options.top_k, options.max_per_document)
         elif diversify and candidates:
             order = mmr_select_lexical([c.score for c in candidates],
-                                       [c.chunk.chunk_text for c in candidates], options.top_k,
+                                       [c.text for c in candidates], options.top_k,
                                        lambda_mult=1.0 - options.diversity, groups=groups,
                                        max_per_group=options.max_per_document)
             selected = [candidates[i] for i in order]
@@ -698,7 +754,7 @@ class RetrievalController(BaseController):
             chunk = candidate.chunk
             document = documents.get(chunk.document_id)
             file_name = document.file_name if document is not None else ""
-            metadata = chunk.chunk_metadata or {}
+            metadata = candidate.metadata
             result = {
                 "rank": rank,
                 "score": candidate.score,
@@ -707,10 +763,18 @@ class RetrievalController(BaseController):
                 "document_id": chunk.document_id,
                 "file_name": file_name,
                 "chunk_index": chunk.chunk_index,
-                "text": chunk.chunk_text,
+                "text": candidate.text,
                 "metadata": metadata,
                 "citation": format_citation(file_name, metadata),
             }
+            if candidate.parent is not None:
+                result.update(
+                    parent_id=candidate.parent.parent_id,
+                    parent_index=candidate.parent.parent_index,
+                    matches=[{"chunk_id": match.chunk_id, "chunk_index": match.chunk_index,
+                              "score": score, "text": match.chunk_text,
+                              "metadata": match.chunk_metadata or {}}
+                             for match, score in candidate.matches])
             if candidate.retrieval_rank is not None:
                 result.update(retrieval_score=candidate.retrieval_score,
                               retrieval_rank=candidate.retrieval_rank)
@@ -754,7 +818,7 @@ class RetrievalController(BaseController):
         reranker (the rest are dropped), above ``rerank_threshold``."""
         pool = candidates[:options.rerank_count]
         started = time.perf_counter()
-        scores = reranker.score(query, [c.chunk.chunk_text for c in pool])
+        scores = reranker.score(query, [c.text for c in pool])
         stats["reranked"] = len(pool)
         stats["rerank_ms"] = round((time.perf_counter() - started) * 1000, 1)
         for rank, (candidate, score) in enumerate(zip(pool, scores), start=1):
@@ -796,19 +860,29 @@ class RetrievalController(BaseController):
                                    c.chunk.chunk_id))
         return ranked
 
+    @staticmethod
+    def _window(candidate: Candidate, neighbors: int) -> Tuple[int, int]:
+        """The chunk_index range of a result's context: ``neighbors`` chunks
+        on each side of its chunk, or of its parent's chunks."""
+        first = last = candidate.chunk.chunk_index
+        metadata = (candidate.parent.parent_metadata or {}) if candidate.parent is not None else {}
+        if isinstance(metadata.get("chunk_start"), int) and \
+                isinstance(metadata.get("chunk_end"), int):
+            first, last = metadata["chunk_start"], metadata["chunk_end"]
+        return max(0, first - neighbors), last + neighbors
+
     def _contexts(self, selected: List[Candidate], neighbors: int) -> Dict[int, tuple]:
-        """Per chunk: its text with ``neighbors`` chunks on each side, and the
-        ``[first, last]`` chunk_index of that window."""
-        windows = {(c.chunk.document_id, max(0, c.chunk.chunk_index - neighbors),
-                    c.chunk.chunk_index + neighbors) for c in selected}
-        found = self.chunk_model.get_chunk_windows(windows)
+        """Per chunk: its text (or its parent's) with ``neighbors`` chunks on
+        each side, and the ``[first, last]`` chunk_index of that window."""
+        ranges = {c.chunk.chunk_id: self._window(c, neighbors) for c in selected}
+        found = self.chunk_model.get_chunk_windows(
+            {(c.chunk.document_id, *ranges[c.chunk.chunk_id]) for c in selected})
         by_chunk = {}
         for candidate in selected:
             chunk = candidate.chunk
+            first, last = ranges[chunk.chunk_id]
             by_chunk[chunk.chunk_id] = [
-                found[(chunk.document_id, index)]
-                for index in range(max(0, chunk.chunk_index - neighbors),
-                                   chunk.chunk_index + neighbors + 1)
+                found[(chunk.document_id, index)] for index in range(first, last + 1)
                 if (chunk.document_id, index) in found] or [chunk]
 
         # The stored document text, only for windows with gaps between chunks.

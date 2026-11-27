@@ -49,6 +49,8 @@ FILE_KEEP_ORIGINALS=true
 CHUNKING_STRATEGY="auto"
 CHUNK_SIZE=1000
 CHUNK_OVERLAP=200
+# Small-to-big retrieval: parents of about this size (empty = off).
+PARENT_CHUNK_SIZE=
 # Keyword index language of new projects (english, arabic, ..., simple).
 TEXT_SEARCH_LANGUAGE="english"
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;

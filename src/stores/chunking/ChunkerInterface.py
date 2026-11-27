@@ -46,6 +46,10 @@ class ChunkingConfig:
     # Prefix each chunk's embedding text with a <document_metadata> block
     # (file name, title, pages, headings). The stored chunk text stays clean.
     contextual_header: bool = False
+    # Small-to-big retrieval: also group consecutive chunks into parents of
+    # about this size (length_unit). The chunks are embedded and searched;
+    # searches return their parent. None (or 0) = no parents.
+    parent_chunk_size: Optional[int] = None
 
     @classmethod
     def from_settings(cls, settings=None, **overrides) -> "ChunkingConfig":
@@ -56,7 +60,8 @@ class ChunkingConfig:
                                   ("chunk_overlap", "CHUNK_OVERLAP"),
                                   ("length_unit", "CHUNK_LENGTH_UNIT"),
                                   ("token_encoding", "CHUNK_TOKEN_ENCODING"),
-                                  ("contextual_header", "CHUNK_CONTEXTUAL_HEADER")):
+                                  ("contextual_header", "CHUNK_CONTEXTUAL_HEADER"),
+                                  ("parent_chunk_size", "PARENT_CHUNK_SIZE")):
                 value = getattr(settings, setting, None)
                 if value is not None:
                     values[name] = value
@@ -72,6 +77,12 @@ class ChunkingConfig:
         if overrides.get("chunk_overlap") is None and isinstance(size, int) and \
                 values.get("chunk_overlap", cls.chunk_overlap) >= size:
             values["chunk_overlap"] = size // 5
+        # Likewise a default parent size the request's chunk_size outgrew: no
+        # parents, rather than an error the request did not cause.
+        parent = values.get("parent_chunk_size")
+        if overrides.get("parent_chunk_size") is None and isinstance(size, int) and \
+                isinstance(parent, int) and 0 < parent <= size:
+            values["parent_chunk_size"] = None
         return cls(**values).validate()
 
     @classmethod
@@ -92,6 +103,13 @@ class ChunkingConfig:
             raise ChunkingError(f"chunk_size must be between {MIN_CHUNK_SIZE} and {MAX_CHUNK_SIZE}.")
         if not isinstance(self.chunk_overlap, int) or not 0 <= self.chunk_overlap < self.chunk_size:
             raise ChunkingError("chunk_overlap must be at least 0 and smaller than chunk_size.")
+        if self.parent_chunk_size == 0:
+            self.parent_chunk_size = None
+        if self.parent_chunk_size is not None and (
+                not isinstance(self.parent_chunk_size, int) or
+                not self.chunk_size < self.parent_chunk_size <= MAX_CHUNK_SIZE):
+            raise ChunkingError(f"parent_chunk_size must be larger than chunk_size and at most "
+                                f"{MAX_CHUNK_SIZE} (or 0 for no parent chunks).")
         if self.rows_per_chunk is not None and self.rows_per_chunk < 1:
             raise ChunkingError("rows_per_chunk must be a positive integer.")
         if not 0 <= self.semantic_buffer_size <= 10:

@@ -15,7 +15,9 @@ from models.DocumentModel import is_current
 from models.db_schemes import Document, Project
 from models.enums import DocumentStatusEnum
 from stores.chunking.ChunkerFactory import ChunkerFactory, contextual_text
-from stores.chunking.ChunkerInterface import Chunk, ChunkingConfig
+from stores.chunking.ChunkerInterface import Chunk, ChunkingConfig, DocumentText
+from stores.chunking.parents import Parent, assign_parents, build_parents
+from stores.chunking.splitting import LengthFunction
 from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
 from stores.loaders.LoaderFactory import LoaderFactory
@@ -104,6 +106,12 @@ PAYLOAD_SKIPPED_METADATA = ("json_paths",)
 VECTOR_BATCH_SIZE = 100
 
 
+def length_stats(texts: List[str]) -> dict:
+    lengths = [len(text) for text in texts]
+    return {"min": min(lengths), "max": max(lengths),
+            "avg": round(sum(lengths) / len(lengths), 1)}
+
+
 def build_chunking_config(settings, project: Optional[Project],
                           options: Optional[dict]) -> ChunkingConfig:
     """Settings defaults, then the project's options, then the request's."""
@@ -129,8 +137,11 @@ class ProcessController(BaseController):
     1. load: extract the file's text into sections (each with its page /
        slide / sheet / timestamps); stored on the document, so re-chunking
        never reads the file again;
-    2. chunk: split the sections with the chosen strategy;
-    3. store: replace the document's chunk rows (``chunk_id`` = vector id);
+    2. chunk: split the sections with the chosen strategy (and, with
+       ``parent_chunk_size``, group the chunks into parents for small-to-big
+       retrieval);
+    3. store: replace the document's chunk (and parent) rows (``chunk_id``
+       = vector id);
     4. embed + index: push each chunk's vector to the project's collection
        with ``chunk_id``, ``project_id``, ``document_id``, file name, chunk
        index and its location (pages, headings, rows, times) for citations.
@@ -309,6 +320,15 @@ class ProcessController(BaseController):
             raise ProcessingError("The document has no text to index.")
         return chunks, strategy
 
+    @staticmethod
+    def _parents(loaded: LoadedDocument, chunks: List[Chunk],
+                 config: ChunkingConfig) -> List[Parent]:
+        """The chunks grouped into parents (small-to-big), if configured."""
+        if not config.parent_chunk_size:
+            return []
+        return build_parents(DocumentText(loaded).text, chunks, config.parent_chunk_size,
+                             LengthFunction(config.length_unit, config.token_encoding))
+
     def _index(self, project: Project, document: Document, loaded: LoadedDocument,
                      chunks: List[Chunk], config: ChunkingConfig, progress: dict) -> int:
         collection_name = project.collection_name
@@ -320,28 +340,37 @@ class ProcessController(BaseController):
         progress["written"] = True
         self._cleanup(project, document)
 
+        parents = self._parents(loaded, chunks, config)
+        parent_of = assign_parents(parents)
         rows = [{
             "chunk_index": chunk.chunk_index,
             "chunk_text": chunk.text,
             "chunk_metadata": {**chunk.metadata, "char_start": chunk.char_start,
                                "char_end": chunk.char_end},
+            "parent_index": parent_of.get(chunk.chunk_index),
         } for chunk in chunks]
-        chunk_ids = self.chunk_model.insert_many_chunks(
+        chunk_ids, parent_ids = self.chunk_model.insert_chunks_with_parents(
             project_id=project.project_id, document_id=document.document_id, chunks=rows,
+            parents=[{"parent_index": p.parent_index, "parent_text": p.text,
+                      "parent_metadata": p.metadata} for p in parents],
             text_search_language=project.text_search_language)
+        parent_id_of = {p.parent_index: pid for p, pid in zip(parents, parent_ids)}
 
         records = []
         for chunk_id, row in zip(chunk_ids, rows):
             location = {k: v for k, v in row["chunk_metadata"].items()
                         if k not in PAYLOAD_SKIPPED_METADATA}
-            records.append({
+            record = {
                 **location,
                 "chunk_id": chunk_id,
                 "project_id": project.project_id,
                 "document_id": document.document_id,
                 "file_name": document.file_name,
                 "chunk_index": row["chunk_index"],
-            })
+            }
+            if row["parent_index"] in parent_id_of:
+                record["parent_id"] = parent_id_of[row["parent_index"]]
+            records.append(record)
         embedding_texts = None
         if config.contextual_header:
             embedding_texts = [contextual_text(chunk, document.file_name, loaded.metadata)
@@ -357,7 +386,8 @@ class ProcessController(BaseController):
         return len(chunk_ids)
 
     def _cleanup(self, project: Project, document: Document) -> None:
-        """Remove a document's vectors and chunk rows (best effort for vectors)."""
+        """Remove a document's vectors and chunk (and parent) rows (best effort
+        for vectors)."""
         try:
             if project.collection_name and self.vectordb_controller.vectordb_client \
                     .is_collection_existed(project.collection_name):
@@ -534,16 +564,27 @@ class ProcessController(BaseController):
 
     def _preview(self, loaded: LoadedDocument, config: ChunkingConfig, limit: int) -> dict:
         chunks, strategy = self._chunk(loaded, config)
-        lengths = [len(chunk.text) for chunk in chunks]
-        return {
+        parents = self._parents(loaded, chunks, config)
+        parent_of = assign_parents(parents)
+        preview = {
             "chunking": {**config.to_dict(), "resolved_strategy": strategy},
             "chunk_count": len(chunks),
-            "chars": {"min": min(lengths), "max": max(lengths),
-                      "avg": round(sum(lengths) / len(lengths), 1)},
+            "chars": length_stats([chunk.text for chunk in chunks]),
             "chunks": [{
                 "chunk_index": chunk.chunk_index,
                 "chunk_text": chunk.text,
                 "chunk_metadata": {**chunk.metadata, "char_start": chunk.char_start,
                                    "char_end": chunk.char_end},
+                "parent_index": parent_of.get(chunk.chunk_index),
             } for chunk in chunks[:limit]],
         }
+        if parents:
+            preview.update(
+                parent_count=len(parents),
+                parent_chars=length_stats([parent.text for parent in parents]),
+                parents=[{
+                    "parent_index": parent.parent_index,
+                    "parent_text": parent.text,
+                    "parent_metadata": parent.metadata,
+                } for parent in parents[:limit]])
+        return preview

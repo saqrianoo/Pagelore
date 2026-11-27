@@ -125,6 +125,10 @@ class RetrieveRequest(BaseModel):
     max_per_document: Optional[int] = Field(
         None, ge=1, description="At most this many results from one document.")
     dedupe: bool = Field(True, description="Drop results whose text repeats a better one.")
+    return_parents: bool = Field(
+        True, description="Small-to-big: return the parent chunk of each matching chunk "
+                          "(documents chunked with parent_chunk_size); chunks of one parent "
+                          "become one result. false returns the matching chunks themselves.")
     candidates: Optional[int] = Field(
         None, ge=1, le=MAX_CANDIDATES,
         description="Records fetched from each list (vector DB / keyword index) before "
@@ -163,6 +167,7 @@ class RetrieveRequest(BaseModel):
             diversity=self.diversity,
             max_per_document=self.max_per_document,
             dedupe=self.dedupe,
+            return_parents=self.return_parents,
             candidates=self.candidates,
             rerank=self.rerank,
             rerank_candidates=self.rerank_candidates,
@@ -180,20 +185,34 @@ class MultiRetrieveRequest(RetrieveRequest):
 
 # ------------------------- responses -------------------------
 
+class ParentMatch(BaseModel):
+    chunk_id: int
+    chunk_index: int
+    score: float = Field(description="The chunk's retrieval score (before reranking).")
+    text: str
+    metadata: Dict[str, Any]
+
+
 class RetrievalResult(BaseModel):
     rank: int
     score: float = Field(description="The reranker's score when reranked, else the retrieval "
                                      "score of the mode.")
-    chunk_id: int
+    chunk_id: int = Field(description="The matching chunk (with a parent: the best one).")
     project_id: int
     document_id: int
     file_name: str
     chunk_index: int
-    text: str
+    text: str = Field(description="The chunk's text, or its parent's (small-to-big).")
     metadata: Dict[str, Any] = Field(
-        description="Where the chunk is: page_start/page_end/page_unit, titles, headings, "
-                    "start_time/end_time, row_start/row_end, char_start/char_end, ...")
+        description="Where the text is: page_start/page_end/page_unit, titles, headings, "
+                    "start_time/end_time, row_start/row_end, char_start/char_end, ... "
+                    "(a parent's also chunk_start/chunk_end).")
     citation: str = Field(description="e.g. \"report.pdf, pages 3-4, Methods > Data\".")
+    parent_id: Optional[int] = Field(
+        None, description="Small-to-big: the parent chunk returned as `text`.")
+    parent_index: Optional[int] = None
+    matches: Optional[List[ParentMatch]] = Field(
+        None, description="Small-to-big: the parent's chunks that matched, best first.")
     context: Optional[str] = Field(
         None, description="With `neighbors`: the chunk with its surrounding chunks.")
     context_chunks: Optional[List[int]] = Field(
@@ -243,6 +262,8 @@ class RetrievalStats(BaseModel):
     filtered: int = Field(description="Dropped by the document / page filters.")
     below_threshold: int
     duplicate: int
+    parent_merged: Optional[int] = Field(
+        None, description="Small-to-big: matching chunks folded into a better chunk's parent.")
     reranked: Optional[int] = Field(None, description="Candidates the reranker scored.")
     rerank_ms: Optional[float] = None
     below_rerank_threshold: Optional[int] = None

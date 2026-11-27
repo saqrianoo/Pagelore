@@ -40,8 +40,14 @@ def chunking_form(
     semantic_threshold_amount: Annotated[Optional[float], Form()] = None,
     semantic_buffer_size: Annotated[Optional[int], Form()] = None,
     contextual_header: Annotated[Optional[bool], Form()] = None,
+    parent_chunk_size: Annotated[Optional[int], Form(
+        description="Small-to-big: parents of about this size (0 = none)")] = None,
 ) -> ChunkingOptions:
     """The chunking options of a multipart request (see ``ChunkingOptions``)."""
+    if separators is not None and not any(separators):
+        # An empty form item (as Swagger UI sends for an untouched list) is
+        # not a request for the hard split alone; that is strategy=fixed.
+        separators = None
     values = {k: v for k, v in locals().items() if v is not None}
     try:
         return ChunkingOptions(**values)

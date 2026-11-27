@@ -72,6 +72,8 @@ configuration.
   relative-score fusion)
 - **13 rerankers**, from local cross-encoders to Cohere, Voyage, Jina,
   Bedrock, Vertex AI and any `/rerank` server
+- **Small-to-big:** search small, precise chunks and return the larger
+  parent passage around them
 - Citations with page, slide, sheet, section and timestamp locations
 - Neighbouring chunks for context, MMR diversity, de-duplication and a
   per-document cap
@@ -141,12 +143,13 @@ flowchart LR
    extracted together with its structure (pages, slides, sections,
    timestamps, table rows).
 2. **Chunk:** the text is split with the strategy you pick, and every chunk
-   keeps its location.
+   keeps its location. Optionally, consecutive chunks are also grouped into
+   larger *parents*.
 3. **Index:** chunks are embedded and written to the vector DB. Postgres
    stores the chunk text, your metadata and a full-text (BM25) index.
 4. **Retrieve:** a query is matched by meaning, by keywords or by both. The
-   candidates are filtered and optionally reranked, and the best are
-   returned with citations. Chunk text always comes from Postgres, so the
+   candidates are filtered, collapsed into their parents (if any) and
+   optionally reranked, and the best are returned with citations. Chunk text always comes from Postgres, so the
    results match the stored documents.
 
 ## Quick start
@@ -365,7 +368,7 @@ otherwise. You can also choose a strategy yourself:
 |---|---|
 | `fixed` | Fixed-size windows with overlap |
 | `token` | Fixed-size windows of tokens (tiktoken) |
-| `recursive` | Paragraphs, then lines, sentences and words, merged up to the size. Custom separators are supported. |
+| `recursive` | Paragraphs, then sentences, lines and words, merged up to the size, so wrapped PDF text is cut at sentence ends. Custom separators are supported. |
 | `sentence` / `paragraph` | Whole sentences or paragraphs, merged up to the size |
 | `page` | One chunk per page, slide, sheet, chapter or message |
 | `markdown` | Heading sections, keeping the heading path |
@@ -382,6 +385,12 @@ then from the request.
 
 To try options without storing anything, use `POST /api/v1/data/preview` for
 a file, or `POST .../documents/{doc}/preview` for a stored document.
+
+With `parent_chunk_size`, consecutive chunks are also grouped into
+**parent chunks** of up to that size (in the same `chunk_length_unit`) for
+[small-to-big retrieval](#small-to-big-retrieval). It must be larger than
+`chunk_size`, and `0` turns parents off. The chunks themselves don't change:
+they are still embedded and searched.
 
 ### Text, web pages and S3
 
@@ -520,7 +529,9 @@ curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: applica
 ```
 
 Each result has:
-- the chunk `text`, its `score` and `rank`, and its ids;
+- the chunk `text` (or its parent's, see
+  [Small-to-big retrieval](#small-to-big-retrieval)), its `score` and
+  `rank`, and its ids;
 - the location `metadata`;
 - a `citation` such as `report.pdf, pages 3-4, Refunds > Terms`.
 
@@ -541,6 +552,7 @@ The response also has:
 | `diversity` | 0 ranks by score only. Higher values trade relevance for variety (maximal marginal relevance, 0-1). |
 | `max_per_document` | At most this many results from one document |
 | `dedupe` | Drop results whose text repeats a better one (default on) |
+| `return_parents` | Return the parent chunk of each match, for documents chunked with `parent_chunk_size` (default on) |
 | `candidates` | How many records to fetch from each list (vector DB, keyword index) before filtering (default: derived from the other options, at most 500) |
 | `rerank`, `rerank_candidates`, `rerank_threshold` | Rescore the best candidates with the reranker; see [Reranking](#reranking) |
 
@@ -548,6 +560,50 @@ The response also has:
 the results from several projects together. A project whose index does not
 match the configured vector DB or embedding model returns 409 with the
 reason. Fix it with `POST /projects/{id}/reindex`.
+
+### Small-to-big retrieval
+
+Small chunks match precisely, but they are often too short to answer from.
+Large chunks have the context, but their embeddings blur several topics
+together. Small-to-big keeps both: documents chunked with
+`parent_chunk_size` are searched by their small chunks, and each match
+returns its parent.
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/documents \
+     -F files=@handbook.pdf -F chunk_size=300 -F parent_chunk_size=1500
+```
+
+- **Building parents:** a parent is a run of consecutive chunks, up to
+  `parent_chunk_size`. Once it is at least half full, a parent also ends
+  where the section (headings, titles) changes. It always ends at a new
+  sheet or table, and a chunk larger than the size is a parent of its own.
+  The parent text is the document text from its first chunk to its last,
+  with overlaps kept once. Re-rendered chunks (tables, JSON) are joined
+  with blank lines. Parent `metadata` combines the chunks' locations (the
+  page, row and time ranges, titles, shared headings) and adds
+  `chunk_start` / `chunk_end`, the chunk range it covers.
+- **Searching:** the chunks are scored as usual and `score_threshold` is
+  applied to their scores. Chunks of the same parent then become one
+  result, scored by its best chunk. After that, `dedupe`, the reranker
+  (which scores the parent text), `diversity` and `top_k` work on parents.
+- **Results:** `text` and `metadata` are the parent's, `parent_id` and
+  `parent_index` identify it, and `chunk_id` / `chunk_index` are its best
+  chunk. `matches` lists every matching chunk of the parent (id, index,
+  score, text, metadata), best first. `stats.parent_merged` counts the
+  chunks that were merged into a better one.
+- **`neighbors`** extends the parent: `context` runs from `neighbors`
+  chunks before its first chunk to `neighbors` after its last.
+- **`return_parents: false`** returns the chunks themselves, as without
+  parents. Documents chunked before parents were turned on have none, and
+  return their chunks.
+
+`GET .../documents/{doc}/parents` lists a document's parents, and the
+preview endpoints show them (`parent_count`, `parent_chars`, `parents`).
+Set `PARENT_CHUNK_SIZE` for a default, or put `parent_chunk_size` in a
+project's `chunking`. A `PARENT_CHUNK_SIZE` that is not larger than a
+request's `chunk_size` is ignored for that request; a `parent_chunk_size`
+set on the project or the request is an error (422) instead.
 
 ### Hybrid search
 
@@ -678,7 +734,7 @@ them. These are the main groups:
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
 | Metadata DB | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, `POSTGRES_MAIN_DATABASE` |
 | Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `FILE_KEEP_ORIGINALS` |
-| Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER` |
+| Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `PARENT_CHUNK_SIZE` |
 | Web pages | `URL_MAX_PAGES`, `URL_CRAWL_DELAY_MS`, `URL_FETCH_TIMEOUT_SECONDS`, `URL_ALLOW_PRIVATE_NETWORKS`, `URL_USER_AGENT` |
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |
 | Retrieval | `TEXT_SEARCH_LANGUAGE` |
@@ -789,6 +845,7 @@ request and response schema.
 | `POST /projects/{id}/documents/{doc}/process` | Re-chunk with other options (`reload=true` re-extracts from the kept file) |
 | `POST /projects/{id}/documents/{doc}/preview` | Show how other options would chunk a stored document |
 | `GET /projects/{id}/documents/{doc}/chunks` | Chunks in reading order, with their locations |
+| `GET /projects/{id}/documents/{doc}/parents` | Parent chunks (small-to-big) in reading order |
 | `GET /projects/{id}/index` | Whether the index matches the configured vector DB and model |
 | `POST /projects/{id}/reindex` | Rebuild what is stale or failed (`all=true`: every document) |
 

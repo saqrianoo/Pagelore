@@ -4,7 +4,7 @@ from sqlalchemy import and_, bindparam, cast, delete, func, insert, or_, select,
 from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
-from .db_schemes import DataChunk
+from .db_schemes import DataChunk, ParentChunk
 
 # BM25 parameters: term frequency saturation and length normalization.
 BM25_K1 = 1.2
@@ -84,17 +84,33 @@ class ChunkModel(BaseDataModel):
         transaction, with their full-text index built in
         ``text_search_language``; returns the new ``chunk_id``s in the same
         order."""
-        rows = [{
-            "p_project_id": project_id,
-            "p_document_id": document_id,
-            "p_chunk_index": chunk["chunk_index"],
-            "p_chunk_text": self.strip_nul(chunk["chunk_text"]),
-            "p_chunk_metadata": self.strip_nul(chunk.get("chunk_metadata")),
-            "p_language": text_search_language,
-        } for chunk in chunks]
+        chunk_ids, _ = self.insert_chunks_with_parents(
+            project_id, document_id, chunks, None, text_search_language, batch_size)
+        return chunk_ids
+
+    def insert_chunks_with_parents(self, project_id: int, document_id: int, chunks: List[dict],
+                                         parents: Optional[List[dict]] = None,
+                                         text_search_language: str = "simple",
+                                         batch_size: int = INSERT_BATCH_SIZE
+                                         ) -> Tuple[List[int], List[int]]:
+        """Insert ``parents`` (``[{"parent_index", "parent_text",
+        "parent_metadata"}]``) and ``chunks`` in one transaction; a chunk's
+        ``"parent_index"`` links it to its parent. Returns the new
+        ``chunk_id``s and ``parent_id``s, in the order given."""
+        parent_rows = [{
+            "project_id": project_id,
+            "document_id": document_id,
+            "parent_index": parent["parent_index"],
+            "parent_text": self.strip_nul(parent["parent_text"]),
+            "parent_metadata": self.strip_nul(parent.get("parent_metadata")),
+        } for parent in parents or []]
+        parent_statement = insert(ParentChunk).returning(
+            ParentChunk.parent_id, sort_by_parameter_order=True)
+
         statement = insert(DataChunk).values(
             project_id=bindparam("p_project_id"),
             document_id=bindparam("p_document_id"),
+            parent_id=bindparam("p_parent_id", type_=DataChunk.__table__.c.parent_id.type),
             chunk_index=bindparam("p_chunk_index"),
             chunk_text=bindparam("p_chunk_text"),
             chunk_metadata=bindparam("p_chunk_metadata", type_=DataChunk.__table__.c.chunk_metadata.type),
@@ -103,12 +119,27 @@ class ChunkModel(BaseDataModel):
         ).returning(DataChunk.chunk_id, sort_by_parameter_order=True)
 
         chunk_ids: List[int] = []
+        parent_ids: List[int] = []
         with self.db_client() as session:
             with session.begin():
+                for i in range(0, len(parent_rows), batch_size):
+                    parent_ids.extend(session.execute(
+                        parent_statement, parent_rows[i:i + batch_size]).scalars().all())
+                by_index = {row["parent_index"]: parent_id
+                            for row, parent_id in zip(parent_rows, parent_ids)}
+                rows = [{
+                    "p_project_id": project_id,
+                    "p_document_id": document_id,
+                    "p_parent_id": by_index.get(chunk.get("parent_index")),
+                    "p_chunk_index": chunk["chunk_index"],
+                    "p_chunk_text": self.strip_nul(chunk["chunk_text"]),
+                    "p_chunk_metadata": self.strip_nul(chunk.get("chunk_metadata")),
+                    "p_language": text_search_language,
+                } for chunk in chunks]
                 for i in range(0, len(rows), batch_size):
                     chunk_ids.extend(session.execute(
                         statement, rows[i:i + batch_size]).scalars().all())
-        return chunk_ids
+        return chunk_ids, parent_ids
 
     def query_terms(self, query: str, text_search_language: str) -> List[str]:
         """The words of ``query`` as the full-text index stores them
@@ -170,11 +201,15 @@ class ChunkModel(BaseDataModel):
         return [(int(row.chunk_id), float(row.score)) for row in rows], terms
 
     def delete_chunks_by_document(self, document_id: int) -> int:
+        """Delete a document's chunks and parent chunks; returns the number
+        of chunks deleted."""
         with self.db_client() as session:
             with session.begin():
                 result = session.execute(
                     delete(DataChunk).where(DataChunk.document_id == document_id)
                 )
+                session.execute(
+                    delete(ParentChunk).where(ParentChunk.document_id == document_id))
         return result.rowcount
 
     def get_chunk_ids_by_document(self, document_id: int) -> List[int]:
@@ -228,3 +263,44 @@ class ChunkModel(BaseDataModel):
         with self.db_client() as session:
             chunks = session.execute(select(DataChunk).where(or_(*conditions))).scalars().all()
         return {(c.document_id, c.chunk_index): c for c in chunks}
+
+    # ------------------------- parent chunks (small-to-big) -------------------------
+
+    def has_parents(self, project_ids: Sequence[int]) -> bool:
+        """Whether any document of these projects has parent chunks."""
+        if not project_ids:
+            return False
+        with self.db_client() as session:
+            return bool(session.execute(
+                select(select(ParentChunk.parent_id)
+                       .where(ParentChunk.project_id.in_(list(project_ids)))
+                       .exists())
+            ).scalar())
+
+    def get_parents(self, parent_ids: Iterable[int]) -> Dict[int, ParentChunk]:
+        """Parent chunks by id."""
+        parent_ids = sorted(set(parent_ids))
+        if not parent_ids:
+            return {}
+        with self.db_client() as session:
+            parents = session.execute(
+                select(ParentChunk).where(ParentChunk.parent_id.in_(parent_ids))
+            ).scalars().all()
+        return {p.parent_id: p for p in parents}
+
+    def list_parents(self, document_id: int, page: int = 1,
+                           page_size: int = 50) -> Tuple[List[ParentChunk], int]:
+        """One page of a document's parent chunks in reading order, and the total count."""
+        with self.db_client() as session:
+            total = session.execute(
+                select(func.count()).select_from(ParentChunk)
+                .where(ParentChunk.document_id == document_id)
+            ).scalar_one()
+            parents = session.execute(
+                select(ParentChunk)
+                .where(ParentChunk.document_id == document_id)
+                .order_by(ParentChunk.parent_index)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).scalars().all()
+        return list(parents), total

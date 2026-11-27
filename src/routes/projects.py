@@ -26,6 +26,7 @@ from .schemas.data import (
     DocumentListResponse,
     DocumentResponse,
     IndexStatusResponse,
+    ParentChunkListResponse,
     PreviewRequest,
     PreviewResponse,
     ProcessRequest,
@@ -400,4 +401,18 @@ async def list_chunks(project_id: ProjectId, document_id: DocumentId, processor:
         items, total = await run_in_threadpool(
             processor.chunk_model.list_chunks, document_id, page, page_size)
     return {"chunks": [c.to_dict() for c in items], "total": total,
+            "page": page, "page_size": page_size}
+
+
+@projects_router.get("/{project_id}/documents/{document_id}/parents",
+                     response_model=ParentChunkListResponse, responses=DOCUMENT_NOT_FOUND)
+async def list_parents(project_id: ProjectId, document_id: DocumentId, processor: Processor,
+                       page: Page = 1, page_size: PageSize = 50):
+    """A document's parent chunks in reading order (when it was chunked with
+    ``parent_chunk_size``): what small-to-big searches return."""
+    with ingestion_http_errors("List parent chunks"):
+        await run_in_threadpool(processor.get_document, project_id, document_id)
+        items, total = await run_in_threadpool(
+            processor.chunk_model.list_parents, document_id, page, page_size)
+    return {"parents": [p.to_dict() for p in items], "total": total,
             "page": page, "page_size": page_size}

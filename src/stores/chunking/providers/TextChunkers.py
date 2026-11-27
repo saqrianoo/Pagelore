@@ -32,12 +32,12 @@ class TokenChunker(FixedChunker):
 
 
 class RecursiveChunker(ChunkerInterface):
-    """Splits by paragraphs, then lines, sentences, words and characters
+    """Splits by paragraphs, then sentences, lines, words and characters
     (or the configured ``separators``), only as far as needed, then merges
     neighbouring pieces up to ``chunk_size`` with ``chunk_overlap``."""
 
     STRATEGY = ChunkingStrategyEnums.RECURSIVE
-    DESCRIPTION = ("Paragraphs, then lines, sentences and words, merged up to chunk_size "
+    DESCRIPTION = ("Paragraphs, then sentences, lines and words, merged up to chunk_size "
                    "(custom separators supported)")
 
     def split(self, document: DocumentText) -> List[Chunk]:

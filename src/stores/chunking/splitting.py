@@ -17,8 +17,12 @@ Span = Tuple[int, int]
 SENTENCE_PATTERN = (r"(?<=[.!?؟…])\s+|(?<=[.!?؟…][\"'”’)\]])\s+"
                     r"|(?<=[。！？])|\n\s*\n")
 PARAGRAPH_PATTERN = r"\n\s*\n"
-# Paragraphs, lines, sentences, words, then characters ("" = hard split).
-DEFAULT_SEPARATORS = [PARAGRAPH_PATTERN, r"\n", SENTENCE_PATTERN, r"\s+", ""]
+# Paragraphs, sentences, lines, words, then characters ("" = hard split).
+# Sentences come before lines: PDF and other hard-wrapped text breaks lines
+# mid-sentence (and at hyphens, "real-\ntime"), so splitting a long
+# paragraph at line breaks would start and end chunks mid-sentence. Text
+# without sentence ends (lists, tables, code) still falls through to lines.
+DEFAULT_SEPARATORS = [PARAGRAPH_PATTERN, SENTENCE_PATTERN, r"\n", r"\s+", ""]
 
 
 class ChunkingError(ValueError):
@@ -164,9 +168,15 @@ def trim_span(text: str, start: int, end: int) -> Optional[Span]:
 def split_and_merge(text: str, start: int, end: int, patterns: Sequence[Optional[Pattern]],
                     length: LengthFunction, size: int, overlap: int) -> List[Span]:
     """Recursive split, merge with overlap, trim; the usual pipeline."""
-    pieces = recursive_spans(text, start, end, patterns, length, size)
+    if patterns and patterns[0] is None:
+        # Only the hard split: fixed windows. Merging can not overlap pieces
+        # that are each a full chunk, so the windows carry the overlap.
+        merged = length.windows(text, start, end, size, overlap)
+    else:
+        merged = merge_spans(text, recursive_spans(text, start, end, patterns, length, size),
+                             length, size, overlap)
     spans = []
-    for a, b in merge_spans(text, pieces, length, size, overlap):
+    for a, b in merged:
         trimmed = trim_span(text, a, b)
         if trimmed and (not spans or spans[-1] != trimmed):
             spans.append(trimmed)

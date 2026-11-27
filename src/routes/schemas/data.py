@@ -54,6 +54,11 @@ class ChunkingOptions(BaseModel):
     contextual_header: Optional[bool] = Field(
         None, description="Embed each chunk with a header naming its file, title, page and "
                           "section (the stored text stays clean).")
+    parent_chunk_size: Optional[int] = Field(
+        None, ge=0, le=MAX_CHUNK_SIZE,
+        description="Small-to-big retrieval: also group consecutive chunks into parents of "
+                    "about this size (length_unit, larger than chunk_size). The chunks are "
+                    "searched; results return their parent. 0 = no parents.")
 
     def to_options(self) -> Dict[str, Any]:
         return self.model_dump(exclude_none=True)
@@ -219,12 +224,33 @@ class ChunkResponse(BaseModel):
     chunk_id: int
     project_id: int
     document_id: int
+    parent_id: Optional[int] = Field(
+        None, description="Its parent chunk (documents chunked with parent_chunk_size).")
     chunk_index: int
     chunk_text: str
     chunk_metadata: Optional[Dict[str, Any]] = Field(
         None, description="page_start / page_end / page_unit, char_start / char_end, titles, "
                           "headings, start_time / end_time, row_start / row_end, ...")
     created_at: datetime
+
+
+class ParentChunkResponse(BaseModel):
+    parent_id: int
+    project_id: int
+    document_id: int
+    parent_index: int
+    parent_text: str
+    parent_metadata: Optional[Dict[str, Any]] = Field(
+        None, description="Its chunks' locations combined, and chunk_start / chunk_end: "
+                          "the chunk_index range of its chunks.")
+    created_at: datetime
+
+
+class ParentChunkListResponse(BaseModel):
+    parents: List[ParentChunkResponse]
+    total: int
+    page: int
+    page_size: int
 
 
 class ChunkListResponse(BaseModel):
@@ -238,6 +264,13 @@ class PreviewChunk(BaseModel):
     chunk_index: int
     chunk_text: str
     chunk_metadata: Dict[str, Any]
+    parent_index: Optional[int] = None
+
+
+class PreviewParent(BaseModel):
+    parent_index: int
+    parent_text: str
+    parent_metadata: Dict[str, Any]
 
 
 class PreviewResponse(BaseModel):
@@ -245,6 +278,10 @@ class PreviewResponse(BaseModel):
     chunk_count: int
     chars: Dict[str, float] = Field(description="min / max / avg chunk length in characters.")
     chunks: List[PreviewChunk]
+    parent_count: Optional[int] = Field(None, description="With parent_chunk_size.")
+    parent_chars: Optional[Dict[str, float]] = Field(
+        None, description="min / max / avg parent length in characters.")
+    parents: Optional[List[PreviewParent]] = None
     document: Optional[Dict[str, Any]] = None
 
 

@@ -101,6 +101,10 @@ class Settings(BaseSettings):
     # Embed each chunk with a <document_metadata> header (file, title, page,
     # section); the stored chunk text stays clean.
     CHUNK_CONTEXTUAL_HEADER: bool = False
+    # Small-to-big retrieval: group consecutive chunks into parents of about
+    # this size (CHUNK_LENGTH_UNIT); chunks are searched, parents returned.
+    # Unset = no parents.
+    PARENT_CHUNK_SIZE: Optional[int] = None
 
     # ========================= Web Pages (POST .../documents/url) =========================
     # Seconds per request (connect, each read).

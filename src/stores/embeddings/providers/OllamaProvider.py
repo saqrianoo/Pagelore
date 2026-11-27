@@ -16,7 +16,11 @@ class OllamaProvider(EmbeddingInterface):
     """
 
     PROVIDER = EmbeddingProviderEnums.OLLAMA
-    MAX_BATCH_SIZE = 256
+    # Ollama tokenizes every input of a request at once, each with its own
+    # connection to its model runner. Past the OS listen backlog (128 on
+    # macOS) those connections are reset and the request fails with
+    # "/tokenize: EOF" or "connection reset by peer" (status 400).
+    MAX_BATCH_SIZE = 64
     SUPPORTS_DIMENSIONS = True
 
     def __init__(self, model_name: str, host: Optional[str] = None,

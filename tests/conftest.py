@@ -36,7 +36,7 @@ os.environ.pop("S3_BUCKETS", None)
 from fakes import make_fake_reranker, make_hash_embedder, write_pdf  # noqa: E402
 
 TEST_DATABASE_ENV = "PAGELORE_TEST_DATABASE_URL"
-TABLES = "projects, documents, chunks, collections"
+TABLES = "projects, documents, parent_chunks, chunks, collections"
 
 
 @pytest.fixture
