@@ -143,6 +143,10 @@ class LoaderFactory:
             with open(file_path, "rb") as f:
                 if looks_like_text(f.read(8192)):
                     return TextLoader
+        if extension in DOCLING_ONLY_EXTENSIONS:
+            raise UnsupportedFileTypeError(
+                f"Unsupported file type '.{extension}': only Docling reads it, and it is "
+                f"not installed on the server (uv sync --extra {DoclingLoader.EXTRA}).")
         raise UnsupportedFileTypeError(
             f"Unsupported file type '.{extension}'." if extension else
             "Files without an extension are only read when they contain text."

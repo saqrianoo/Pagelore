@@ -193,6 +193,143 @@ def test_no_fallback_for_types_only_docling_reads(tmp_path, docling_installed, m
         LoaderFactory(settings()).load(str(path), "sheet.numbers")
 
 
+# ------------------------- Docling uninstalled -------------------------
+# In an interpreter where the Docling packages can not be imported, as on a
+# server without the extra: the real requirement check, no patching.
+
+WITHOUT_DOCLING = """
+import json, sys
+for name in ("docling", "docling_core", "docling_parse", "docling_ibm_models"):
+    sys.modules[name] = None  # find_spec() gives None, import raises ImportError
+from types import SimpleNamespace
+from stores.loaders.LoaderFactory import LoaderFactory
+from stores.loaders.LoaderInterface import LoaderError
+"""
+
+
+def without_docling(code: str):
+    return in_subprocess(WITHOUT_DOCLING + code)
+
+
+def test_uninstalled_docling_is_reported():
+    result = without_docling("""
+factory = LoaderFactory(SimpleNamespace(DOCUMENT_EXTRACTOR="docling"))
+docling = {t["loader"]: t for t in factory.supported_file_types()}["DOCLING"]
+print(json.dumps({"available": factory.docling_available(),
+                  "supported": factory.is_supported("filing.xbrl"),
+                  "xbrl": factory.extractor_for("filing.xbrl"),
+                  "pdf": factory.extractor_for("paper.pdf"),
+                  "listed": docling["available"], "missing": docling["missing"]}))
+""")
+    assert result["available"] is False and result["listed"] is False
+    assert result["supported"] is False
+    assert result["xbrl"] == "native"   # nothing to fall back from
+    assert result["pdf"] == "docling"   # chosen; its load falls back below
+    assert "uv sync --extra docling" in result["missing"][0]
+
+
+def test_uninstalled_docling_types_only_it_reads_are_read_as_text(tmp_path):
+    path = tmp_path / "upload-7"
+    path.write_text("<xbrl><context id='FY2025'/><Revenue>1200</Revenue></xbrl>\n")
+    result = without_docling(f"""
+factory = LoaderFactory(SimpleNamespace(DOCUMENT_EXTRACTOR="docling"))
+loaded = factory.load({str(path)!r}, "filing.xbrl")
+print(json.dumps({{"class": factory.loader_class("filing.xbrl", {str(path)!r}).__name__,
+                  "loader": loaded.loader, "metadata": loaded.metadata,
+                  "text": loaded.sections[0].text,
+                  "docling_imported": any(m.startswith("docling") and sys.modules[m]
+                                          for m in sys.modules)}}))
+""")
+    assert result["class"] == "TextLoader" and result["loader"] == "TEXT"
+    assert "<Revenue>1200</Revenue>" in result["text"]
+    assert result["metadata"]["extractor"] == "native"
+    assert "docling_error" not in result["metadata"]
+    assert result["docling_imported"] is False
+
+
+def test_uninstalled_docling_binary_types_only_it_reads_say_what_is_missing(tmp_path):
+    path = tmp_path / "upload-8"
+    path.write_bytes(b"PK\x03\x04\x00\x00binary numbers file\x00\xff")
+    result = without_docling(f"""
+factory = LoaderFactory(SimpleNamespace(DOCUMENT_EXTRACTOR="docling"))
+errors = []
+for call in (lambda: factory.loader_class("sheet.numbers", {str(path)!r}),
+             lambda: factory.load({str(path)!r}, "sheet.numbers")):
+    try:
+        call()
+        errors.append(None)
+    except LoaderError as error:
+        errors.append([type(error).__name__, str(error)])
+print(json.dumps(errors))
+""")
+    for error in result:
+        assert error[0] == "UnsupportedFileTypeError"
+        assert "'.numbers'" in error[1] and "uv sync --extra docling" in error[1]
+
+
+def test_uninstalled_docling_falls_back_for_types_native_loaders_read(tmp_path):
+    from fakes import write_pdf
+
+    path = tmp_path / "upload-9"
+    write_pdf(path, ["Quarterly revenue grew"])
+    result = without_docling(f"""
+loaded = LoaderFactory(SimpleNamespace(DOCUMENT_EXTRACTOR="docling")).load({str(path)!r},
+                                                                         "paper.pdf")
+try:
+    LoaderFactory(SimpleNamespace(DOCUMENT_EXTRACTOR="docling", DOCLING_FALLBACK=False)) \\
+        .load({str(path)!r}, "paper.pdf")
+    strict = None
+except LoaderError as error:
+    strict = [type(error).__name__, str(error)]
+print(json.dumps({{"loader": loaded.loader, "metadata": loaded.metadata,
+                  "text": loaded.sections[0].text, "strict": strict}}))
+""")
+    assert result["loader"] == "PDF" and "Quarterly revenue grew" in result["text"]
+    assert result["metadata"]["extractor"] == "docling"
+    assert "not installed" in result["metadata"]["docling_error"]
+    assert result["strict"][0] == "LoaderUnavailableError"
+    assert "uv sync --extra docling" in result["strict"][1]
+
+
+def test_uninstalled_docling_keeps_what_it_extracted_before(tmp_path):
+    kept_file = tmp_path / "upload-10"
+    kept_file.write_bytes(b"PK\x03\x04\x00\x00binary numbers file\x00\xff")
+    result = without_docling("""
+from controllers.ProcessController import ProcessController
+
+factory = LoaderFactory(SimpleNamespace(DOCUMENT_EXTRACTOR="docling"))
+loads = []
+real_load = factory.load
+factory.load = lambda *args: loads.append(args[1]) or real_load(*args)
+controller = ProcessController.__new__(ProcessController)
+controller.loader_factory = factory
+controller.data_controller = SimpleNamespace(get_document_file_path=lambda d: KEPT)
+controller.document_model = SimpleNamespace(update_document=lambda *a, **k: None)
+controller.logger = SimpleNamespace(warning=lambda message: None)
+
+def document(file_name):
+    # Indexed while Docling was installed.
+    return SimpleNamespace(document_id=1, file_name=file_name, loader="DOCLING",
+                           sections=[{"text": "Docling text", "page": 1}],
+                           content_type="table", page_unit="sheet",
+                           document_metadata={"extractor": "docling"})
+
+kept = {name: controller._load(document(name), None, False, None).sections[0].text
+        for name in ("sheet.numbers", "paper.pdf")}
+try:
+    controller._load(document("sheet.numbers"), None, True, None)
+    reload_error = None
+except LoaderError as error:
+    reload_error = type(error).__name__
+print(json.dumps({"kept": kept, "loads": loads, "reload_error": reload_error}))
+""".replace("KEPT", repr(str(kept_file))))
+    # Re-chunking reuses the stored Docling text instead of failing...
+    assert result["kept"] == {"sheet.numbers": "Docling text", "paper.pdf": "Docling text"}
+    # ...and only an explicit reload tries to read the file again.
+    assert result["loads"] == ["sheet.numbers"]
+    assert result["reload_error"] == "UnsupportedFileTypeError"
+
+
 # ------------------------- options -------------------------
 
 def test_chunking_config_carries_the_extractor():
