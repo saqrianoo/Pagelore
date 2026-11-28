@@ -27,6 +27,17 @@ class LoaderEnums(Enum):
     OUTLOOK_MSG = "OUTLOOK_MSG"
     IMAGE = "IMAGE"
     AUDIO = "AUDIO"
+    DOCLING = "DOCLING"
+
+
+class ExtractorEnums(Enum):
+    """The main text extractor (DOCUMENT_EXTRACTOR, or a project's or an
+    upload's ``extractor`` option)."""
+
+    # Pagelore's own loader of each file type.
+    NATIVE = "native"
+    # Docling for every file type it reads; the native loaders for the rest.
+    DOCLING = "docling"
 
 
 class ContentTypeEnums(Enum):

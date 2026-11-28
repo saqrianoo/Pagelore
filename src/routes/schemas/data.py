@@ -25,6 +25,11 @@ class ChunkingOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    extractor: Optional[Literal["native", "docling"]] = Field(
+        None, description="Main text extractor: native (Pagelore's loaders) or docling "
+                          "(Docling for every file type it reads, the native loaders for "
+                          "the rest). A document extracted with another one is extracted "
+                          "again from its kept file.")
     strategy: Optional[Strategy] = Field(
         None, description="auto picks by file type: markdown, code, table, json, page "
                           "for slides, recursive otherwise.")

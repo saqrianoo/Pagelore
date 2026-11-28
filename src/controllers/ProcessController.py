@@ -22,6 +22,7 @@ from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
 from stores.llm.LLMInterface import LLMError, LLMInterface
 from stores.llm.chunk_context import ChunkContextWriter
+from stores.loaders.LoaderEnums import ExtractorEnums
 from stores.loaders.LoaderFactory import LoaderFactory
 from stores.loaders.LoaderInterface import LoadedDocument, LoaderError, Section
 
@@ -120,6 +121,12 @@ def build_chunking_config(settings, project: Optional[Project],
     merged = {**((project.chunking if project is not None else None) or {}),
               **{k: v for k, v in (options or {}).items() if v is not None}}
     return ChunkingConfig.from_settings(settings, **merged)
+
+
+def stored_extractor(document: Document) -> str:
+    """The extractor that read a document's stored text (native before
+    extractors could be chosen)."""
+    return (document.document_metadata or {}).get("extractor") or ExtractorEnums.NATIVE.value
 
 
 def loaded_from_document(document: Document) -> LoadedDocument:
@@ -235,7 +242,7 @@ class ProcessController(BaseController):
         started = time.monotonic()
         progress = {"written": False, "collection_id": None}
         try:
-            loaded = self._load(document, file_path, reload)
+            loaded = self._load(document, file_path, reload, config.extractor)
             chunks, strategy = self._chunk(loaded, config)
             count = self._index(project, document, loaded, chunks, config, progress)
         except Exception as error:
@@ -310,16 +317,33 @@ class ProcessController(BaseController):
         self.logger.exception(f"Document {document.document_id}: processing failed: {error}")
         return f"Processing failed ({type(error).__name__}); see the server logs."
 
-    def _load(self, document: Document, file_path: Optional[str], reload: bool) -> LoadedDocument:
+    def _load(self, document: Document, file_path: Optional[str], reload: bool,
+                    extractor: Optional[str] = None) -> LoadedDocument:
+        """The document's stored text, unless ``reload`` or it was extracted
+        with another extractor than the one that now reads its type (and the
+        original file is kept): then the file is extracted again."""
         if document.sections and not reload:
-            return loaded_from_document(document)
+            wanted = self.loader_factory.extractor_for(document.file_name, extractor)
+            if stored_extractor(document) == wanted or (
+                    wanted == ExtractorEnums.NATIVE.value and
+                    not self.loader_factory.has_native_loader(document.file_name)):
+                # (A type only Docling reads, with Docling since uninstalled:
+                # the text it extracted is still good.)
+                return loaded_from_document(document)
+            file_path = file_path or self.data_controller.get_document_file_path(document)
+            if file_path is None:
+                self.logger.warning(
+                    f"Document {document.document_id}: extracted with the "
+                    f"{stored_extractor(document)} extractor, not {wanted}, but its file was "
+                    "not kept; using the stored text.")
+                return loaded_from_document(document)
 
         file_path = file_path or self.data_controller.get_document_file_path(document)
         if file_path is None:
             raise ProcessingError(
                 "The original file was not kept (FILE_KEEP_ORIGINALS=false) and its text "
                 "was never extracted: upload it again.")
-        loaded = self.loader_factory.load(file_path, document.file_name)
+        loaded = self.loader_factory.load(file_path, document.file_name, extractor)
         self.document_model.update_document(
             document.document_id,
             loader=loaded.loader,
@@ -595,9 +619,9 @@ class ProcessController(BaseController):
 
     def preview_file_sync(self, file_path: str, file_name: str,
                                 chunking: Optional[dict], limit: int) -> dict:
-        loaded = self.loader_factory.load(file_path, file_name)
-        preview = self._preview(loaded, self.chunking_config(None, chunking, preview=True),
-                                limit)
+        config = self.chunking_config(None, chunking, preview=True)
+        loaded = self.loader_factory.load(file_path, file_name, config.extractor)
+        preview = self._preview(loaded, config, limit)
         preview["document"] = {
             "file_name": file_name,
             "loader": loaded.loader,

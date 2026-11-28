@@ -69,6 +69,10 @@ TEXT_SEARCH_LANGUAGE="english"
 OCR_LANGUAGES="eng"
 # Remove PDF running headers / footers and page numbers before chunking.
 PDF_REMOVE_HEADERS_FOOTERS=true
+# Main extractor: native | docling (build the image with PAGELORE_EXTRAS
+# including docling; see src/.env.example for the DOCLING_* options).
+DOCUMENT_EXTRACTOR="native"
+DOCLING_FALLBACK=true
 
 # Web pages (POST .../documents/url); see src/.env.example.
 URL_MAX_PAGES=500

@@ -24,6 +24,7 @@ data_router = APIRouter(
 
 
 def chunking_form(
+    extractor: Annotated[Optional[str], Form(description="native | docling")] = None,
     strategy: Annotated[Optional[Strategy], Form()] = None,
     chunk_size: Annotated[Optional[int], Form()] = None,
     chunk_overlap: Annotated[Optional[int], Form()] = None,

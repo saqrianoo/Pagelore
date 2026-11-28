@@ -186,6 +186,29 @@ class Settings(BaseSettings):
     # bottom of the pages, page numbers) so they do not end up in chunks.
     PDF_REMOVE_HEADERS_FOOTERS: bool = True
 
+    # Main text extractor (a project, and each upload, can override it):
+    # native = Pagelore's own loaders; docling = Docling (layout analysis,
+    # reading order, table structure, OCR; no LLM) for every file type it
+    # reads, the native loaders for the rest. Types only Docling reads
+    # (.xbrl, .numbers, .ical, ...) use it whenever it is installed. Needs
+    # uv sync --extra docling (PyTorch; models downloaded on first use).
+    DOCUMENT_EXTRACTOR: str = "native"
+    # Comma-separated extensions sent to Docling when it is the extractor
+    # (e.g. "pdf,docx,pptx"); empty = every type it reads.
+    DOCLING_EXTENSIONS: Optional[str] = None
+    # When Docling fails (or is not installed), extract with the native loader.
+    DOCLING_FALLBACK: bool = True
+    # OCR of scanned pages and images, and table structure recognition.
+    DOCLING_OCR: bool = True
+    DOCLING_TABLE_STRUCTURE: bool = True
+    # Seconds per document (empty = no limit); a timed-out PDF keeps the
+    # pages converted so far.
+    DOCLING_TIMEOUT: Optional[float] = None
+    # cpu | cuda | mps | xpu | auto (empty = auto), and a folder of
+    # pre-downloaded models (empty = downloaded from Hugging Face on first use).
+    DOCLING_DEVICE: Optional[str] = None
+    DOCLING_ARTIFACTS_PATH: Optional[str] = None
+
     # Audio / video transcription.
     # LOCAL: faster-whisper (uv sync --extra audio); OPENAI: any
     # OpenAI-compatible /audio/transcriptions endpoint.

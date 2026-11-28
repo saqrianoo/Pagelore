@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
+from ..loaders.LoaderEnums import ExtractorEnums
 from ..loaders.LoaderInterface import LoadedDocument, Section
 from .ChunkingEnums import (SEMANTIC_DEFAULT_AMOUNTS, ChunkingStrategyEnums, LengthUnitEnums,
                             SemanticThresholdEnums, TableFormatEnums)
@@ -24,8 +25,12 @@ def _enum_value(enum, value, setting: str) -> str:
 
 @dataclass
 class ChunkingConfig:
-    """How to split documents. Stored with every document (``documents.chunking``)."""
+    """How to extract and split documents. Stored with every document
+    (``documents.chunking``)."""
 
+    # The main text extractor: native | docling (DOCUMENT_EXTRACTOR). A
+    # document extracted with another one is extracted again from its file.
+    extractor: str = ExtractorEnums.NATIVE.value
     strategy: str = ChunkingStrategyEnums.AUTO.value
     chunk_size: int = 1000
     chunk_overlap: int = 200
@@ -59,7 +64,8 @@ class ChunkingConfig:
         """Defaults from CHUNKING_* / CHUNK_* settings; ``None`` overrides are ignored."""
         values = {}
         if settings is not None:
-            for name, setting in (("strategy", "CHUNKING_STRATEGY"), ("chunk_size", "CHUNK_SIZE"),
+            for name, setting in (("extractor", "DOCUMENT_EXTRACTOR"),
+                                  ("strategy", "CHUNKING_STRATEGY"), ("chunk_size", "CHUNK_SIZE"),
                                   ("chunk_overlap", "CHUNK_OVERLAP"),
                                   ("length_unit", "CHUNK_LENGTH_UNIT"),
                                   ("token_encoding", "CHUNK_TOKEN_ENCODING"),
@@ -95,6 +101,7 @@ class ChunkingConfig:
         return cls(**{k: v for k, v in (data or {}).items() if k in known}).validate()
 
     def validate(self) -> "ChunkingConfig":
+        self.extractor = _enum_value(ExtractorEnums, self.extractor, "extractor")
         self.strategy = _enum_value(ChunkingStrategyEnums, self.strategy, "chunking strategy")
         self.length_unit = _enum_value(LengthUnitEnums, self.length_unit, "length unit")
         self.table_format = _enum_value(TableFormatEnums, self.table_format, "table format")

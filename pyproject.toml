@@ -137,6 +137,14 @@ parquet = [
 outlook = [
     "extract-msg>=0.55",
 ]
+# Docling as the main extractor (DOCUMENT_EXTRACTOR=docling, MIT, no LLM or
+# API key): layout, reading order, tables and OCR. Brings PyTorch; its layout
+# and table models (~0.5 GB) download from Hugging Face on first use.
+docling = [
+    "docling>=2.154.0",
+    "torch>=2.6",  # listed so [tool.uv.sources] can pick their builds (below)
+    "torchvision>=0.21",
+]
 # Token-based chunk sizes (CHUNK_LENGTH_UNIT=tokens, the token strategy);
 # downloads the encoding file on first use.
 tiktoken = [
@@ -153,6 +161,7 @@ explicit = true
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [dependency-groups]
 dev = [

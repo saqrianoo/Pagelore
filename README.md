@@ -57,6 +57,8 @@ configuration.
   HTML, spreadsheets, CSV, JSON, SQLite, notebooks, mail, about 60
   programming languages, plus OCR for images and transcription for audio and
   video
+- **Docling** as an optional main extractor: layout analysis, reading
+  order, table structure and OCR, chosen per server, project or upload
 - ZIP and TAR archives are expanded, with one document per file inside
 - Text and JSON can be sent in the request body
 - Web pages: one URL or a **whole site**, following links and sitemaps
@@ -368,6 +370,52 @@ These need something extra:
 Files with an unknown extension are sniffed and read as text if they are
 text. `GET /api/v1/data/file-types` lists every type and whether it is
 usable on this server.
+
+### Docling as the extractor
+
+[Docling](https://github.com/docling-project/docling) (MIT, by IBM
+Research) can replace the built-in loaders for the formats it reads. It
+analyses each page's layout, puts the text in reading order, rebuilds
+tables (including tables in PDFs) and runs OCR on scans and images. It
+returns Markdown. It runs inside Pagelore and uses no LLM and no API key.
+
+```bash
+uv sync --extra docling              # PyTorch + Docling's models (~0.5 GB, downloaded on first use)
+DOCUMENT_EXTRACTOR=docling           # the server default (src/.env)
+```
+
+The extractor can also be set per project or per upload, like any other
+chunking option:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/documents -F files=@report.pdf -F extractor=docling
+curl -X POST localhost:8000/api/v1/projects -H 'Content-Type: application/json' \
+     -d '{"project_name": "contracts", "chunking": {"extractor": "docling"}}'
+```
+
+- **What it reads:** PDF, images, Word, PowerPoint, Excel/CSV,
+  OpenDocument, HTML, Markdown, AsciiDoc, LaTeX, EPUB, e-mail and more
+  (`DOCLING_EXTENSIONS` limits the list). Plain text, JSON, XML, archives,
+  audio/video and subtitles keep their native loaders. Formats only Docling
+  reads (XBRL, JATS `.nxml`, Box notes, ...) use it whenever it is installed.
+- **Sections:** one per page of a PDF or image and per slide, so citations
+  keep their page numbers. Word, HTML and similar files give one Markdown
+  section. Spreadsheet tables become table sections, as with the native loader.
+- **Fallback:** if Docling fails on a file, or is not installed, the native
+  loader reads it, and `document_metadata.docling_error` says why. Set
+  `DOCLING_FALLBACK=false` to fail the file instead.
+- **Switching extractors:** `document_metadata.extractor` records which one
+  read each file. Re-chunking a document with another extractor extracts the
+  kept original again (`FILE_KEEP_ORIGINALS`).
+- **Speed:** Word, HTML, Markdown, spreadsheets and slides convert in well
+  under a second. PDFs and images run the layout models: a few seconds per
+  document on a laptop CPU, faster on a GPU (`DOCLING_DEVICE=cuda|mps`).
+  Conversions run one at a time. The first PDF also downloads the models.
+- **Offline:** download the models once
+  (`uv run docling-tools models download -o ./docling-models`) and point
+  `DOCLING_ARTIFACTS_PATH` at that folder.
+- **Options:** `DOCLING_OCR`, `DOCLING_TABLE_STRUCTURE`, `DOCLING_TIMEOUT`
+  (seconds per document) and `DOCLING_DEVICE`.
 
 ### Chunking strategies
 
@@ -880,6 +928,7 @@ them. These are the main groups:
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |
 | Retrieval | `TEXT_SEARCH_LANGUAGE` |
 | Optional file types | `OCR_LANGUAGES`, `TRANSCRIPTION_PROVIDER`, `TRANSCRIPTION_MODEL` |
+| Docling | `DOCUMENT_EXTRACTOR`, `DOCLING_EXTENSIONS`, `DOCLING_FALLBACK`, `DOCLING_OCR`, `DOCLING_TABLE_STRUCTURE`, `DOCLING_TIMEOUT`, `DOCLING_DEVICE`, `DOCLING_ARTIFACTS_PATH` |
 
 <details>
 <summary><b>Embedding providers</b> (18)</summary>
@@ -938,6 +987,7 @@ Leave `VECTOR_DB_URL` empty for embedded mode. Embedded data lives under
 | `audio` | Local audio/video transcription with faster-whisper |
 | `parquet` | Parquet, Feather/Arrow and ORC |
 | `outlook` | Outlook `.msg` (GPL-3.0 dependency) |
+| `docling` | Docling as the main extractor (`DOCUMENT_EXTRACTOR=docling`) |
 | `tiktoken` | Token-based chunk sizes and the `token` strategy |
 | `rerank-http` | HTTP rerankers (TEI, vLLM, llama.cpp, Infinity, LocalAI, Lemonade, LiteLLM, OpenRouter) |
 | `anthropic` | Claude as the LLM (`LLM_PROVIDER=ANTHROPIC`) |
@@ -1047,7 +1097,7 @@ Pagelore/
 │   │   ├── metadata_filter.py  # Metadata validation and the filter language
 │   │   └── *Model.py           # Data access for projects, documents, chunks
 │   ├── stores/
-│   │   ├── loaders/            # Text extraction, one loader per format
+│   │   ├── loaders/            # Text extraction, one loader per format (or Docling)
 │   │   ├── chunking/           # The chunking strategies
 │   │   ├── embeddings/         # Embedding providers
 │   │   ├── vectordb/           # Vector DB providers
@@ -1100,9 +1150,9 @@ The vector DB tests run against every embedded backend that is installed
 - **Excel formulas** are read from the values Excel cached on its last
   save. A file written by a script that was never opened in Excel can have
   empty formula cells.
-- **Downloads on first use:** token sizes and local transcription download
-  their data (the tiktoken encoding, the Whisper model) the first time
-  they are used.
+- **Downloads on first use:** token sizes, local transcription and Docling
+  download their data (the tiktoken encoding, the Whisper model, Docling's
+  layout and table models) the first time they are used.
 - **OCR languages** other than English need their Tesseract package (e.g.
   `tesseract-ocr-ara`).
 - **Unreadable files:** encrypted PDFs and archives, and archives nested
@@ -1121,10 +1171,11 @@ The vector DB tests run against every embedded backend that is installed
   download their model on first use. Hosted rerankers are not called at
   startup, so a wrong key shows up on the first rerank (502).
 - **FAISS on macOS:** torch (used by sentence-transformers, for embeddings
-  or reranking) and `faiss-cpu` each ship their own OpenMP runtime, and
+  or reranking, and by Docling) and `faiss-cpu` each ship their own OpenMP runtime, and
   loading both in one process aborts it ("OMP: Error #15"; seen with torch
   2.15 and faiss-cpu 1.16 on Apple silicon). With FAISS on a Mac, use
-  `FASTEMBED`, a hosted provider, or another vector DB.
+  `FASTEMBED`, a hosted provider, or another vector DB, and the native
+  extractor.
 
 ## Contributing
 
