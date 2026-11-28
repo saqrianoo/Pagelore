@@ -20,6 +20,8 @@ from stores.chunking.parents import Parent, assign_parents, build_parents
 from stores.chunking.splitting import LengthFunction
 from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
+from stores.llm.LLMInterface import LLMError, LLMInterface
+from stores.llm.chunk_context import ChunkContextWriter
 from stores.loaders.LoaderFactory import LoaderFactory
 from stores.loaders.LoaderInterface import LoadedDocument, LoaderError, Section
 
@@ -142,6 +144,8 @@ class ProcessController(BaseController):
        retrieval);
     3. store: replace the document's chunk (and parent) rows (``chunk_id``
        = vector id);
+    With ``llm_context``, the configured LLM first writes a context for
+    each chunk (contextual retrieval), stored and indexed with it.
     4. embed + index: push each chunk's vector to the project's collection
        with ``chunk_id``, ``project_id``, ``document_id``, file name, chunk
        index and its location (pages, headings, rows, times) for citations.
@@ -153,8 +157,10 @@ class ProcessController(BaseController):
 
     def __init__(self, project_model: ProjectModel, document_model: DocumentModel,
                        chunk_model: ChunkModel, vectordb_controller: VectorDBController,
-                       data_controller: DataController):
+                       data_controller: DataController,
+                       llm_client: Optional[LLMInterface] = None):
         super().__init__()
+        self.llm_client = llm_client
         self.project_model = project_model
         self.document_model = document_model
         self.chunk_model = chunk_model
@@ -179,9 +185,15 @@ class ProcessController(BaseController):
             raise DocumentNotFoundError(document_id)
         return document
 
-    def chunking_config(self, project: Optional[Project],
-                              options: Optional[dict]) -> ChunkingConfig:
-        return build_chunking_config(self.settings, project, options)
+    def chunking_config(self, project: Optional[Project], options: Optional[dict],
+                              preview: bool = False) -> ChunkingConfig:
+        """The effective options; ``llm_context`` needs an LLM, except for
+        previews (which never call it)."""
+        config = build_chunking_config(self.settings, project, options)
+        if config.llm_context and self.llm_client is None and not preview:
+            raise ChunkingError("llm_context needs an LLM: set LLM_PROVIDER (and LLM_MODEL) "
+                                "and restart the app, or turn llm_context off.")
+        return config
 
     # ------------------------- async API -------------------------
 
@@ -288,6 +300,11 @@ class ProcessController(BaseController):
         if isinstance(error, EmbeddingError):
             self.logger.error(f"Document {document.document_id}: embedding failed: {error}")
             return "The embedding provider failed; see the server logs."
+        if isinstance(error, LLMError):
+            self.logger.error(f"Document {document.document_id}: writing chunk contexts "
+                              f"failed: {error}")
+            return "The LLM failed while writing the chunk contexts (llm_context); see the " \
+                   "server logs."
         if isinstance(error, USER_ERRORS):
             return str(error)
         self.logger.exception(f"Document {document.document_id}: processing failed: {error}")
@@ -335,6 +352,9 @@ class ProcessController(BaseController):
         # Before anything is written: the collection exists and fits the model.
         entry = self.vectordb_controller._ensure_collection(collection_name)
         progress["collection_id"] = entry.id
+        # Also before: the LLM contexts (a failure keeps the previous index).
+        contexts = self._chunk_contexts(document, loaded, chunks) if config.llm_context \
+            else [None] * len(chunks)
 
         # Re-processing: drop the previous chunks and vectors first.
         progress["written"] = True
@@ -348,7 +368,8 @@ class ProcessController(BaseController):
             "chunk_metadata": {**chunk.metadata, "char_start": chunk.char_start,
                                "char_end": chunk.char_end},
             "parent_index": parent_of.get(chunk.chunk_index),
-        } for chunk in chunks]
+            "chunk_context": context,
+        } for chunk, context in zip(chunks, contexts)]
         chunk_ids, parent_ids = self.chunk_model.insert_chunks_with_parents(
             project_id=project.project_id, document_id=document.document_id, chunks=rows,
             parents=[{"parent_index": p.parent_index, "parent_text": p.text,
@@ -373,8 +394,12 @@ class ProcessController(BaseController):
             records.append(record)
         embedding_texts = None
         if config.contextual_header:
-            embedding_texts = [contextual_text(chunk, document.file_name, loaded.metadata)
-                               for chunk in chunks]
+            embedding_texts = [contextual_text(chunk, document.file_name, loaded.metadata,
+                                               context)
+                               for chunk, context in zip(chunks, contexts)]
+        elif config.llm_context:
+            embedding_texts = [f"{context}\n\n{chunk.text}" if context else chunk.text
+                               for chunk, context in zip(chunks, contexts)]
 
         inserted = self.vectordb_controller._insert_records(
             collection_name, records, texts=[chunk.text for chunk in chunks], vectors=None,
@@ -384,6 +409,27 @@ class ProcessController(BaseController):
         if not inserted:
             raise ProcessingError("The vector DB rejected the chunks; see the server logs.")
         return len(chunk_ids)
+
+    def _chunk_contexts(self, document: Document, loaded: LoadedDocument,
+                        chunks: List[Chunk]) -> List[str]:
+        """The LLM-written context of each chunk; unchanged chunks of a
+        re-processed document keep theirs."""
+        if self.llm_client is None:
+            raise ChunkingError("llm_context needs an LLM: set LLM_PROVIDER.")
+        started = time.monotonic()
+        writer = ChunkContextWriter(
+            self.llm_client,
+            concurrency=getattr(self.settings, "LLM_CONCURRENCY", 4),
+            max_document_chars=getattr(self.settings, "LLM_CONTEXT_MAX_DOCUMENT_CHARS", 60000))
+        result = writer.write(
+            DocumentText(loaded).text, document.file_name,
+            [(chunk.text, chunk.char_start, chunk.char_end) for chunk in chunks],
+            known=self.chunk_model.get_contexts_by_document(document.document_id))
+        self.logger.info(f"Document {document.document_id}: {result.generated} chunk contexts "
+                         f"written, {result.reused} reused ({result.input_tokens} input / "
+                         f"{result.output_tokens} output tokens) in "
+                         f"{time.monotonic() - started:.1f}s")
+        return result.contexts
 
     def _cleanup(self, project: Project, document: Document) -> None:
         """Remove a document's vectors and chunk (and parent) rows (best effort
@@ -545,12 +591,13 @@ class ProcessController(BaseController):
         if not document.sections:
             raise ProcessingError("The document has not been extracted yet: process it first.")
         return self._preview(loaded_from_document(document),
-                             self.chunking_config(project, chunking), limit)
+                             self.chunking_config(project, chunking, preview=True), limit)
 
     def preview_file_sync(self, file_path: str, file_name: str,
                                 chunking: Optional[dict], limit: int) -> dict:
         loaded = self.loader_factory.load(file_path, file_name)
-        preview = self._preview(loaded, self.chunking_config(None, chunking), limit)
+        preview = self._preview(loaded, self.chunking_config(None, chunking, preview=True),
+                                limit)
         preview["document"] = {
             "file_name": file_name,
             "loader": loaded.loader,

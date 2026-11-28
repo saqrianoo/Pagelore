@@ -4,6 +4,7 @@ from sqlalchemy import cast, func, select, text, update
 from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
+from .ChunkModel import search_text
 from .db_schemes import DataChunk, Project
 
 # Fields ``update_project`` may change.
@@ -91,8 +92,9 @@ class ProjectModel(BaseDataModel):
                 if language is not None and language != project.text_search_language:
                     session.execute(
                         update(DataChunk).where(DataChunk.project_id == project_id).values(
-                            search_vector=func.to_tsvector(cast(language, REGCONFIG),
-                                                           DataChunk.chunk_text)))
+                            search_vector=func.to_tsvector(
+                                cast(language, REGCONFIG),
+                                search_text(DataChunk.chunk_context, DataChunk.chunk_text))))
                 for name, value in values.items():
                     setattr(project, name, self.strip_nul(value))
             session.refresh(project)

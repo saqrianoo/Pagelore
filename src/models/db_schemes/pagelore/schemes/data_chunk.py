@@ -11,7 +11,9 @@ class DataChunk(SQLAlchemyBase):
     page_start / page_end / page_unit, char_start / char_end, titles,
     headings, start_time / end_time, row_start / row_end, json_paths.
     ``parent_id``: its parent chunk, when the document was chunked with
-    ``parent_chunk_size`` (small-to-big retrieval)."""
+    ``parent_chunk_size`` (small-to-big retrieval). ``chunk_context``: the
+    LLM-written context situating it in its document (``llm_context``),
+    embedded and keyword-indexed with the text."""
 
     __tablename__ = "chunks"
 
@@ -26,7 +28,8 @@ class DataChunk(SQLAlchemyBase):
     chunk_index = Column(Integer, nullable=False)
     chunk_text = Column(Text, nullable=False)
     chunk_metadata = Column(JSONB, nullable=True)
-    # Full-text index of chunk_text, built with the project's
+    chunk_context = Column(Text, nullable=True)
+    # Full-text index of chunk_context and chunk_text, built with the project's
     # text_search_language (keyword and hybrid retrieval). Not loaded with
     # the chunk.
     search_vector = deferred(Column(TSVECTOR, nullable=True))
@@ -47,6 +50,7 @@ class DataChunk(SQLAlchemyBase):
             "parent_id": self.parent_id,
             "chunk_index": self.chunk_index,
             "chunk_text": self.chunk_text,
+            "chunk_context": self.chunk_context,
             "chunk_metadata": self.chunk_metadata,
             "created_at": self.created_at,
         }

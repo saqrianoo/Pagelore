@@ -4,8 +4,9 @@ import uvicorn
 from utils.config import get_settings
 from utils.openapi import openapi_with_file_pickers
 from contextlib import ExitStack, asynccontextmanager
-from routes import (base_router, data_router, embeddings_router, ingest_router, llm_router,
-                    projects_router, rerank_router, retrieval_router, vectordb_router)
+from routes import (base_router, data_router, embeddings_router, evaluation_router,
+                    ingest_router, llm_router, projects_router, rerank_router,
+                    retrieval_router, vectordb_router)
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from stores.llm.LLMProviderFactory import LLMProviderFactory
 from stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
@@ -146,6 +147,7 @@ app.include_router(data_router)
 app.include_router(retrieval_router)
 app.include_router(rerank_router)
 app.include_router(llm_router)
+app.include_router(evaluation_router)
 
 # File pickers instead of text boxes for uploads on the /docs page.
 app.openapi = openapi_with_file_pickers(app)

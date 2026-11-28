@@ -40,6 +40,8 @@ def chunking_form(
     semantic_threshold_amount: Annotated[Optional[float], Form()] = None,
     semantic_buffer_size: Annotated[Optional[int], Form()] = None,
     contextual_header: Annotated[Optional[bool], Form()] = None,
+    llm_context: Annotated[Optional[bool], Form(
+        description="An LLM-written context per chunk (needs LLM_PROVIDER)")] = None,
     parent_chunk_size: Annotated[Optional[int], Form(
         description="Small-to-big: parents of about this size (0 = none)")] = None,
 ) -> ChunkingOptions:

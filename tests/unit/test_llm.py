@@ -504,3 +504,27 @@ def test_huggingface_request_and_response():
     tgi.generate_json("x", OK_SCHEMA)
     call = tgi.client.chat_completion.calls[0]
     assert "model" not in call and call["response_format"]["type"] == "json_schema"
+
+
+def test_anthropic_caches_the_system_prompt_when_asked():
+    llm = create("ANTHROPIC", LLM_API_KEY="k")
+    reply = SimpleNamespace(model="m", stop_reason="end_turn",
+                            content=[SimpleNamespace(type="text", text="hi")],
+                            usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+    create_call = Recorder(reply)
+    llm.client = SimpleNamespace(messages=SimpleNamespace(create=create_call))
+    llm.generate("x", system="Long document.", cache_system=True)
+    assert create_call.calls[0]["system"] == [
+        {"type": "text", "text": "Long document.", "cache_control": {"type": "ephemeral"}}]
+    llm.generate("x", system="Long document.")
+    assert create_call.calls[1]["system"] == "Long document."
+    llm.generate("x", cache_system=True)  # nothing to cache
+    assert "system" not in create_call.calls[2]
+
+
+def test_cache_system_is_set_only_with_a_system_prompt():
+    llm = make_fake_llm()
+    llm.generate("x", system="S", cache_system=True)
+    llm.generate("x", system="  ", cache_system=True)
+    llm.generate("x", system="S")
+    assert [r.cache_system for r in llm.requests] == [True, False, False]

@@ -46,6 +46,9 @@ class ChunkingConfig:
     # Prefix each chunk's embedding text with a <document_metadata> block
     # (file name, title, pages, headings). The stored chunk text stays clean.
     contextual_header: bool = False
+    # Contextual retrieval: an LLM-written context situating each chunk in
+    # its document, embedded and keyword-indexed with it (stored apart).
+    llm_context: bool = False
     # Small-to-big retrieval: also group consecutive chunks into parents of
     # about this size (length_unit). The chunks are embedded and searched;
     # searches return their parent. None (or 0) = no parents.
@@ -61,6 +64,7 @@ class ChunkingConfig:
                                   ("length_unit", "CHUNK_LENGTH_UNIT"),
                                   ("token_encoding", "CHUNK_TOKEN_ENCODING"),
                                   ("contextual_header", "CHUNK_CONTEXTUAL_HEADER"),
+                                  ("llm_context", "CHUNK_LLM_CONTEXT"),
                                   ("parent_chunk_size", "PARENT_CHUNK_SIZE")):
                 value = getattr(settings, setting, None)
                 if value is not None:

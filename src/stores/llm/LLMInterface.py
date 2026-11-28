@@ -49,6 +49,10 @@ class LLMRequest:
     # it (SCHEMA or JSON; None means the prompt alone asks for it).
     json_schema: Optional[dict] = None
     json_mode: Optional[StructuredOutput] = None
+    # The system prompt is a long prefix reused across calls (a document):
+    # providers with explicit prompt caching (Anthropic) mark it cacheable.
+    # Others cache repeated prefixes on their own or not at all.
+    cache_system: bool = False
 
 
 @dataclass
@@ -188,7 +192,7 @@ class LLMInterface(ABC):
     # ------------------------- public API -------------------------
 
     def _request(self, prompt: Prompt, system: Optional[str], max_tokens: Optional[int],
-                 temperature: Optional[float]) -> LLMRequest:
+                 temperature: Optional[float], cache_system: bool = False) -> LLMRequest:
         if isinstance(prompt, str):
             messages = [Message("user", prompt)]
         elif isinstance(prompt, (list, tuple)):
@@ -222,6 +226,7 @@ class LLMInterface(ABC):
             system=system.strip() if system and system.strip() else None,
             max_tokens=max_tokens or self.max_tokens,
             temperature=self.temperature if temperature is None else temperature,
+            cache_system=bool(cache_system and system and system.strip()),
         )
 
     def _call(self, request: LLMRequest) -> LLMResponse:
@@ -243,18 +248,21 @@ class LLMInterface(ABC):
         return response
 
     def generate(self, prompt: Prompt, *, system: Optional[str] = None,
-                 max_tokens: Optional[int] = None,
-                 temperature: Optional[float] = None) -> LLMResponse:
+                 max_tokens: Optional[int] = None, temperature: Optional[float] = None,
+                 cache_system: bool = False) -> LLMResponse:
         """The model's text reply to ``prompt`` (a user message, or a list of
-        user / assistant messages ending with a user message)."""
-        response = self._call(self._request(prompt, system, max_tokens, temperature))
+        user / assistant messages ending with a user message).
+        ``cache_system`` marks a long system prompt reused across calls as
+        cacheable where the provider needs that said."""
+        response = self._call(self._request(prompt, system, max_tokens, temperature,
+                                            cache_system))
         if not response.text:
             raise LLMError(self._empty_reason(response))
         return response
 
     def generate_json(self, prompt: Prompt, schema: Schema, *, system: Optional[str] = None,
-                      max_tokens: Optional[int] = None,
-                      temperature: Optional[float] = None) -> LLMResponse:
+                      max_tokens: Optional[int] = None, temperature: Optional[float] = None,
+                      cache_system: bool = False) -> LLMResponse:
         """A JSON reply matching ``schema`` (a JSON schema dict or a Pydantic
         model class), parsed into ``response.data``: a model instance for a
         Pydantic model. An invalid reply is sent back once (``json_retries``)
@@ -266,7 +274,7 @@ class LLMInterface(ABC):
 
         mode = self.structured_output
         instruction = _json_instruction(json_schema, mode)
-        request = self._request(prompt, system, max_tokens, temperature)
+        request = self._request(prompt, system, max_tokens, temperature, cache_system)
         request = replace(
             request,
             system=f"{request.system}\n\n{instruction}" if request.system else instruction,

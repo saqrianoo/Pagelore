@@ -54,6 +54,11 @@ class ChunkingOptions(BaseModel):
     contextual_header: Optional[bool] = Field(
         None, description="Embed each chunk with a header naming its file, title, page and "
                           "section (the stored text stays clean).")
+    llm_context: Optional[bool] = Field(
+        None, description="Contextual retrieval: the configured LLM (LLM_PROVIDER) writes a "
+                          "short context situating each chunk in its document, embedded and "
+                          "keyword-indexed with the chunk (returned as chunk_context). One "
+                          "LLM call per chunk; unchanged chunks reuse their context.")
     parent_chunk_size: Optional[int] = Field(
         None, ge=0, le=MAX_CHUNK_SIZE,
         description="Small-to-big retrieval: also group consecutive chunks into parents of "
@@ -228,6 +233,8 @@ class ChunkResponse(BaseModel):
         None, description="Its parent chunk (documents chunked with parent_chunk_size).")
     chunk_index: int
     chunk_text: str
+    chunk_context: Optional[str] = Field(
+        None, description="The LLM-written context indexed with the chunk (llm_context).")
     chunk_metadata: Optional[Dict[str, Any]] = Field(
         None, description="page_start / page_end / page_unit, char_start / char_end, titles, "
                           "headings, start_time / end_time, row_start / row_end, ...")

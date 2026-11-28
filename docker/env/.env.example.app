@@ -60,6 +60,8 @@ CHUNK_SIZE=1000
 CHUNK_OVERLAP=200
 # Small-to-big retrieval: parents of about this size (empty = off).
 PARENT_CHUNK_SIZE=
+# Contextual retrieval: the LLM writes a context per chunk (needs LLM_PROVIDER).
+CHUNK_LLM_CONTEXT=false
 # Keyword index language of new projects (english, arabic, ..., simple).
 TEXT_SEARCH_LANGUAGE="english"
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;

@@ -7,3 +7,4 @@ from .data import data_router
 from .retrieval import retrieval_router
 from .rerank import rerank_router
 from .llm import llm_router
+from .evaluation import evaluation_router

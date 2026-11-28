@@ -2,9 +2,9 @@ from typing import Optional
 
 from fastapi import Request
 
-from controllers import (DataController, EmbeddingController, IngestController, LLMController,
-                         ProcessController, ProjectController, RerankController, RetrievalController,
-                         VectorDBController)
+from controllers import (DataController, EmbeddingController, EvaluationController,
+                         IngestController, LLMController, ProcessController, ProjectController,
+                         RerankController, RetrievalController, VectorDBController)
 from models import ChunkModel, CollectionModel, DocumentModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.llm.LLMInterface import LLMInterface
@@ -82,6 +82,7 @@ def get_process_controller(request: Request) -> ProcessController:
         chunk_model=ChunkModel.create_instance(db_client=db_client),
         vectordb_controller=get_vectordb_controller(request),
         data_controller=DataController(document_model=document_model),
+        llm_client=get_llm_client(request),
     )
 
 
@@ -91,6 +92,11 @@ def get_retrieval_controller(request: Request) -> RetrievalController:
         reranker_client=get_reranker_client(request),
         rerank_by_default=getattr(request.app.state, "rerank_by_default", False),
     )
+
+
+def get_evaluation_controller(request: Request) -> EvaluationController:
+    return EvaluationController(retrieval_controller=get_retrieval_controller(request),
+                                llm_client=get_llm_client(request))
 
 
 def get_ingest_controller(request: Request) -> IngestController:

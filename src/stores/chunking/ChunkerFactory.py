@@ -92,10 +92,12 @@ class ChunkerFactory:
             for strategy, chunker in CHUNKERS.items()]
 
 
-def contextual_text(chunk: Chunk, file_name: str, document_metadata: Optional[dict] = None) -> str:
-    """The chunk prefixed with a ``<document_metadata>`` block, for embedding.
-    Gives each vector the context its text lacks (which file, which page,
-    which heading); the stored chunk text stays clean."""
+def contextual_text(chunk: Chunk, file_name: str, document_metadata: Optional[dict] = None,
+                    context: Optional[str] = None) -> str:
+    """The chunk prefixed with a ``<document_metadata>`` block (and its
+    LLM-written ``context``, if any), for embedding. Gives each vector the
+    context its text lacks (which file, which page, which heading); the
+    stored chunk text stays clean."""
     metadata, document_metadata = chunk.metadata, document_metadata or {}
     lines = [f"sourceDocument: {file_name}"]
     if document_metadata.get("title"):
@@ -113,4 +115,5 @@ def contextual_text(chunk: Chunk, file_name: str, document_metadata: Optional[di
         lines.append(f"section: {'; '.join(metadata['titles'])}")
     if metadata.get("row_start"):
         lines.append(f"rows: {metadata['row_start']}-{metadata['row_end']}")
-    return "<document_metadata>\n" + "\n".join(lines) + "\n</document_metadata>\n\n" + chunk.text
+    body = f"{context}\n\n{chunk.text}" if context else chunk.text
+    return "<document_metadata>\n" + "\n".join(lines) + "\n</document_metadata>\n\n" + body

@@ -80,6 +80,8 @@ configuration.
 - **Metadata filters** (`$eq`, `$in`, `$gte`, `$or`, ...), plus filters on
   source, file type, date and page
 - Search across several projects at once
+- **Evaluation:** generate test questions and compare search settings on
+  your own data (hit rate, MRR, nDCG, recall, precision, latency)
 
 </td>
 </tr>
@@ -95,7 +97,8 @@ configuration.
   OpenAI-compatible server
 - **An optional LLM** for internal work, from 25 providers: OpenAI,
   Anthropic, Gemini, Mistral, Cohere, Bedrock, Ollama, vLLM, llama.cpp,
-  Groq, DeepSeek, OpenRouter, ... and any OpenAI-compatible server
+  Groq, DeepSeek, OpenRouter, ... and any OpenAI-compatible server. It
+  writes **contextual chunks** and evaluation questions
 - **12 chunking strategies**, including semantic, code-aware, Markdown,
   table and JSON
 
@@ -391,6 +394,26 @@ Every strategy takes `chunk_size` and `chunk_overlap`. Sizes are measured in
 file/page/section line in front of it (the stored text stays as it is).
 Defaults come from `src/.env.example`, then from the project's `chunking`,
 then from the request.
+
+With `llm_context` (**contextual retrieval**), the configured
+[LLM](#llm-optional) writes one to three sentences for each chunk that place
+it in its document, for example "From ACME's 2024 annual report, the Q3
+revenue section". The context is embedded and keyword-indexed with the
+chunk. A chunk that never names its subject ("Revenue grew 4%") can then be
+found by that subject. The stored text stays clean, and
+`GET .../documents/{doc}/chunks` returns the context as `chunk_context`.
+
+Contextual retrieval needs `LLM_PROVIDER` and costs one LLM call per chunk.
+Several calls run at once (`LLM_CONCURRENCY`), and re-processing a document
+reuses the contexts of chunks whose text has not changed. Long documents
+are sent as their start plus the part around each chunk, capped at
+`LLM_CONTEXT_MAX_DOCUMENT_CHARS`. The excerpt sits in a cached system
+prompt, so neighbouring chunks are cheaper on providers with prompt caching
+(Anthropic is cached explicitly; OpenAI and Gemini cache automatically). If
+the LLM fails, nothing is indexed with contexts missing: a document that was
+already indexed keeps its previous index (with the error noted), and a new
+one is marked failed. Use [evaluation](#evaluation) to check that it helps
+on your data.
 
 To try options without storing anything, use `POST /api/v1/data/preview` for
 a file, or `POST .../documents/{doc}/preview` for a stored document.
@@ -732,10 +755,11 @@ the text), for up to 1000 documents per request.
 
 ## LLM (optional)
 
-Pagelore can use an LLM for its own internal work: features such as
-extracting entities or summarising chunks at ingestion. It never uses it to
-answer questions; that stays with your app. Without an LLM those features
-are off and everything else works as before.
+Pagelore can use an LLM for its own internal work: writing
+[contextual chunks](#chunking-strategies) (`llm_context`) at ingestion and
+[evaluation questions](#evaluation). It never uses it to answer questions;
+that stays with your app. Without an LLM those features are off and
+everything else works as before.
 
 Set `LLM_PROVIDER` (and usually `LLM_MODEL` and `LLM_API_KEY`), then
 restart. Check the connection with:
@@ -780,6 +804,63 @@ If a server rejects `schema`, set `json` or `prompt`. `LLM_TEMPERATURE` is
 sent only when set, as some recent models reject it. `LLM_MAX_TOKENS`
 (4096) caps each reply, and reasoning models spend part of it thinking.
 
+## Evaluation
+
+Measure retrieval on your own documents before choosing a search mode,
+reranker, chunking or `llm_context`. It takes two steps.
+
+**1. Get test questions.** The LLM samples chunks, spread across the
+documents, and writes for each one a question it answers, in other words
+than the chunk uses:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/evaluation/questions \
+     -H 'Content-Type: application/json' -d '{"count": 50, "seed": 1}' > questions.json
+# {"questions": [{"id": "q1", "query": "How much did ACME's revenue grow in Q3?",
+#   "relevant": [{"document_id": 4, "char_start": 18200, "char_end": 19150}],
+#   "source": {"citation": "report.pdf, page 12", "excerpt": "..."}}, ...]}
+```
+
+The answer is recorded as a character range of the document, not as a chunk
+id, so the questions stay valid after you re-chunk. Read them, remove the
+bad ones and keep the file. You can also write questions yourself, with any
+mix of `chunk_id`, `document_id`, `document_id` plus
+`char_start`/`char_end`, or a `text` quote the result must contain.
+
+**2. Evaluate.** Run every question through retrieval with each config:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/evaluate -H 'Content-Type: application/json' \
+     -d '{"questions": [...], "top_k": 5, "configs": [
+           {"name": "vector", "options": {"mode": "vector"}},
+           {"name": "hybrid", "options": {"mode": "hybrid"}},
+           {"name": "hybrid+rerank", "options": {"mode": "hybrid", "rerank": true}}]}'
+# {"configs": [{"name": "hybrid+rerank", "metrics": {"hit_rate": 0.92, "mrr": 0.81,
+#   "ndcg": 0.84, "recall": 0.92, "precision": 0.2, "latency_ms_avg": 182.4, ...},
+#   "details": [...]}, ...], "best": "hybrid+rerank"}
+```
+
+A config takes every option of `/retrieve` except `query`, `vector` and
+`top_k`. Without `configs`, it compares `vector`, `keyword` and `hybrid`.
+Each query is embedded once and shared by the configs. Evaluation itself
+needs no LLM.
+
+| Metric | Meaning (at `top_k`) |
+|---|---|
+| `hit_rate` | Share of questions with at least one relevant result |
+| `mrr` | Mean of 1 / rank of the first relevant result |
+| `ndcg` | Ranking quality: relevant results near the top score higher |
+| `recall` | Share of each question's relevant items that were found |
+| `precision` | Share of the returned results that are relevant |
+
+A result is relevant when it overlaps a relevant range by at least
+`min_overlap` (0.5) of the shorter of the two, or contains the chunk or the
+quote. Parent passages (small-to-big) count for every chunk they cover.
+`details` lists the questions that found nothing relevant (`misses`, the
+default), `all` of them, or `none`. To measure `llm_context` or a chunking
+change, evaluate, re-process the documents, and evaluate again with the same
+questions.
+
 ## Configuration
 
 All settings are environment variables, read from `src/.env` (or
@@ -791,10 +872,10 @@ them. These are the main groups:
 | Vector DB | `VECTOR_DB_BACKEND`, `VECTOR_DB_URL`, `VECTOR_DB_API_KEY`, `VECTOR_DB_PATH`, `VECTOR_DB_DISTANCE_METHOD` |
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_QUERY_PREFIX` / `EMBEDDING_DOCUMENT_PREFIX` |
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
-| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_URL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_STRUCTURED_OUTPUT` |
+| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_URL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_STRUCTURED_OUTPUT`, `LLM_CONCURRENCY`, `LLM_CONTEXT_MAX_DOCUMENT_CHARS` |
 | Metadata DB | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, `POSTGRES_MAIN_DATABASE` |
 | Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `FILE_KEEP_ORIGINALS`, `PDF_REMOVE_HEADERS_FOOTERS` |
-| Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `PARENT_CHUNK_SIZE` |
+| Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `CHUNK_LLM_CONTEXT`, `PARENT_CHUNK_SIZE` |
 | Web pages | `URL_MAX_PAGES`, `URL_CRAWL_DELAY_MS`, `URL_FETCH_TIMEOUT_SECONDS`, `URL_ALLOW_PRIVATE_NETWORKS`, `URL_USER_AGENT` |
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |
 | Retrieval | `TEXT_SEARCH_LANGUAGE` |
@@ -923,6 +1004,8 @@ request and response schema.
 | `GET /rerank/model` | The configured reranker |
 | `GET /llm/model` | The configured LLM |
 | `POST /llm/check` | Send a one-line JSON request to the LLM: reachable, latency, tokens |
+| `POST /projects/{id}/evaluation/questions` | Have the LLM write test questions from sampled chunks |
+| `POST /projects/{id}/evaluate` | Score retrieval configs on test questions: hit rate, MRR, nDCG, recall, precision, latency |
 
 </details>
 
@@ -958,7 +1041,7 @@ Pagelore/
 ├── src/
 │   ├── main.py                 # FastAPI app; shared clients created at startup
 │   ├── routes/                 # HTTP layer: endpoints, schemas, error mapping
-│   ├── controllers/            # Use cases: ingest, process, retrieve, rerank, ...
+│   ├── controllers/            # Use cases: ingest, process, retrieve, evaluate, ...
 │   ├── models/
 │   │   ├── db_schemes/pagelore # SQLAlchemy tables and Alembic migrations
 │   │   ├── metadata_filter.py  # Metadata validation and the filter language

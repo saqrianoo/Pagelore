@@ -12,6 +12,7 @@ from .ProcessController import (
     ReindexConflictError,
 )
 from .LLMController import LLMController, LLMNotConfiguredError
+from .EvaluationController import EvaluationController
 from .RerankController import RerankController, RerankerNotConfiguredError
 from .RetrievalController import IndexNotReadyError, RetrievalController
 from .ProjectController import (ProjectController, ProjectExistsError, ProjectNotFoundError,

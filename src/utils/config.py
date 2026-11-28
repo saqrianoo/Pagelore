@@ -92,6 +92,12 @@ class Settings(BaseSettings):
     # Seconds per request, and retries of failed requests (clients that retry)
     LLM_TIMEOUT: float = 120.0
     LLM_MAX_RETRIES: int = 2
+    # Parallel LLM requests of one job (chunk contexts of a document,
+    # evaluation questions)
+    LLM_CONCURRENCY: int = 4
+    # Chunk context (CHUNK_LLM_CONTEXT): the most document text sent with
+    # each chunk; longer documents send the part around the chunk.
+    LLM_CONTEXT_MAX_DOCUMENT_CHARS: int = 60000
 
     # ========================= Metadata DB Config =========================
     # Postgres database that records each collection's embedding model (and,
@@ -126,6 +132,10 @@ class Settings(BaseSettings):
     # Embed each chunk with a <document_metadata> header (file, title, page,
     # section); the stored chunk text stays clean.
     CHUNK_CONTEXTUAL_HEADER: bool = False
+    # Contextual retrieval: the LLM writes a short context situating each
+    # chunk in its document; it is embedded and keyword-indexed with the
+    # chunk. Needs LLM_PROVIDER; one LLM call per chunk at ingestion.
+    CHUNK_LLM_CONTEXT: bool = False
     # Small-to-big retrieval: group consecutive chunks into parents of about
     # this size (CHUNK_LENGTH_UNIT); chunks are searched, parents returned.
     # Unset = no parents.

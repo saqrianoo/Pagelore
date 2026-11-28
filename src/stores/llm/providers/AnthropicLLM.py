@@ -43,7 +43,12 @@ class AnthropicLLM(LLMInterface):
 
     def _generate(self, request: LLMRequest) -> LLMResponse:
         kwargs = {}
-        if request.system:
+        if request.system and request.cache_system:
+            # Prompt caching: later calls with the same system prompt read it
+            # from the cache (prompts below the model's minimum are not cached).
+            kwargs["system"] = [{"type": "text", "text": request.system,
+                                 "cache_control": {"type": "ephemeral"}}]
+        elif request.system:
             kwargs["system"] = request.system
         if request.temperature is not None:
             kwargs["temperature"] = request.temperature

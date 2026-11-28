@@ -1,14 +1,22 @@
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, bindparam, cast, delete, func, insert, or_, select, text
+from sqlalchemy import (Text, and_, bindparam, cast, delete, func, insert, or_, select,
+                        text)
 from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
-from .db_schemes import DataChunk, ParentChunk
+from .db_schemes import DataChunk, Document, ParentChunk
+from .enums import DocumentStatusEnum
 
 # BM25 parameters: term frequency saturation and length normalization.
 BM25_K1 = 1.2
 BM25_B = 0.75
+
+
+def search_text(context, chunk_text):
+    """SQL for the text a chunk's full-text index is built from: its
+    context (when it has one) and its text."""
+    return func.concat_ws(" ", context, chunk_text)
 
 
 def tsquery_any(lexemes: Sequence[str]) -> str:
@@ -95,7 +103,8 @@ class ChunkModel(BaseDataModel):
                                          ) -> Tuple[List[int], List[int]]:
         """Insert ``parents`` (``[{"parent_index", "parent_text",
         "parent_metadata"}]``) and ``chunks`` in one transaction; a chunk's
-        ``"parent_index"`` links it to its parent. Returns the new
+        ``"parent_index"`` links it to its parent, and its optional
+        ``"chunk_context"`` is stored and keyword-indexed with its text. Returns the new
         ``chunk_id``s and ``parent_id``s, in the order given."""
         parent_rows = [{
             "project_id": project_id,
@@ -114,8 +123,11 @@ class ChunkModel(BaseDataModel):
             chunk_index=bindparam("p_chunk_index"),
             chunk_text=bindparam("p_chunk_text"),
             chunk_metadata=bindparam("p_chunk_metadata", type_=DataChunk.__table__.c.chunk_metadata.type),
-            search_vector=func.to_tsvector(cast(bindparam("p_language"), REGCONFIG),
-                                           bindparam("p_chunk_text")),
+            chunk_context=bindparam("p_chunk_context", type_=DataChunk.__table__.c.chunk_context.type),
+            search_vector=func.to_tsvector(
+                cast(bindparam("p_language"), REGCONFIG),
+                search_text(bindparam("p_chunk_context", type_=Text()),
+                            bindparam("p_chunk_text", type_=Text()))),
         ).returning(DataChunk.chunk_id, sort_by_parameter_order=True)
 
         chunk_ids: List[int] = []
@@ -134,6 +146,7 @@ class ChunkModel(BaseDataModel):
                     "p_chunk_index": chunk["chunk_index"],
                     "p_chunk_text": self.strip_nul(chunk["chunk_text"]),
                     "p_chunk_metadata": self.strip_nul(chunk.get("chunk_metadata")),
+                    "p_chunk_context": self.strip_nul(chunk.get("chunk_context")) or None,
                     "p_language": text_search_language,
                 } for chunk in chunks]
                 for i in range(0, len(rows), batch_size):
@@ -211,6 +224,37 @@ class ChunkModel(BaseDataModel):
                 session.execute(
                     delete(ParentChunk).where(ParentChunk.document_id == document_id))
         return result.rowcount
+
+    def get_contexts_by_document(self, document_id: int) -> Dict[str, str]:
+        """The LLM-written contexts of a document's chunks, by chunk text
+        (re-processing reuses them for unchanged chunks)."""
+        with self.db_client() as session:
+            rows = session.execute(
+                select(DataChunk.chunk_text, DataChunk.chunk_context)
+                .where(DataChunk.document_id == document_id,
+                       DataChunk.chunk_context.is_not(None))
+            ).all()
+        return {row.chunk_text: row.chunk_context for row in rows}
+
+    def get_sample_chunk_ids(self, project_id: int,
+                             document_ids: Optional[Sequence[int]] = None,
+                             min_chars: int = 0) -> List[Tuple[int, int]]:
+        """``(chunk_id, document_id)`` of a project's chunks in indexed
+        documents (optionally only ``document_ids``) with at least
+        ``min_chars`` characters, in id order: the population evaluation
+        questions are sampled from."""
+        query = (select(DataChunk.chunk_id, DataChunk.document_id)
+                 .join(Document, Document.document_id == DataChunk.document_id)
+                 .where(DataChunk.project_id == project_id,
+                        Document.status == DocumentStatusEnum.INDEXED.value)
+                 .order_by(DataChunk.chunk_id))
+        if document_ids:
+            query = query.where(DataChunk.document_id.in_(list(document_ids)))
+        if min_chars > 0:
+            query = query.where(func.length(DataChunk.chunk_text) >= min_chars)
+        with self.db_client() as session:
+            return [(int(row.chunk_id), int(row.document_id))
+                    for row in session.execute(query).all()]
 
     def get_chunk_ids_by_document(self, document_id: int) -> List[int]:
         with self.db_client() as session:
