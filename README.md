@@ -93,6 +93,9 @@ configuration.
   OpenAI, Azure, Cohere, Voyage, Gemini, Mistral, Jina, Hugging Face,
   Bedrock, OpenRouter, LocalAI, LM Studio, Lemonade, LiteLLM, and any
   OpenAI-compatible server
+- **An optional LLM** for internal work, from 25 providers: OpenAI,
+  Anthropic, Gemini, Mistral, Cohere, Bedrock, Ollama, vLLM, llama.cpp,
+  Groq, DeepSeek, OpenRouter, ... and any OpenAI-compatible server
 - **12 chunking strategies**, including semantic, code-aware, Markdown,
   table and JSON
 
@@ -727,6 +730,56 @@ curl -X POST localhost:8000/api/v1/rerank -H 'Content-Type: application/json' \
 It returns `[{index, score}]`, best first (`return_documents: true` adds
 the text), for up to 1000 documents per request.
 
+## LLM (optional)
+
+Pagelore can use an LLM for its own internal work: features such as
+extracting entities or summarising chunks at ingestion. It never uses it to
+answer questions; that stays with your app. Without an LLM those features
+are off and everything else works as before.
+
+Set `LLM_PROVIDER` (and usually `LLM_MODEL` and `LLM_API_KEY`), then
+restart. Check the connection with:
+
+```bash
+curl -X POST localhost:8000/api/v1/llm/check
+# {"provider": "OLLAMA", "model": "llama3.2", "ok": true, "latency_ms": 812.4, ...}
+```
+
+| `LLM_PROVIDER` | Extra | Default model | Notes |
+|---|---|---|---|
+| `OPENAI` | `openai` | `gpt-5-mini` | |
+| `AZURE_OPENAI` | `openai` | - | `LLM_URL` is the resource endpoint and `LLM_MODEL` the deployment; `AZURE_OPENAI_API_VERSION` |
+| `ANTHROPIC` | `anthropic` | `claude-haiku-5-5` | `LLM_URL` for an Anthropic-compatible gateway |
+| `GEMINI` | `gemini` | `gemini-2.5-flash` | `LLM_API_KEY`, or `GOOGLE_CLOUD_PROJECT` (and `GOOGLE_CLOUD_LOCATION`) for Vertex AI |
+| `MISTRAL` | `mistral` | `mistral-small-latest` | |
+| `COHERE` | `cohere` | `command-a-03-2025` | |
+| `BEDROCK` | `bedrock` | `amazon.nova-lite-v1:0` | AWS credentials and `AWS_REGION` (the Converse API, so any Bedrock chat model) |
+| `DEEPSEEK` | `openai` | `deepseek-chat` | |
+| `OPENROUTER`, `GROQ`, `XAI`, `TOGETHER`, `FIREWORKS`, `CEREBRAS`, `DEEPINFRA`, `NVIDIA` | `openai` | - | Hosted OpenAI-compatible APIs at their default URLs; need `LLM_API_KEY`. `NVIDIA` with `LLM_URL` is a self-hosted NIM |
+| `HUGGINGFACE` | `huggingface` | - | Inference Providers (`HUGGINGFACE_INFERENCE_PROVIDER`), or a TGI server / Inference Endpoint at `LLM_URL` |
+| `OLLAMA` | `ollama` | `llama3.2` | Pull the model first |
+| `VLLM`, `LLAMA_CPP`, `LOCALAI`, `LMSTUDIO`, `LEMONADE`, `LITELLM` | `openai` | - | Local servers at their default URLs unless `LLM_URL` is set |
+| `OPENAI_COMPATIBLE` | `openai` | - | Any other `/v1/chat/completions` server (SGLang, Xinference, KoboldCpp, Jan, ...); `LLM_URL` is required |
+
+`SENTENCE_TRANSFORMERS`, `FASTEMBED`, `VOYAGE` and `JINA` have no chat
+models, so they are refused at startup.
+
+Internal features ask the LLM for JSON. `LLM_STRUCTURED_OUTPUT` sets how it
+is enforced; empty picks the best each provider supports:
+
+- **`schema`**: the API constrains the reply to the JSON schema (OpenAI,
+  Anthropic, Gemini, Mistral, Cohere, Ollama, vLLM, llama.cpp, ...).
+- **`json`**: JSON mode, with the schema in the prompt (the default for
+  Groq, DeepSeek, Together, DeepInfra, NVIDIA and LocalAI).
+- **`prompt`**: instructions only. It works with every model (the default
+  for Bedrock, Hugging Face and Lemonade).
+
+Replies are always parsed and validated. An invalid reply is sent back once
+with the error, and reasoning sections (`<think>...</think>`) are removed.
+If a server rejects `schema`, set `json` or `prompt`. `LLM_TEMPERATURE` is
+sent only when set, as some recent models reject it. `LLM_MAX_TOKENS`
+(4096) caps each reply, and reasoning models spend part of it thinking.
+
 ## Configuration
 
 All settings are environment variables, read from `src/.env` (or
@@ -738,6 +791,7 @@ them. These are the main groups:
 | Vector DB | `VECTOR_DB_BACKEND`, `VECTOR_DB_URL`, `VECTOR_DB_API_KEY`, `VECTOR_DB_PATH`, `VECTOR_DB_DISTANCE_METHOD` |
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_QUERY_PREFIX` / `EMBEDDING_DOCUMENT_PREFIX` |
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
+| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_URL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_STRUCTURED_OUTPUT` |
 | Metadata DB | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, `POSTGRES_MAIN_DATABASE` |
 | Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `FILE_KEEP_ORIGINALS`, `PDF_REMOVE_HEADERS_FOOTERS` |
 | Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `PARENT_CHUNK_SIZE` |
@@ -805,6 +859,7 @@ Leave `VECTOR_DB_URL` empty for embedded mode. Embedded data lives under
 | `outlook` | Outlook `.msg` (GPL-3.0 dependency) |
 | `tiktoken` | Token-based chunk sizes and the `token` strategy |
 | `rerank-http` | HTTP rerankers (TEI, vLLM, llama.cpp, Infinity, LocalAI, Lemonade, LiteLLM, OpenRouter) |
+| `anthropic` | Claude as the LLM (`LLM_PROVIDER=ANTHROPIC`) |
 
 Extras can be combined, as in `uv sync --extra fastembed --extra s3 --extra
 ocr`, or set with `PAGELORE_EXTRAS=all` in Docker.
@@ -866,6 +921,8 @@ request and response schema.
 | `POST /retrieve` | The same, across several projects (`project_ids`) |
 | `POST /rerank` | Rerank any list of texts with the configured reranker |
 | `GET /rerank/model` | The configured reranker |
+| `GET /llm/model` | The configured LLM |
+| `POST /llm/check` | Send a one-line JSON request to the LLM: reachable, latency, tokens |
 
 </details>
 
@@ -912,6 +969,7 @@ Pagelore/
 │   │   ├── embeddings/         # Embedding providers
 │   │   ├── vectordb/           # Vector DB providers
 │   │   ├── rerankers/          # Reranker providers
+│   │   ├── llm/                # LLM providers (internal work)
 │   │   └── sources/            # Web crawler (SSRF-safe) and S3 reader
 │   ├── utils/config.py         # Settings (pydantic-settings)
 │   └── .env.example            # Every setting, documented

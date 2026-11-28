@@ -94,6 +94,9 @@ mistral = [
 ollama = [
     "ollama>=0.6.3",
 ]
+anthropic = [
+    "anthropic>=2.4.0",
+]
 huggingface = [
     "numpy>=2.2.6",
     "huggingface-hub>=1.33.0",

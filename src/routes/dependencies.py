@@ -2,11 +2,12 @@ from typing import Optional
 
 from fastapi import Request
 
-from controllers import (DataController, EmbeddingController, IngestController,
+from controllers import (DataController, EmbeddingController, IngestController, LLMController,
                          ProcessController, ProjectController, RerankController, RetrievalController,
                          VectorDBController)
 from models import ChunkModel, CollectionModel, DocumentModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
+from stores.llm.LLMInterface import LLMInterface
 from stores.rerankers.RerankerInterface import RerankerInterface
 from stores.vectordb.VectorDBInterface import VectorDBInterface
 
@@ -24,6 +25,11 @@ def get_embedding_client(request: Request) -> EmbeddingInterface:
 def get_reranker_client(request: Request) -> Optional[RerankerInterface]:
     """``None`` when no reranker is configured (RERANKER_PROVIDER empty)."""
     return getattr(request.app.state, "reranker_client", None)
+
+
+def get_llm_client(request: Request) -> Optional[LLMInterface]:
+    """``None`` when no LLM is configured (LLM_PROVIDER empty)."""
+    return getattr(request.app.state, "llm_client", None)
 
 
 def get_db_client(request: Request):
@@ -48,6 +54,10 @@ def get_embedding_controller(request: Request) -> EmbeddingController:
 
 def get_rerank_controller(request: Request) -> RerankController:
     return RerankController(reranker_client=get_reranker_client(request))
+
+
+def get_llm_controller(request: Request) -> LLMController:
+    return LLMController(llm_client=get_llm_client(request))
 
 
 def get_project_controller(request: Request) -> ProjectController:

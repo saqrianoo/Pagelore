@@ -193,3 +193,30 @@ class FakeWeb:
 
     def fetched(self, url):
         return sum(1 for method, u, _ in self.requests if u == url)
+
+
+def make_fake_llm(replies=("ok",), model_name: str = "fake-llm", **kwargs):
+    """An LLM returning ``replies`` in turn (the last one repeats); a reply
+    can be an exception to raise or an ``LLMResponse``. ``.requests``
+    records each ``LLMRequest``."""
+    from stores.llm.LLMEnums import LLMProviderEnums
+    from stores.llm.LLMInterface import LLMInterface, LLMResponse
+
+    class FakeLLM(LLMInterface):
+        PROVIDER = LLMProviderEnums.OPENAI_COMPATIBLE
+
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            self.requests = []
+
+        def _generate(self, request):
+            self.requests.append(request)
+            reply = replies[min(len(self.requests), len(replies)) - 1]
+            if isinstance(reply, BaseException):
+                raise reply
+            if isinstance(reply, LLMResponse):
+                return reply
+            return LLMResponse(text=reply, model=self.model_name, finish_reason="stop",
+                               input_tokens=10, output_tokens=5)
+
+    return FakeLLM(model_name=model_name, **kwargs)

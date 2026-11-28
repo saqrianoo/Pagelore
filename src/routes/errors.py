@@ -10,6 +10,7 @@ from controllers import (
     EmbeddingModelMismatchError,
     FileTooLargeError,
     IndexNotReadyError,
+    LLMNotConfiguredError,
     ProcessingError,
     ProjectExistsError,
     ProjectNotFoundError,
@@ -20,6 +21,7 @@ from controllers import (
 )
 from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
+from stores.llm.LLMInterface import LLMError
 from stores.loaders.LoaderInterface import LoaderError
 from stores.rerankers.RerankerInterface import RerankerError
 from stores.sources.SourceErrors import (SourceError, SourceMissingError, SourceNotAllowedError,
@@ -39,7 +41,7 @@ def ingestion_http_errors(action: str):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except (ProjectExistsError, DocumentBusyError, UnregisteredCollectionError,
             EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError,
-            RerankerNotConfiguredError) as e:
+            RerankerNotConfiguredError, LLMNotConfiguredError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except SourceNotAllowedError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
@@ -67,6 +69,12 @@ def ingestion_http_errors(action: str):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The reranker failed; see the server logs.",
+        )
+    except LLMError as e:
+        logger.error(f"{action}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The LLM failed; see the server logs.",
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

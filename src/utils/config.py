@@ -68,6 +68,31 @@ class Settings(BaseSettings):
     # Rerank every retrieval unless the request says "rerank": false.
     RERANK_BY_DEFAULT: bool = False
 
+    # ========================= LLM Config =========================
+    # Optional chat model for Pagelore's own internal work (entity
+    # extraction, chunk context, glossaries, ...), never for answering
+    # questions. Empty = no LLM; features that need one stay off. One of:
+    # OPENAI, AZURE_OPENAI, ANTHROPIC, GEMINI, MISTRAL, COHERE, BEDROCK,
+    # OLLAMA, HUGGINGFACE, OPENAI_COMPATIBLE, VLLM, LLAMA_CPP, LOCALAI,
+    # LMSTUDIO, LEMONADE, LITELLM, OPENROUTER, GROQ, DEEPSEEK, XAI, TOGETHER,
+    # FIREWORKS, CEREBRAS, DEEPINFRA, NVIDIA
+    LLM_PROVIDER: Optional[str] = None
+    # Empty = the provider's default model
+    LLM_MODEL: Optional[str] = None
+    LLM_API_KEY: Optional[str] = None
+    # Server / endpoint (Ollama host, OpenAI-compatible base URL, Azure endpoint, ...)
+    LLM_URL: Optional[str] = None
+    # Empty = the model's default (some models reject a temperature)
+    LLM_TEMPERATURE: Optional[float] = None
+    # Most tokens per reply, reasoning included
+    LLM_MAX_TOKENS: int = 4096
+    # How JSON replies are enforced: schema | json | prompt (empty = the
+    # provider's default); see the README.
+    LLM_STRUCTURED_OUTPUT: Optional[str] = None
+    # Seconds per request, and retries of failed requests (clients that retry)
+    LLM_TIMEOUT: float = 120.0
+    LLM_MAX_RETRIES: int = 2
+
     # ========================= Metadata DB Config =========================
     # Postgres database that records each collection's embedding model (and,
     # later, documents and chunks). Docker Compose runs it; see docker/.

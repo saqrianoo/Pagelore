@@ -11,6 +11,7 @@ from .ProcessController import (
     ProcessingError,
     ReindexConflictError,
 )
+from .LLMController import LLMController, LLMNotConfiguredError
 from .RerankController import RerankController, RerankerNotConfiguredError
 from .RetrievalController import IndexNotReadyError, RetrievalController
 from .ProjectController import (ProjectController, ProjectExistsError, ProjectNotFoundError,

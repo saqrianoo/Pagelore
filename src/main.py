@@ -4,9 +4,10 @@ import uvicorn
 from utils.config import get_settings
 from utils.openapi import openapi_with_file_pickers
 from contextlib import ExitStack, asynccontextmanager
-from routes import (base_router, data_router, embeddings_router, ingest_router,
+from routes import (base_router, data_router, embeddings_router, ingest_router, llm_router,
                     projects_router, rerank_router, retrieval_router, vectordb_router)
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
+from stores.llm.LLMProviderFactory import LLMProviderFactory
 from stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import URL
@@ -108,9 +109,22 @@ async def lifespan(app: FastAPI):
             logger.warning("RERANK_BY_DEFAULT is set but RERANKER_PROVIDER is empty: "
                            "results are not reranked.")
 
+        # Optional LLM for internal work (LLM_PROVIDER empty = none). Only
+        # the client is created here; the model is first called by a job.
+        app.state.llm_client = None
+        if settings.LLM_PROVIDER:
+            llm_client = LLMProviderFactory(config=settings).create(
+                provider=settings.LLM_PROVIDER
+            )
+            llm_client.connect()
+            stack.callback(llm_client.disconnect)
+            app.state.llm_client = llm_client
+            logger.info(f"LLM: {llm_client.provider_name} '{llm_client.model_name}'")
+
         yield
         # Shutdown: the ExitStack disconnects everything.
-    logger.info("Disconnected from the vector DB, embedding provider, reranker and metadata DB")
+    logger.info("Disconnected from the vector DB, embedding provider, reranker, LLM and "
+                "metadata DB")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -131,6 +145,7 @@ app.include_router(ingest_router)
 app.include_router(data_router)
 app.include_router(retrieval_router)
 app.include_router(rerank_router)
+app.include_router(llm_router)
 
 # File pickers instead of text boxes for uploads on the /docs page.
 app.openapi = openapi_with_file_pickers(app)

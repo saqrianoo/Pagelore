@@ -41,6 +41,15 @@ RERANKER_API_KEY=
 RERANKER_URL=
 RERANK_BY_DEFAULT=false
 
+# ========================= LLM Config =========================
+# Optional LLM for internal work (never question answering). Empty = none;
+# see src/.env.example for the providers (their extra must be in the image).
+# A server on the host: LLM_URL="http://host.docker.internal:11434" (Ollama)
+LLM_PROVIDER=
+LLM_MODEL=
+LLM_API_KEY=
+LLM_URL=
+
 # ========================= Ingestion Config =========================
 # Defaults shown; see src/.env.example for every chunking option.
 FILE_MAX_SIZE_MB=100
