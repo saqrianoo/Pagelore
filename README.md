@@ -416,6 +416,8 @@ curl -X POST localhost:8000/api/v1/projects -H 'Content-Type: application/json' 
   `DOCLING_ARTIFACTS_PATH` at that folder.
 - **Options:** `DOCLING_OCR`, `DOCLING_TABLE_STRUCTURE`, `DOCLING_TIMEOUT`
   (seconds per document) and `DOCLING_DEVICE`.
+- **Is it better for my files?** Measure it:
+  [Native or Docling?](#native-or-docling) compares the two on your documents.
 
 ### Chunking strategies
 
@@ -866,14 +868,19 @@ curl -X POST localhost:8000/api/v1/projects/1/evaluation/questions \
      -H 'Content-Type: application/json' -d '{"count": 50, "seed": 1}' > questions.json
 # {"questions": [{"id": "q1", "query": "How much did ACME's revenue grow in Q3?",
 #   "relevant": [{"document_id": 4, "char_start": 18200, "char_end": 19150}],
-#   "source": {"citation": "report.pdf, page 12", "excerpt": "..."}}, ...]}
+#   "source": {"citation": "report.pdf, page 12", "excerpt": "...",
+#              "answer": "revenue grew 12% year on year"}}, ...]}
 ```
 
 The answer is recorded as a character range of the document, not as a chunk
-id, so the questions stay valid after you re-chunk. Read them, remove the
+id, so the questions stay valid after you re-chunk. `source.answer` is the
+passage's own words that answer the question, as the LLM copied them (null
+when they are not found in the passage), for review or to use as a `text`
+quote. Read them, remove the
 bad ones and keep the file. You can also write questions yourself, with any
 mix of `chunk_id`, `document_id`, `document_id` plus
-`char_start`/`char_end`, or a `text` quote the result must contain.
+`char_start`/`char_end`, or a `text` quote the result must contain. Quotes
+compare words only: case, spacing, punctuation and Markdown are ignored.
 
 **2. Evaluate.** Run every question through retrieval with each config:
 
@@ -908,6 +915,42 @@ quote. Parent passages (small-to-big) count for every chunk they cover.
 default), `all` of them, or `none`. To measure `llm_context` or a chunking
 change, evaluate, re-process the documents, and evaluate again with the same
 questions.
+
+### Native or Docling?
+
+`scripts/compare_extractors.py` answers this for your own documents. Against
+a running server with Docling installed, it creates two throwaway projects
+with the same chunking, one per extractor, and uploads the same files to both.
+It then gets questions: yours (`--questions`), or written by the server's LLM
+(`--generate N`, half from each project's chunks). It evaluates both projects
+and prints the metrics side by side, the questions only one extractor
+answered, ingestion time per file, and the files where Docling failed and the
+native loader read them instead. The projects are deleted afterwards
+(`--keep` to look at them).
+
+```bash
+uv run python scripts/compare_extractors.py ~/contracts --generate 40 --save-questions q.json
+uv run python scripts/compare_extractors.py ~/contracts --questions q.json \
+    --chunking '{"chunk_size": 800}' --output report.json
+```
+
+A questions file names files rather than document ids, so one set works for
+both projects: `{"questions": [{"query": "...", "relevant": [{"file":
+"report.pdf", "text": "revenue grew 12 percent"}]}]}`. Each answer is pinned
+to a quote. A generated question uses its `source.answer`, and the report
+counts the answers the other extractor did not extract word for word. A
+result counts only when its chunk contains the quote, so this measures
+whether the answer reached the chunk intact, not only whether retrieval found
+the right page. Columns read in the wrong order, for example, fail the check
+even when the words are all there.
+
+`--generate` makes one LLM call per question. A local reasoning model can
+think for minutes and use thousands of tokens before it answers. A chunk
+whose reply fails is replaced by another one, with a warning. If they all
+fail, raise `LLM_TIMEOUT` and `LLM_MAX_TOKENS` (the server log says which one
+ran out), or write the questions with a model that does not think. With
+Ollama, its context window caps the reply too: set `OLLAMA_CONTEXT_LENGTH`
+on the Ollama server when the log still says the reply was cut.
 
 ## Configuration
 
@@ -1106,6 +1149,8 @@ Pagelore/
 │   │   └── sources/            # Web crawler (SSRF-safe) and S3 reader
 │   ├── utils/config.py         # Settings (pydantic-settings)
 │   └── .env.example            # Every setting, documented
+├── scripts/
+│   └── compare_extractors.py   # Native vs Docling retrieval on your documents
 ├── tests/
 │   ├── unit/                   # Pure logic, providers with mocked clients
 │   └── integration/            # The API against Postgres and embedded vector DBs

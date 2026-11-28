@@ -45,7 +45,8 @@ class RelevantItem(BaseModel):
     char_start: Optional[int] = Field(None, ge=0)
     char_end: Optional[int] = Field(None, ge=1)
     text: Optional[Annotated[str, StringConstraints(min_length=1, max_length=5000)]] = Field(
-        None, description="A quote (case and spacing ignored), optionally in document_id.")
+        None, description="A quote, optionally in document_id. Words are compared: case, "
+                    "spacing, punctuation and Markdown are ignored.")
 
     @model_validator(mode="after")
     def _check(self):

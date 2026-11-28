@@ -43,6 +43,19 @@ def test_covers():
     assert covers(GoldItem(text="quick brown"), result, 0.5)
     assert not covers(GoldItem(text="quick brown", document_id=3), result, 0.5)
     assert not covers(GoldItem(text="lazy dog"), result, 0.5)
+    assert not covers(GoldItem(text="uick brown"), result, 0.5)  # whole words only
+
+
+def test_quotes_ignore_formatting():
+    from controllers.EvaluationController import contains_quote, normalize_text
+
+    markdown = normalize_text("| Region | **Q1** |\n|---|---|\n| EMEA | 1,200 |\n## my_product_line")
+    assert markdown == "region q1 emea 1 200 my product line"
+    assert contains_quote(markdown, normalize_text("Q1 EMEA 1,200"))
+    assert contains_quote(markdown, normalize_text("My product-line"))
+    assert not contains_quote(markdown, normalize_text("EMEA 1,20"))
+    assert not contains_quote(markdown, "")
+    assert normalize_text("Revenue: grew 12%.") == "revenue grew 12"
     # A chunk id that is gone (no document known) covers nothing else.
     assert not covers(GoldItem(chunk_id=99), item(), 0.5)
 
@@ -106,7 +119,7 @@ def test_retrieved_from_result():
     assert retrieved.document_id == 3 and retrieved.chunk_ids == {10, 11, 12}
     assert retrieved.spans == ((0, 900), (100, 200)) and retrieved.text == "parent text"
     with_neighbors = retrieved_from_result({**result, "context": "Before. Parent text. After."})
-    assert with_neighbors.text == "before. parent text. after."
+    assert with_neighbors.text == "before parent text after"
 
 
 # ------------------------- schema -------------------------
@@ -256,6 +269,47 @@ def test_generate_questions():
     assert "- Be brief." in llm.requests[0].messages[-1].content
     # What comes back is a valid evaluation request.
     EvaluateRequest(questions=result["questions"])
+
+
+def test_generated_answers_are_the_passage_words():
+    passage = chunk(9, 1, 0, 80, text="Revenue grew **12 percent** in Q3,\nled by EMEA.")
+    replies = ['{"question": "How much did revenue grow?", "answer": "grew 12 Percent"}',
+               '{"question": "Who led?", "answer": "the EMEA region"}',  # not its words
+               '{"question": "When?"}']
+    controller = EvaluationController(FakeRetrieval({}), llm_client=make_fake_llm(replies))
+    answers = [controller._question_for(passage, "doc1.pdf", None)[1] for _ in replies]
+    assert answers == ["grew 12 Percent", None, None]
+    question = controller._question(1, "How much?", passage, "doc1.pdf", answers[0])
+    assert question["source"]["answer"] == "grew 12 Percent"
+    EvaluateRequest(questions=[question])
+
+
+def test_generate_questions_survive_a_failed_chunk():
+    from stores.llm.LLMInterface import LLMError
+
+    controller = EvaluationController(FakeRetrieval({}), llm_client=make_fake_llm())
+
+    def question_for(chunk, file_name, instructions):
+        if chunk.chunk_id == 3:  # the only chunk of its document: always in the first batch
+            raise LLMError("cut at max_tokens")
+        return f"Question {chunk.chunk_id}?", None, 10, 5
+
+    controller._question_for = question_for
+    result = controller.generate_questions_sync(1, count=2, seed=1)
+    assert sorted(q["query"] for q in result["questions"]) == ["Question 1?", "Question 2?"]
+    assert any("failed on 1 chunk(s), so other chunks" in w for w in result["warnings"])
+
+    many = controller.generate_questions_sync(1, count=3, seed=1)
+    assert len(many["questions"]) == 2
+    assert any("fewer questions" in w for w in many["warnings"])
+
+    # Every reply failing means the LLM itself is broken: say so.
+    def broken(chunk, file_name, instructions):
+        raise LLMError("unreachable")
+
+    controller._question_for = broken
+    with pytest.raises(LLMError, match="unreachable"):
+        controller.generate_questions_sync(1, count=2, seed=1)
 
 
 def test_generate_questions_errors():

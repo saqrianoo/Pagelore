@@ -1,6 +1,7 @@
 import logging
 import math
 import random
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from .LLMController import LLMNotConfiguredError
 from .ProjectController import ProjectNotFoundError
 from .RetrievalController import RetrievalController, RetrievalOptions, format_citation
 from models.db_schemes import DataChunk
-from stores.llm.LLMInterface import LLMInterface
+from stores.llm.LLMInterface import LLMError, LLMInterface
 
 # Chunks shorter than this rarely hold something worth asking about.
 DEFAULT_MIN_CHARS = 200
@@ -23,8 +24,8 @@ MAX_TRIES_PER_QUESTION = 2
 
 QUESTION_SCHEMA = {
     "type": "object",
-    "properties": {"question": {"type": "string"}},
-    "required": ["question"],
+    "properties": {"question": {"type": "string"}, "answer": {"type": "string"}},
+    "required": ["question", "answer"],
 }
 
 QUESTION_SYSTEM = """You write test questions for evaluating a search engine \
@@ -44,15 +45,28 @@ its phrases.
 "the passage", "this document" or "the author".
 - Write it in the language of the passage.
 - If the passage holds nothing a user would search for (a table of contents, \
-boilerplate, references, a fragment), set the question to an empty string.{instructions}
+boilerplate, references, a fragment), set the question to an empty string.
+- Also give the answer: the shortest phrase of the passage that answers the \
+question (a few words, at most a sentence), copied word for word.{instructions}
 
-Reply as JSON: {{"question": "..."}}"""
+Reply as JSON: {{"question": "...", "answer": "..."}}"""
 
 
 # ------------------------- pure helpers -------------------------
 
+_WORD = re.compile(r"[^\W_]+")
+
+
 def normalize_text(text: Optional[str]) -> str:
-    return " ".join((text or "").lower().split())
+    """The text's words, lowercased: case, spacing, punctuation and Markdown
+    (``|``, ``**``, ``#``, ``_``, ...) are ignored, so a quote matches the same
+    words however the extractor formatted them."""
+    return " ".join(_WORD.findall((text or "").lower()))
+
+
+def contains_quote(text: str, quote: str) -> bool:
+    """Whether normalized ``text`` holds normalized ``quote`` as whole words."""
+    return bool(quote) and f" {quote} " in f" {text} "
 
 
 @dataclass(frozen=True)
@@ -116,7 +130,7 @@ def covers(gold: GoldItem, item: Retrieved, min_overlap: float) -> bool:
     if gold.document_id is not None and gold.document_id != item.document_id:
         return False
     if gold.text:
-        return gold.text in item.text
+        return contains_quote(item.text, gold.text)
     if gold.char_start is not None:
         return any(spans_overlap((gold.char_start, gold.char_end), span, min_overlap)
                    for span in item.spans)
@@ -221,14 +235,30 @@ class EvaluationController(BaseController):
         return await run_in_threadpool(self.generate_questions_sync, project_id, **kwargs)
 
     def _question_for(self, chunk: DataChunk, file_name: str,
-                      instructions: Optional[str]) -> Tuple[str, int, int]:
+                      instructions: Optional[str]) -> Tuple[str, Optional[str], int, int]:
+        """The question, and the passage's words that answer it (None when
+        the LLM did not copy them from the passage)."""
         extra = f"\n- {instructions.strip()}" if instructions and instructions.strip() else ""
         response = self.llm_client.generate_json(
             QUESTION_PROMPT.format(file_name=file_name, text=chunk.chunk_text,
                                    instructions=extra),
             QUESTION_SCHEMA, system=QUESTION_SYSTEM)
         question = " ".join(str(response.data.get("question") or "").split())
-        return question, response.input_tokens or 0, response.output_tokens or 0
+        answer = " ".join(str(response.data.get("answer") or "").split()) or None
+        if answer and not contains_quote(normalize_text(chunk.chunk_text),
+                                         normalize_text(answer)):
+            answer = None
+        return question, answer, response.input_tokens or 0, response.output_tokens or 0
+
+    def _try_question_for(self, chunk: DataChunk, file_name: str,
+                          instructions: Optional[str]):
+        """``_question_for``, or the LLMError when this chunk's reply was
+        unusable (a reasoning model that thought until max_tokens, say)."""
+        try:
+            return self._question_for(chunk, file_name, instructions)
+        except LLMError as e:
+            self.logger.warning(f"No question for chunk {chunk.chunk_id}: {e}")
+            return e
 
     def generate_questions_sync(self, project_id: int, count: int = 20,
                                 document_ids: Optional[List[int]] = None,
@@ -250,7 +280,7 @@ class EvaluationController(BaseController):
                             "questions were written.")
 
         questions: List[dict] = []
-        skipped = input_tokens = output_tokens = 0
+        skipped = failed = input_tokens = output_tokens = 0
         position, limit = 0, min(len(order), count * MAX_TRIES_PER_QUESTION)
         files: Dict[int, str] = {}
         with ThreadPoolExecutor(max_workers=self._concurrency(),
@@ -263,18 +293,32 @@ class EvaluationController(BaseController):
                 files.update({d.document_id: d.file_name
                               for d in self.document_model.get_documents(sorted(missing))})
                 replies = list(executor.map(
-                    lambda c: self._question_for(c, files.get(c.document_id, ""), instructions),
+                    lambda c: self._try_question_for(c, files.get(c.document_id, ""),
+                                                     instructions),
                     chunks))
-                for chunk, (question, used_in, used_out) in zip(chunks, replies):
+                errors = [r for r in replies if isinstance(r, LLMError)]
+                if errors and len(errors) == len(replies) and not (questions or skipped
+                                                                   or failed):
+                    raise errors[0]  # nothing works: misconfigured or unreachable
+                for chunk, reply in zip(chunks, replies):
+                    if isinstance(reply, LLMError):
+                        failed += 1
+                        continue
+                    question, answer, used_in, used_out = reply
                     input_tokens += used_in
                     output_tokens += used_out
                     if not question:
                         skipped += 1
                         continue
                     questions.append(self._question(len(questions) + 1, question, chunk,
-                                                    files.get(chunk.document_id, "")))
+                                                    files.get(chunk.document_id, ""), answer))
         if len(questions) < count and skipped:
             warnings.append(f"The LLM found nothing to ask about in {skipped} chunk(s).")
+        if failed:
+            warnings.append(f"The LLM failed on {failed} chunk(s), so "
+                            + ("other chunks were used instead" if len(questions) == count
+                               else "fewer questions were written")
+                            + "; see the server logs.")
         return {
             "project_id": project_id,
             "questions": questions,
@@ -288,7 +332,8 @@ class EvaluationController(BaseController):
         }
 
     @staticmethod
-    def _question(number: int, question: str, chunk: DataChunk, file_name: str) -> dict:
+    def _question(number: int, question: str, chunk: DataChunk, file_name: str,
+                  answer: Optional[str] = None) -> dict:
         span = _span(chunk.chunk_metadata)
         relevant = {"document_id": chunk.document_id, "char_start": span[0],
                     "char_end": span[1]} if span else {"chunk_id": chunk.chunk_id}
@@ -302,7 +347,7 @@ class EvaluationController(BaseController):
             "source": {"chunk_id": chunk.chunk_id, "document_id": chunk.document_id,
                        "chunk_index": chunk.chunk_index, "file_name": file_name,
                        "citation": format_citation(file_name, chunk.chunk_metadata),
-                       "excerpt": excerpt},
+                       "excerpt": excerpt, "answer": answer},
         }
 
     # ------------------------- evaluation -------------------------
