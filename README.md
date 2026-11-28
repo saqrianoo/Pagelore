@@ -343,6 +343,12 @@ These work out of the box:
 - **Mail:** .eml and .mbox.
 - **Archives:** ZIP and TAR. Each file inside becomes its own document.
 
+PDF running headers, footers and page numbers are removed before chunking,
+so they do not end up inside chunks. These are lines repeated at the top or
+bottom of at least 30% of the pages. The document's
+`document_metadata.headers_footers_removed` shows what was removed. Set
+`PDF_REMOVE_HEADERS_FOOTERS=false` to keep them.
+
 These need something extra:
 
 | Type | Needs |
@@ -733,7 +739,7 @@ them. These are the main groups:
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_QUERY_PREFIX` / `EMBEDDING_DOCUMENT_PREFIX` |
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
 | Metadata DB | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, `POSTGRES_MAIN_DATABASE` |
-| Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `FILE_KEEP_ORIGINALS` |
+| Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `FILE_KEEP_ORIGINALS`, `PDF_REMOVE_HEADERS_FOOTERS` |
 | Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `PARENT_CHUNK_SIZE` |
 | Web pages | `URL_MAX_PAGES`, `URL_CRAWL_DELAY_MS`, `URL_FETCH_TIMEOUT_SECONDS`, `URL_ALLOW_PRIVATE_NETWORKS`, `URL_USER_AGENT` |
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |

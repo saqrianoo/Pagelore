@@ -147,6 +147,10 @@ class Settings(BaseSettings):
     # tesseract language codes joined by '+', e.g. "eng+ara".
     OCR_LANGUAGES: str = "eng"
 
+    # Remove PDF running headers and footers (lines repeated at the top or
+    # bottom of the pages, page numbers) so they do not end up in chunks.
+    PDF_REMOVE_HEADERS_FOOTERS: bool = True
+
     # Audio / video transcription.
     # LOCAL: faster-whisper (uv sync --extra audio); OPENAI: any
     # OpenAI-compatible /audio/transcriptions endpoint.

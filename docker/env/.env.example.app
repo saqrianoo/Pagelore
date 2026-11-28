@@ -56,6 +56,8 @@ TEXT_SEARCH_LANGUAGE="english"
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;
 # legacy .doc/.xls/.ppt need LibreOffice (see docker/pagelore/Dockerfile).
 OCR_LANGUAGES="eng"
+# Remove PDF running headers / footers and page numbers before chunking.
+PDF_REMOVE_HEADERS_FOOTERS=true
 
 # Web pages (POST .../documents/url); see src/.env.example.
 URL_MAX_PAGES=500

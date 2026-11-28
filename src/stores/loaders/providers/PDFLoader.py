@@ -2,19 +2,23 @@ import importlib.util
 
 from ..LoaderEnums import ContentTypeEnums, LoaderEnums, PageUnitEnums
 from ..LoaderInterface import LoaderError, LoaderInterface, Section, clean_text
+from ..page_furniture import remove_headers_footers
 from .ocr import ocr_available, ocr_image
 
 
 class PDFLoader(LoaderInterface):
     """One section per page with pypdf. Pages without a text layer (scans)
-    are OCR'd when the ``ocr`` extra and Tesseract are installed."""
+    are OCR'd when the ``ocr`` extra and Tesseract are installed. Running
+    headers and footers (lines repeated at the top or bottom of the pages,
+    page numbers) are removed unless PDF_REMOVE_HEADERS_FOOTERS is off."""
 
     LOADER = LoaderEnums.PDF
     EXTENSIONS = ("pdf",)
     CONTENT_TYPE = ContentTypeEnums.TEXT
     PAGE_UNIT = PageUnitEnums.PAGE
     REQUIRES = ("pypdf",)
-    DESCRIPTION = "PDF, one section per page (OCR for scanned pages with the ocr extra)"
+    DESCRIPTION = ("PDF, one section per page, without running headers and footers "
+                   "(OCR for scanned pages with the ocr extra)")
 
     # A page with less text than this is treated as scanned.
     OCR_MIN_CHARS = 20
@@ -53,6 +57,11 @@ class PDFLoader(LoaderInterface):
                     " It may be a scanned PDF: install the ocr extra and Tesseract to read it.")
             raise LoaderError("The PDF has no extractable text." + hint)
 
+        furniture = None
+        if self._setting("PDF_REMOVE_HEADERS_FOOTERS", True):
+            sections, removed = remove_headers_footers(sections)
+            furniture = removed.to_metadata()
+
         info = reader.metadata or {}
         return self._document(
             sections,
@@ -61,6 +70,7 @@ class PDFLoader(LoaderInterface):
             page_count=page_count,
             ocr_pages=ocr_pages,
             pages_without_text=scanned_pages,
+            headers_footers_removed=furniture,
         )
 
     def _page_text(self, file_path, file_name, page, number, use_ocr, ocr_pdf,
