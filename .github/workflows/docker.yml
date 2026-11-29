@@ -12,9 +12,19 @@ name: Docker image
 # the slim variant. Pull requests build and test the images without pushing.
 
 on:
+  # Pushes to main publish edge only when something in the image changed;
+  # GitHub doesn't apply path filters to tags, so every release publishes.
   push:
     branches: [main]
     tags: ["v*.*.*"]
+    paths:
+      - "src/**"
+      - "docker/pagelore/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+      - ".github/scripts/docker-smoke-test.sh"
   pull_request:
     paths:
       - "src/**"

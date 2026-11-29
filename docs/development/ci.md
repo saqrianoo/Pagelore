@@ -43,8 +43,8 @@ Registry as `ghcr.io/saqrianoo/pagelore`
 | Event | What happens |
 |---|---|
 | Pull request that changes `src/`, the Dockerfile, `pyproject.toml`, `uv.lock` or the workflow | Build and smoke test, no push |
-| Push to `main` | Publish `edge` and `sha-<commit>` |
-| Tag `v1.2.3` | Publish `1.2.3`, `1.2`, `latest` and `sha-<commit>` |
+| Push to `main` that changes the same files | Publish `edge` and `sha-<commit>` |
+| Tag `v1.2.3` (always, whatever changed) | Publish `1.2.3`, `1.2`, `latest` and `sha-<commit>` |
 | Run by hand | Publish `sha-<commit>` (and `edge` on `main`) |
 
 ```mermaid
