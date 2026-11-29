@@ -147,7 +147,7 @@ curl -X POST localhost:8000/api/v1/projects/1/sync -H 'Content-Type: application
 |---|---|---|
 | `document_ids` | all web and S3 documents | Only these documents |
 | `delete_missing` | `false` | Delete documents whose page or object is gone |
-| `background` | `false` | Return at once and sync afterwards |
+| `background` | `false` | Return at once with a `job_id`, and sync as a [background job](jobs.md) |
 
 - **Unchanged** pages and objects (by `ETag`, `Last-Modified` or content
   hash) are left alone.

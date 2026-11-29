@@ -12,11 +12,11 @@ Pagelore/
 ├── src/
 │   ├── main.py                 # FastAPI app; shared clients created at startup
 │   ├── routes/                 # HTTP layer: endpoints, schemas, error mapping
-│   ├── controllers/            # Use cases: ingest, process, retrieve, evaluate, ...
+│   ├── controllers/            # Use cases: ingest, process, retrieve, evaluate, jobs, ...
 │   ├── models/
 │   │   ├── db_schemes/pagelore # SQLAlchemy tables and Alembic migrations
 │   │   ├── metadata_filter.py  # Metadata validation and the filter language
-│   │   └── *Model.py           # Data access for projects, documents, chunks, API keys
+│   │   └── *Model.py           # Data access for projects, documents, chunks, API keys, jobs
 │   ├── stores/
 │   │   ├── loaders/            # Text extraction, one loader per format (or Docling)
 │   │   ├── chunking/           # The chunking strategies
@@ -59,7 +59,8 @@ Each layer only talks to the layer below it:
   status codes. They hold no logic.
 - **Controllers** hold the use cases. The code is synchronous, and the
   async endpoints run it with `run_in_threadpool`, so a slow provider never
-  blocks the event loop.
+  blocks the event loop. Background jobs run the same controllers in the
+  job worker's threads (`JobWorker`, `JobController`).
 - **Models** are the Postgres tables (SQLAlchemy) and their data access.
 - **Stores** wrap the external systems behind **one interface per kind**.
 

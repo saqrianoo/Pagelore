@@ -95,8 +95,17 @@ rest:
 Sync adds `missing` (the page or object is gone) and `deleted` (gone, and
 deleted with `delete_missing`).
 
-Large imports can run in the background: send `background=true`, which
-returns at once, then poll the documents' `status`.
+Large imports can run in the background. Send `background=true` and the
+response comes back at once with a `job_id`. Poll the job until its
+`status` is `succeeded`; its `result` then lists each file:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/documents \
+     -F files=@handbook.pdf -F background=true      # → "job_id": 1
+curl localhost:8000/api/v1/projects/1/jobs/1        # → "status": "running", "progress": {...}
+```
+
+A restart does not lose the job; see [Background jobs](../ingestion/jobs.md).
 
 ## 3. Search
 

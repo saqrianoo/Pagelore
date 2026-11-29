@@ -1,18 +1,25 @@
 from typing import Optional
 
 from fastapi import Request
+from starlette.datastructures import State
 
 from controllers import (AuthController, DataController, EmbeddingController, EvaluationController,
-                         IngestController, LLMController, ProcessController, ProjectController,
-                         RerankController, RetrievalController, VectorDBController)
-from models import ApiKeyModel, ChunkModel, CollectionModel, DocumentModel, ProjectModel
+                         IngestController, JobController, LLMController, ProcessController,
+                         ProjectController, RerankController, RetrievalController,
+                         VectorDBController)
+from models import ApiKeyModel, ChunkModel, CollectionModel, DocumentModel, JobModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.llm.LLMInterface import LLMInterface
 from stores.rerankers.RerankerInterface import RerankerInterface
 from stores.vectordb.VectorDBInterface import VectorDBInterface
 
+# Controllers are built from the shared clients the app lifespan keeps in
+# ``app.state``: by routes (``Depends(get_..._controller)``) and by the
+# background job worker, which has no request (``build_..._controller(state)``).
+# They hold no state of their own, so they are cheap to create per request.
 
-# The shared clients created once in the app lifespan.
+
+# ------------------------- the shared clients -------------------------
 
 def get_vectordb_client(request: Request) -> VectorDBInterface:
     return request.app.state.vectordb_client
@@ -37,15 +44,53 @@ def get_db_client(request: Request):
     return request.app.state.db_client
 
 
-# Controllers, for routes: ``controller: VectorDBController = Depends(get_vectordb_controller)``.
-# They hold no state of their own, so they are cheap to create per request.
+# ------------------------- builders (from app.state) -------------------------
+
+def build_vectordb_controller(state: State) -> VectorDBController:
+    return VectorDBController(
+        vectordb_client=state.vectordb_client,
+        embedding_client=state.embedding_client,
+        collection_model=CollectionModel.create_instance(db_client=state.db_client),
+    )
+
+
+def build_process_controller(state: State) -> ProcessController:
+    db_client = state.db_client
+    document_model = DocumentModel.create_instance(db_client=db_client)
+    return ProcessController(
+        project_model=ProjectModel.create_instance(db_client=db_client),
+        document_model=document_model,
+        chunk_model=ChunkModel.create_instance(db_client=db_client),
+        vectordb_controller=build_vectordb_controller(state),
+        data_controller=DataController(document_model=document_model),
+        llm_client=getattr(state, "llm_client", None),
+    )
+
+
+def build_ingest_controller(state: State) -> IngestController:
+    """Tests set ``app.state.web_transport`` (an httpx transport) and
+    ``app.state.s3_client`` (a fake S3 client); otherwise both are made
+    from the settings when needed."""
+    return IngestController(
+        process_controller=build_process_controller(state),
+        web_transport=getattr(state, "web_transport", None),
+        s3_client=getattr(state, "s3_client", None),
+    )
+
+
+def build_job_controller(state: State) -> JobController:
+    """With this process's worker (``app.state.job_worker``), a queued job
+    starts at once instead of at its next look at the queue."""
+    worker = getattr(state, "job_worker", None)
+    return JobController(job_model=JobModel.create_instance(db_client=state.db_client),
+                         ingest_controller=build_ingest_controller(state),
+                         wake=worker.wake if worker is not None else None)
+
+
+# ------------------------- controllers, for routes -------------------------
 
 def get_vectordb_controller(request: Request) -> VectorDBController:
-    return VectorDBController(
-        vectordb_client=get_vectordb_client(request),
-        embedding_client=get_embedding_client(request),
-        collection_model=CollectionModel.create_instance(db_client=get_db_client(request)),
-    )
+    return build_vectordb_controller(request.app.state)
 
 
 def get_embedding_controller(request: Request) -> EmbeddingController:
@@ -74,16 +119,7 @@ def get_data_controller(request: Request) -> DataController:
 
 
 def get_process_controller(request: Request) -> ProcessController:
-    db_client = get_db_client(request)
-    document_model = DocumentModel.create_instance(db_client=db_client)
-    return ProcessController(
-        project_model=ProjectModel.create_instance(db_client=db_client),
-        document_model=document_model,
-        chunk_model=ChunkModel.create_instance(db_client=db_client),
-        vectordb_controller=get_vectordb_controller(request),
-        data_controller=DataController(document_model=document_model),
-        llm_client=get_llm_client(request),
-    )
+    return build_process_controller(request.app.state)
 
 
 def get_retrieval_controller(request: Request) -> RetrievalController:
@@ -100,14 +136,11 @@ def get_evaluation_controller(request: Request) -> EvaluationController:
 
 
 def get_ingest_controller(request: Request) -> IngestController:
-    """Tests set ``app.state.web_transport`` (an httpx transport) and
-    ``app.state.s3_client`` (a fake S3 client); otherwise both are made
-    from the settings when needed."""
-    return IngestController(
-        process_controller=get_process_controller(request),
-        web_transport=getattr(request.app.state, "web_transport", None),
-        s3_client=getattr(request.app.state, "s3_client", None),
-    )
+    return build_ingest_controller(request.app.state)
+
+
+def get_job_controller(request: Request) -> JobController:
+    return build_job_controller(request.app.state)
 
 
 def get_auth_controller(request: Request) -> AuthController:

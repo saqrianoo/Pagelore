@@ -180,6 +180,18 @@ requests.
 | `S3_BUCKETS` | empty | Comma-separated buckets requests may read. Empty: any the credentials can |
 | `S3_MAX_OBJECTS` | `1000` | Most objects one request imports (a request's `max_objects` can ask for fewer) |
 
+## Background jobs
+
+See [Background jobs](../ingestion/jobs.md).
+
+| Setting | Default | |
+|---|---|---|
+| `JOB_WORKERS` | `2` | Worker threads in the API process. `0`: this process only queues jobs |
+| `JOB_POLL_SECONDS` | `2` | How often an idle worker checks the queue |
+| `JOB_STALE_SECONDS` | `120` | A running job with no heartbeat for this long is taken as dead and queued again |
+| `JOB_MAX_ATTEMPTS` | `3` | Runs before an interrupted job is failed instead of queued again |
+| `JOB_RETENTION_DAYS` | `14` | Finished jobs are deleted after this many days |
+
 ## Retrieval
 
 | Setting | Default | |

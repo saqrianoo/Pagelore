@@ -5,3 +5,4 @@ from .document import Document
 from .data_chunk import DataChunk
 from .parent_chunk import ParentChunk
 from .api_key import ApiKey
+from .job import Job

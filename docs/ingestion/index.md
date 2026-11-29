@@ -37,7 +37,7 @@ See [Text, web pages and S3](sources.md).
 | `on_conflict` | `new_version` | What to do when the `external_id` already exists: `new_version`, `skip`, `keep_both` |
 | `chunking` | project / server defaults | Any [chunking option](chunking.md#all-options), for this request only |
 | `process` | `true` | `false` stores the document without extracting or indexing it (`created`) |
-| `background` | `false` | Return at once and do the work afterwards; poll the documents' `status` |
+| `background` | `false` | Return at once with a `job_id`, and do the work as a [background job](jobs.md) |
 
 Uploads take these as **form fields** (`-F chunk_size=500`,
 `-F metadata='{"team": "hr"}'`), plus `external_id` for a single file. The
@@ -107,7 +107,7 @@ curl -X POST localhost:8000/api/v1/projects/1/documents/7/process \
 ```
 
 `force: true` also takes a document stuck in `processing`, and
-`background: true` returns at once.
+`background: true` returns at once with a `job_id` ([Background jobs](jobs.md)).
 
 ## Trying options without storing anything
 

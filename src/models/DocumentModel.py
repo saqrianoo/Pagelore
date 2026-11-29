@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 
 from .BaseDataModel import BaseDataModel
+from .JobModel import current_job_id
 from .db_schemes import Document
 from .enums import DocumentSourceEnum, DocumentStatusEnum, OnConflictEnum
 from .metadata_filter import metadata_filter_condition, validate_metadata
@@ -404,7 +405,8 @@ class DocumentModel(BaseDataModel):
     def claim_for_processing(self, document_id: int,
                                    force: bool = False) -> Optional[Tuple[Document, str]]:
         """Mark a document ``processing`` unless it already is (``force``
-        takes it anyway, e.g. after a crash). Returns ``(document, previous
+        takes it anyway, e.g. after a crash), recording the background job
+        that took it (``current_job_id``). Returns ``(document, previous
         status)``, or None if it is busy or gone."""
         with self.db_client() as session:
             with session.begin():
@@ -415,6 +417,8 @@ class DocumentModel(BaseDataModel):
                 if previous == DocumentStatusEnum.PROCESSING.value and not force:
                     return None
                 document.status = DocumentStatusEnum.PROCESSING.value
+                # The background job doing it (None: a request).
+                document.job_id = current_job_id.get()
             session.refresh(document)
         return document, previous
 

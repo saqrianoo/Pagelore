@@ -3,18 +3,20 @@ re-syncing web and S3 documents with their source."""
 import shutil
 import tempfile
 from collections import Counter
-from typing import Annotated, Any, Dict, List, Optional
+from dataclasses import asdict
+from typing import Annotated, Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Path
+from fastapi import APIRouter, Depends, Path
 from starlette.concurrency import run_in_threadpool
 
-from controllers import IngestController, IngestReport, ReceivedFile
+from controllers import IngestController, IngestReport, JobController, ReceivedFile
 from controllers.IngestController import TextItem
 from models.db_schemes import Project
+from models.enums import JobKindEnum
 from models.metadata_filter import validate_metadata
 from stores.sources.web import CrawlOptions
 from .auth import Authorize
-from .dependencies import get_ingest_controller
+from .dependencies import get_ingest_controller, get_job_controller
 from .errors import ingestion_http_errors
 from .schemas.data import UploadResponse
 from .schemas.ingest import S3IngestRequest, SyncRequest, TextIngestRequest, UrlIngestRequest
@@ -26,6 +28,7 @@ ingest_router = APIRouter(
 )
 
 Ingest = Annotated[IngestController, Depends(get_ingest_controller)]
+Jobs = Annotated[JobController, Depends(get_job_controller)]
 ProjectId = Annotated[int, Path(ge=1)]
 
 INGEST_RESPONSES = {
@@ -50,34 +53,48 @@ def merge_metadata(*parts: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]
 
 
 def _response(project_id: int, results: List[ReceivedFile], processing: str,
-              report: Optional[IngestReport] = None) -> dict:
+              report: Optional[IngestReport] = None, job_id: Optional[int] = None) -> dict:
     return {
         "project_id": project_id,
         "results": [item.to_dict() for item in results],
         "counts": dict(Counter(item.status for item in results)),
         "processing": processing,
+        "job_id": job_id,
         "stats": report.stats if report else {},
         "warnings": report.warnings if report else [],
     }
 
 
+def make_work_dir(jobs: JobController, background: bool, prefix: str) -> str:
+    """Where received files wait: a staging folder a background job reads
+    (under assets/jobs, so it survives a restart), else a temporary one."""
+    if background:
+        return jobs.new_staging_dir(prefix)
+    return tempfile.mkdtemp(prefix=f"pagelore-{prefix}-")
+
+
 async def finish_ingest(ingest: IngestController, project: Project,
                         received: List[ReceivedFile], process: bool, background: bool,
                         chunking: Optional[dict], work_dir: str,
-                        background_tasks: BackgroundTasks) -> str:
-    """Process what was received (inline, or as a background task that
-    deletes ``work_dir`` afterwards); returns the processing mode. Deletes
-    ``work_dir`` itself unless a background task will."""
+                        jobs: Optional[JobController] = None,
+                        kind: JobKindEnum = JobKindEnum.UPLOAD) -> Tuple[str, Optional[int]]:
+    """Process what was received, inline or as a background job (which
+    deletes ``work_dir`` when it ends); returns the processing mode and the
+    job's id. Deletes ``work_dir`` itself unless a job will."""
     to_process = ingest.select_for_processing(received) if process else []
     if to_process and background:
-        background_tasks.add_task(ingest.process_and_clean, project, received, chunking,
-                                  work_dir)
-        return "background"
+        try:
+            job = await run_in_threadpool(jobs.enqueue_received, project.project_id, kind,
+                                          to_process, chunking, work_dir)
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        return "background", job.job_id
     try:
         if to_process:
             await run_in_threadpool(ingest.process_received, project, received, chunking)
-            return "inline"
-        return "none"
+            return "inline", None
+        return "none", None
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -93,8 +110,8 @@ async def _start(ingest: IngestController, project_id: int, chunking) -> tuple:
 
 @ingest_router.post("/{project_id}/documents/text", response_model=UploadResponse,
                     responses=INGEST_RESPONSES)
-async def ingest_text(project_id: ProjectId, request: TextIngestRequest,
-                      background_tasks: BackgroundTasks, ingest: Ingest):
+async def ingest_text(project_id: ProjectId, request: TextIngestRequest, ingest: Ingest,
+                      jobs: Jobs):
     """Text, Markdown, HTML or JSON sent in the request: each item becomes a
     document. Sending an item again with the same ``external_id`` (or
     ``file_name``) and other content makes a new version of it."""
@@ -108,22 +125,23 @@ async def ingest_text(project_id: ProjectId, request: TextIngestRequest,
                 format="json" if is_json else item.format,
                 file_name=item.file_name, external_id=item.external_id,
                 metadata=merge_metadata(request.metadata, item.metadata)))
-        work_dir = tempfile.mkdtemp(prefix="pagelore-text-")
+        work_dir = make_work_dir(jobs, request.background, "text")
         try:
             received = await run_in_threadpool(ingest.ingest_text, project_id, items, work_dir,
                                                request.on_conflict)
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
-        mode = await finish_ingest(ingest, project, received, request.process,
-                                   request.background, options, work_dir, background_tasks)
-    return _response(project_id, received, mode)
+        mode, job_id = await finish_ingest(ingest, project, received, request.process,
+                                           request.background, options, work_dir, jobs,
+                                           JobKindEnum.TEXT)
+    return _response(project_id, received, mode, job_id=job_id)
 
 
 @ingest_router.post("/{project_id}/documents/url", response_model=UploadResponse,
                     responses=INGEST_RESPONSES)
-async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest,
-                      background_tasks: BackgroundTasks, ingest: Ingest):
+async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest, ingest: Ingest,
+                      jobs: Jobs):
     """Fetch web pages or files (any supported type), each becoming a
     document keyed by its URL. With ``max_depth`` the links of HTML pages
     are followed (same site by default), and with ``use_sitemaps`` (or a
@@ -135,8 +153,9 @@ async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest,
     robots.txt is obeyed (unless ``respect_robots_txt`` is false), and
     requests are spaced by URL_CRAWL_DELAY_MS.
 
-    ``background`` returns at once: the import is logged and its documents
-    appear in the project as they are stored."""
+    ``background`` returns at once with a ``job_id`` to poll (GET
+    .../jobs/{job_id}); the documents appear in the project as they are
+    stored."""
     settings = ingest.settings
     warnings: List[str] = []
     limit = settings.URL_MAX_PAGES
@@ -151,31 +170,30 @@ async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest,
     with ingestion_http_errors("URL ingest"):
         project, options = await _start(ingest, project_id, request.chunking)
         seeds = ingest.check_urls(request.urls)  # refuse bad URLs before fetching
-        work_dir = tempfile.mkdtemp(prefix="pagelore-url-")
-
-        def job() -> IngestReport:
-            return ingest.ingest_urls(project_id, seeds, crawl, work_dir, request.metadata,
-                                      request.on_conflict)
-
         if request.background:
-            background_tasks.add_task(ingest.run_in_background, "URL import", project, job,
-                                      request.process, options, work_dir)
-            return {**_response(project_id, [], "background"), "warnings": warnings}
+            job = await run_in_threadpool(jobs.enqueue, project_id, JobKindEnum.URL, {
+                "urls": seeds, "crawl": asdict(crawl), "metadata": request.metadata,
+                "on_conflict": request.on_conflict, "process": request.process,
+                "chunking": options, "warnings": warnings})
+            return {**_response(project_id, [], "background", job_id=job.job_id),
+                    "warnings": warnings}
+        work_dir = tempfile.mkdtemp(prefix="pagelore-url-")
         try:
-            report = await run_in_threadpool(job)
+            report = await run_in_threadpool(ingest.ingest_urls, project_id, seeds, crawl,
+                                             work_dir, request.metadata, request.on_conflict)
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
         report.warnings = warnings + report.warnings
-        mode = await finish_ingest(ingest, project, report.results, request.process, False,
-                                   options, work_dir, background_tasks)
+        mode, _ = await finish_ingest(ingest, project, report.results, request.process, False,
+                                      options, work_dir)
     return _response(project_id, report.results, mode, report)
 
 
 @ingest_router.post("/{project_id}/documents/s3", response_model=UploadResponse,
                     responses=INGEST_RESPONSES)
-async def ingest_s3(project_id: ProjectId, request: S3IngestRequest,
-                    background_tasks: BackgroundTasks, ingest: Ingest):
+async def ingest_s3(project_id: ProjectId, request: S3IngestRequest, ingest: Ingest,
+                    jobs: Jobs):
     """Import S3 objects (or from S3-compatible storage) under ``prefix``, or
     exactly ``keys``; each becomes a document keyed ``s3://bucket/key``.
     Objects whose ETag did not change since they were imported are not
@@ -185,32 +203,34 @@ async def ingest_s3(project_id: ProjectId, request: S3IngestRequest,
         project, options = await _start(ingest, project_id, request.chunking)
         reader = await run_in_threadpool(ingest.s3_reader)
         reader.check_bucket(request.bucket)
-        work_dir = tempfile.mkdtemp(prefix="pagelore-s3-")
-
-        def job() -> IngestReport:
-            return ingest.ingest_s3(project_id, request.bucket, work_dir, request.prefix,
-                                    request.keys, request.include, request.exclude,
-                                    request.max_objects, request.metadata, request.on_conflict,
-                                    reader=reader)
-
         if request.background:
-            background_tasks.add_task(ingest.run_in_background, "S3 import", project, job,
-                                      request.process, options, work_dir)
-            return _response(project_id, [], "background")
+            job = await run_in_threadpool(jobs.enqueue, project_id, JobKindEnum.S3, {
+                "bucket": request.bucket, "prefix": request.prefix,
+                "keys": list(request.keys) if request.keys is not None else None,
+                "include": list(request.include), "exclude": list(request.exclude),
+                "max_objects": request.max_objects, "metadata": request.metadata,
+                "on_conflict": request.on_conflict, "process": request.process,
+                "chunking": options})
+            return _response(project_id, [], "background", job_id=job.job_id)
+        work_dir = tempfile.mkdtemp(prefix="pagelore-s3-")
         try:
-            report = await run_in_threadpool(job)
+            report = await run_in_threadpool(
+                lambda: ingest.ingest_s3(project_id, request.bucket, work_dir, request.prefix,
+                                         request.keys, request.include, request.exclude,
+                                         request.max_objects, request.metadata,
+                                         request.on_conflict, reader=reader))
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
-        mode = await finish_ingest(ingest, project, report.results, request.process, False,
-                                   options, work_dir, background_tasks)
+        mode, _ = await finish_ingest(ingest, project, report.results, request.process, False,
+                                      options, work_dir)
     return _response(project_id, report.results, mode, report)
 
 
 @ingest_router.post("/{project_id}/sync", response_model=UploadResponse,
                     responses=INGEST_RESPONSES)
-async def sync_project(project_id: ProjectId, request: SyncRequest,
-                       background_tasks: BackgroundTasks, ingest: Ingest):
+async def sync_project(project_id: ProjectId, request: SyncRequest, ingest: Ingest,
+                       jobs: Jobs):
     """Re-read the project's web and S3 documents (or ``document_ids``):
     unchanged ones stay (``unchanged``); changed ones get a new version,
     indexed with the chunking options of the version it replaces, which is
@@ -219,20 +239,19 @@ async def sync_project(project_id: ProjectId, request: SyncRequest,
     discovered: import the URL / prefix again for that."""
     with ingestion_http_errors("Sync"):
         project = await run_in_threadpool(ingest.processor.get_project, project_id)
-        work_dir = tempfile.mkdtemp(prefix="pagelore-sync-")
-
-        def job() -> IngestReport:
-            return ingest.sync(project, work_dir, request.document_ids, request.delete_missing)
-
         if request.background:
-            background_tasks.add_task(ingest.run_in_background, "Sync", project, job, True,
-                                      None, work_dir)
-            return _response(project_id, [], "background")
+            job = await run_in_threadpool(jobs.enqueue, project_id, JobKindEnum.SYNC, {
+                "document_ids": list(request.document_ids)
+                if request.document_ids is not None else None,
+                "delete_missing": request.delete_missing})
+            return _response(project_id, [], "background", job_id=job.job_id)
+        work_dir = tempfile.mkdtemp(prefix="pagelore-sync-")
         try:
-            report = await run_in_threadpool(job)
+            report = await run_in_threadpool(ingest.sync, project, work_dir,
+                                             request.document_ids, request.delete_missing)
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
-        mode = await finish_ingest(ingest, project, report.results, True, False, None,
-                                   work_dir, background_tasks)
+        mode, _ = await finish_ingest(ingest, project, report.results, True, False, None,
+                                      work_dir)
     return _response(project_id, report.results, mode, report)

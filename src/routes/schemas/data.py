@@ -159,6 +159,8 @@ class DocumentResponse(BaseModel):
                           "s3:// URI.")
     version: int = 1
     chunk_count: int
+    job_id: Optional[int] = Field(None, description="The background job that last processed "
+                                                    "it (null: processed by a request).")
     chunking: Optional[Dict[str, Any]] = Field(None, description="The options used, with "
                                                                  "resolved_strategy.")
     stale: Optional[bool] = Field(
@@ -205,6 +207,9 @@ class UploadResponse(BaseModel):
                                                     "background).")
     counts: Dict[str, int]
     processing: Literal["inline", "background", "none"]
+    job_id: Optional[int] = Field(None, description="The background job doing the work "
+                                                    "(processing=background): poll GET "
+                                                    "/projects/{id}/jobs/{job_id}.")
     stats: Dict[str, int] = Field(default_factory=dict,
                                   description="Web crawl / S3 listing / sync counters.")
     warnings: List[str] = Field(default_factory=list)
@@ -385,6 +390,9 @@ class ReindexResponse(BaseModel):
         description="created: it was missing from the vector DB; recreated: it belonged to "
                     "another embedding model, and its old vectors were dropped.")
     processing: Literal["inline", "background", "none"]
+    job_id: Optional[int] = Field(None, description="The background job doing the work "
+                                                    "(processing=background): poll GET "
+                                                    "/projects/{id}/jobs/{job_id}.")
     targets: int = Field(description="Documents re-processed (or queued).")
     counts: Dict[str, int] = Field(description="Resulting document statuses (inline only).")
     results: List[ReindexResult]

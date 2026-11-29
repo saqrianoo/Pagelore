@@ -79,6 +79,9 @@ def test_vector_db_backend_change(api, migrate, monkeypatch):
         result = api.reindex(pid, background=True)
         assert (result["processing"], result["collection"], result["targets"]) == \
             ("background", "created", 3)
+        assert api.index(pid)["needs_reindex"]  # queued, not run yet
+        job = api.run_job(pid, result["job_id"])
+        assert job["status"] == "succeeded" and job["result"]["counts"] == {"indexed": 3}, job
         assert not api.index(pid)["needs_reindex"]
         assert api.chunk_count(pid) == api.vector_count(collection)
 

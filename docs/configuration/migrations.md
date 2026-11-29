@@ -62,6 +62,7 @@ workingDir: /app/src/models/db_schemes/pagelore
 | `d4e8a17b5c63` | Parent chunks (small-to-big) |
 | `e5a2c94f1b37` | The LLM-written chunk context |
 | `f7c2b9d41a86` | API keys ([Authentication](authentication.md)) |
+| `a3d9e6c27f14` | Background jobs: the `jobs` table, and the job that processed each document ([Background jobs](../ingestion/jobs.md)) |
 
 ## Writing a migration
 

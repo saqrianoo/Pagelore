@@ -36,10 +36,13 @@ What Pagelore does not do, or does with caveats. Most have a workaround.
 
 ## Processing
 
-- **Background imports** (`"background": true`) only log their outcome.
-  Poll the project's documents to follow them.
-- **Background work runs in the API process.** It is not a job queue: a
-  restart interrupts it, and the documents stay in `processing`. Re-run
+- **Background jobs run in the API process** (`JOB_WORKERS` threads). They
+  survive restarts, but there is no separate worker service yet: to run
+  jobs elsewhere, start another API process with the same database and
+  `src/assets/` folder, and set `JOB_WORKERS=0` on the first
+  ([Background jobs](../ingestion/jobs.md)).
+- **Documents processed by a request** (not `background`) are not resumed:
+  if the server stops in the middle, they stay in `processing`. Re-run
   them with `reindex` and `force: true`.
 
 ## Retrieval

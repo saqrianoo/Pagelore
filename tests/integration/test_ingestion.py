@@ -117,12 +117,17 @@ def test_background_upload_with_form_options(api):
     pid = api.create_project("demo")["project_id"]
     upload = api.upload(pid, raw=[("extra.md", b"# A\n\nalpha text\n\n## B\n\nbeta text " * 20)],
                         strategy="markdown", chunk_size=200, chunk_overlap=0, background=True)
-    assert upload["processing"] == "background"
+    assert upload["processing"] == "background" and upload["job_id"]
     document_id = upload["results"][0]["document"]["document_id"]
-    # TestClient runs background tasks before returning the response.
     document = api.client.get(f"/api/v1/projects/{pid}/documents/{document_id}").json()
-    assert document["status"] == "indexed"
+    assert document["status"] == "pending"  # queued, not run yet
+    job = api.run_job(pid, upload["job_id"])
+    assert (job["kind"], job["status"]) == ("upload", "succeeded"), job
+    assert job["result"]["counts"] == {"indexed": 1}
+    document = api.client.get(f"/api/v1/projects/{pid}/documents/{document_id}").json()
+    assert document["status"] == "indexed" and document["job_id"] == upload["job_id"]
     assert document["chunking"]["strategy"] == "markdown"
+    assert not any(api.env.jobs_dir.iterdir())  # the staged file is gone
 
 
 def test_archive_safety_and_size_limits(api):

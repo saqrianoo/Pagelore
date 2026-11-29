@@ -296,7 +296,11 @@ def test_url_background_import(api, pid):
     response = post(api, f"/api/v1/projects/{pid}/documents/url", urls=[f"{SITE}/guide"],
                     background=True)
     assert response["processing"] == "background" and response["results"] == []
-    # TestClient runs background tasks before returning.
+    assert api.documents(pid, source="url")["documents"] == []  # queued, not run yet
+    job = api.run_job(pid, response["job_id"])
+    assert (job["kind"], job["status"]) == ("url", "succeeded"), job
+    assert job["result"]["counts"] == {"indexed": 1}
+    assert "stats" in job["result"] and job["result"]["warnings"] == []
     documents = api.documents(pid, source="url")["documents"]
     assert [(d["external_id"], d["status"]) for d in documents] == [(f"{SITE}/guide",
                                                                     "indexed")]

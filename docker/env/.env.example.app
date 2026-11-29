@@ -56,6 +56,20 @@ LLM_MODEL=
 LLM_API_KEY=
 LLM_URL=
 
+# ========================= Background jobs =========================
+# Requests with background=true become jobs in Postgres (the jobs table):
+# poll GET /api/v1/projects/{id}/jobs/{job_id}. A restart resumes them.
+# Worker threads in this process; 0 = it only queues jobs (another runs them).
+JOB_WORKERS=2
+# Seconds between looks at the queue when idle.
+JOB_POLL_SECONDS=2
+# A running job with no heartbeat for this long is taken as dead and queued
+# again (or failed after JOB_MAX_ATTEMPTS runs).
+JOB_STALE_SECONDS=120
+JOB_MAX_ATTEMPTS=3
+# Finished jobs are deleted after this many days.
+JOB_RETENTION_DAYS=14
+
 # ========================= Ingestion Config =========================
 # Defaults shown; see src/.env.example for every chunking option.
 FILE_MAX_SIZE_MB=100

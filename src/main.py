@@ -3,12 +3,13 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from utils.config import get_settings
 from utils.openapi import openapi_with_file_pickers
-from controllers import AuthController
-from models import ApiKeyModel, ProjectModel
+from controllers import AuthController, JobWorker
+from models import ApiKeyModel, JobModel, ProjectModel
 from contextlib import ExitStack, asynccontextmanager
 from routes import (auth_router, base_router, data_router, embeddings_router, evaluation_router,
-                    ingest_router, llm_router, projects_router, rerank_router,
+                    ingest_router, jobs_router, llm_router, projects_router, rerank_router,
                     retrieval_router, vectordb_router)
+from routes.dependencies import build_job_controller
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from stores.llm.LLMProviderFactory import LLMProviderFactory
 from stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
@@ -54,6 +55,13 @@ def check_authentication(settings, db_client):
                           project_model=ProjectModel.create_instance(db_client=db_client))
     way_in = auth.check_setup(settings.ADMIN_API_KEY)
     logger.info(f"Authentication is on: requests need an API key (admin access: {way_in}).")
+
+
+def make_job_worker(app: FastAPI, settings=None) -> JobWorker:
+    """The background job worker, running jobs with the app's clients."""
+    return JobWorker(job_model=JobModel.create_instance(db_client=app.state.db_client),
+                     make_controller=lambda: build_job_controller(app.state),
+                     settings=settings or get_settings())
 
 
 @asynccontextmanager
@@ -141,10 +149,23 @@ async def lifespan(app: FastAPI):
             app.state.llm_client = llm_client
             logger.info(f"LLM: {llm_client.provider_name} '{llm_client.model_name}'")
 
+        # Background jobs (JOB_WORKERS=0: this process only queues them).
+        # Stopped first at shutdown, while the clients are still connected.
+        app.state.job_worker = None
+        if settings.JOB_WORKERS > 0:
+            worker = make_job_worker(app, settings)
+            worker.start()
+            stack.callback(worker.stop)
+            app.state.job_worker = worker
+        else:
+            logger.info("Background jobs: JOB_WORKERS=0, so jobs queued here wait for another "
+                        "process to run them.")
+
         yield
-        # Shutdown: the ExitStack disconnects everything.
-    logger.info("Disconnected from the vector DB, embedding provider, reranker, LLM and "
-                "metadata DB")
+        # Shutdown: the ExitStack stops the job worker, then disconnects
+        # everything.
+    logger.info("Stopped the job worker; disconnected from the vector DB, embedding provider, "
+                "reranker, LLM and metadata DB")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -168,6 +189,7 @@ app.include_router(retrieval_router)
 app.include_router(rerank_router)
 app.include_router(llm_router)
 app.include_router(evaluation_router)
+app.include_router(jobs_router)
 
 # File pickers instead of text boxes for uploads on the /docs page.
 app.openapi = openapi_with_file_pickers(app)

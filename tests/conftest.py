@@ -34,12 +34,14 @@ os.environ["URL_ALLOW_PRIVATE_NETWORKS"] = "false"
 os.environ.pop("S3_BUCKETS", None)
 # Authentication is off unless a test turns it on (a developer's .env may set it).
 os.environ["AUTH_ENABLED"] = "false"
+# Tests run background jobs themselves (api.run_jobs), never in threads.
+os.environ["JOB_WORKERS"] = "0"
 os.environ.pop("ADMIN_API_KEY", None)
 
 from fakes import make_fake_reranker, make_hash_embedder, write_pdf  # noqa: E402
 
 TEST_DATABASE_ENV = "PAGELORE_TEST_DATABASE_URL"
-TABLES = "projects, documents, parent_chunks, chunks, collections, api_keys"
+TABLES = "projects, documents, parent_chunks, chunks, collections, api_keys, jobs"
 
 
 @pytest.fixture
@@ -143,11 +145,13 @@ def app_env(pg_engine, tmp_path, monkeypatch):
         connection.execute(text(f"TRUNCATE {TABLES} RESTART IDENTITY CASCADE"))
 
     files_dir = tmp_path / "files"
+    jobs_dir = tmp_path / "jobs"
     original_init = BaseController.__init__
 
     def init(self):
         original_init(self)
         self.files_dir = str(files_dir)
+        self.jobs_dir = str(jobs_dir)
 
     monkeypatch.setattr(BaseController, "__init__", init)
 
@@ -157,7 +161,7 @@ def app_env(pg_engine, tmp_path, monkeypatch):
     app = main.app
     saved = {key: getattr(app.state, key, None)
              for key in ("db_client", "vectordb_client", "embedding_client", "reranker_client",
-                         "rerank_by_default", "web_transport", "s3_client")}
+                         "rerank_by_default", "web_transport", "s3_client", "job_worker")}
     app.state.db_client = sessionmaker(pg_engine, expire_on_commit=False)
     app.state.vectordb_client = vectordb
     app.state.embedding_client = embedder
@@ -165,9 +169,11 @@ def app_env(pg_engine, tmp_path, monkeypatch):
     app.state.rerank_by_default = False
     app.state.web_transport = None  # tests that fetch pages set an httpx.MockTransport
     app.state.s3_client = None      # tests that read S3 set a FakeS3
+    app.state.job_worker = None     # tests run jobs with api.run_jobs()
 
     env = SimpleNamespace(app=app, client=TestClient(app), engine=pg_engine, vectordb=vectordb,
-                          embedder=embedder, files_dir=files_dir, tmp_path=tmp_path)
+                          embedder=embedder, files_dir=files_dir, jobs_dir=jobs_dir,
+                          tmp_path=tmp_path)
     try:
         yield env
     finally:

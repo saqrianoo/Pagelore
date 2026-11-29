@@ -7,13 +7,13 @@ temporary file with its sha256, registered (duplicate / version /
 ``on_conflict``) by ``DataController.register``, then processed. A new
 version replaces the older ones once it is indexed.
 
-Synchronous: routes call it from the threadpool or a background task.
+Synchronous: routes call it from the threadpool, background jobs from their
+worker threads.
 """
 import hashlib
 import json
 import logging
 import os
-import shutil
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -99,16 +99,27 @@ class IngestController(BaseController):
         return selected
 
     def process_received(self, project: Project, received: List[ReceivedFile],
-                               chunking: Optional[dict] = None) -> None:
+                               chunking: Optional[dict] = None,
+                               should_stop: Optional[Callable[[], bool]] = None,
+                               on_document: Optional[Callable[[Document], None]] = None
+                               ) -> bool:
         """Process the documents that need it, one after another, and set
-        each result's status to indexed / failed."""
+        each result's status to indexed / failed. Background jobs pass
+        ``should_stop`` (checked before each document: False stops early,
+        and the result is False) and ``on_document`` (called after each)."""
         to_process = self.select_for_processing(received)
         processed: Dict[int, Document] = {}
+        completed = True
         for item in to_process:
+            if should_stop is not None and should_stop():
+                completed = False
+                break
             options = item.chunking if item.chunking is not None else chunking
             document = self.processor.process_quietly(project, item.document, item.path,
                                                       options)
             processed[document.document_id] = document
+            if on_document is not None:
+                on_document(document)
         for item in received:
             document = processed.get(item.document.document_id) if item.document else None
             if document is None:
@@ -122,35 +133,7 @@ class IngestController(BaseController):
             else:
                 item.status = UploadStatus.FAILED
                 item.message = document.error
-
-    def process_and_clean(self, project: Project, received: List[ReceivedFile],
-                                chunking: Optional[dict], work_dir: str) -> None:
-        """For background tasks: process, then delete the temporary files."""
-        try:
-            self.process_received(project, received, chunking)
-        except Exception as error:
-            self.logger.exception(f"Background processing in project {project.project_id} "
-                                  f"failed: {error}")
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-
-    def run_in_background(self, label: str, project: Project,
-                                job: Callable[[], IngestReport], process: bool,
-                                chunking: Optional[dict], work_dir: str) -> None:
-        """A whole import (fetch, register, process) as a background task;
-        the outcome is logged (and visible in the project's documents)."""
-        try:
-            report = job()
-            if process:
-                self.process_received(project, report.results, chunking)
-            self.logger.info(f"{label} into project {project.project_id}: {report.counts()} "
-                             f"{report.stats or ''}")
-            for warning in report.warnings:
-                self.logger.warning(f"{label} into project {project.project_id}: {warning}")
-        except Exception as error:
-            self.logger.exception(f"{label} into project {project.project_id} failed: {error}")
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        return completed
 
     # ------------------------- shared steps -------------------------
 

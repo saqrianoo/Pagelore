@@ -1,7 +1,7 @@
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from starlette.concurrency import run_in_threadpool
 
@@ -588,12 +588,19 @@ class ProcessController(BaseController):
 
     def run_reindex(self, project: Project, documents: List[Document],
                           chunking: Optional[dict] = None, reload: bool = False,
-                          force: bool = False) -> List[Document]:
+                          force: bool = False,
+                          should_stop: Optional[Callable[[], bool]] = None,
+                          on_document: Optional[Callable[[Document], None]] = None
+                          ) -> List[Document]:
         """Process each document (failures are recorded on it), with
-        ``chunking`` or else the options it was last indexed with."""
+        ``chunking`` or else the options it was last indexed with. Background
+        jobs pass ``should_stop`` (checked before each document; the results
+        then stop short) and ``on_document`` (called after each)."""
         started = time.monotonic()
         results = []
         for document in documents:
+            if should_stop is not None and should_stop():
+                break
             options = chunking
             if options is None:
                 options = previous_chunking(document)
@@ -602,6 +609,8 @@ class ProcessController(BaseController):
                 except ChunkingError:
                     options = None  # options this version no longer accepts: the defaults
             results.append(self.process_quietly(project, document, None, options, reload, force))
+            if on_document is not None:
+                on_document(results[-1])
         indexed = sum(d.status == DocumentStatusEnum.INDEXED.value for d in results)
         self.logger.info(f"Re-indexed project {project.project_id}: {indexed}/{len(results)} "
                          f"documents in {time.monotonic() - started:.1f}s")

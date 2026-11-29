@@ -224,6 +224,7 @@ __marimo__/
 # Local vector DB data
 src/assets/database/
 src/assets/files/
+src/assets/jobs/
 
 # Docker env files: only the .env.example.* templates are tracked
 !docker/env/

@@ -111,6 +111,7 @@ nav:
       - Text, web pages and S3: ingestion/sources.md
       - Metadata and versions: ingestion/metadata.md
       - Changing the vector DB or model: ingestion/reindexing.md
+      - Background jobs: ingestion/jobs.md
   - Retrieval:
       - retrieval/index.md
       - Hybrid search: retrieval/hybrid.md
