@@ -1,0 +1,95 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The provider clients the unit tests drive with mocked requests. Nothing
+  # here calls a real API or downloads a model.
+  TEST_EXTRAS: >-
+    --extra openai --extra anthropic --extra bedrock --extra cohere
+    --extra ollama --extra mistral --extra gemini --extra voyage
+    --extra huggingface --extra fastembed --extra s3
+
+jobs:
+  unit:
+    name: Unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    # Python 3.15 runs as a preview: onnxruntime (the fastembed extra) has
+    # no wheels for it yet, so its tests are left out there.
+    continue-on-error: ${{ matrix.python == '3.15' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+
+      - name: Install
+        run: |
+          extras="$TEST_EXTRAS"
+          if [ "${{ matrix.python }}" = "3.15" ]; then
+            extras="${extras/--extra fastembed/}"
+          fi
+          uv sync --frozen $extras
+
+      - name: Run the unit tests
+        run: |
+          if [ "${{ matrix.python }}" = "3.15" ]; then
+            uv run --frozen pytest tests/unit -q -k "not fastembed"
+          else
+            uv run --frozen pytest tests/unit -q
+          fi
+
+  integration:
+    name: Integration tests (Postgres + embedded vector DBs)
+    runs-on: ubuntu-latest
+    services:
+      # The same image as docker/docker-compose.yml. A throwaway database:
+      # the tests truncate its tables, so its name must contain "test".
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg18
+        env:
+          POSTGRES_USER: pagelore
+          POSTGRES_PASSWORD: pagelore
+          POSTGRES_DB: pagelore_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pagelore -d pagelore_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PAGELORE_TEST_DATABASE_URL: postgresql+psycopg://pagelore:pagelore@localhost:5432/pagelore_test
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      # The vector DB tests run against every embedded backend installed.
+      - name: Install
+        run: >-
+          uv sync --frozen $TEST_EXTRAS
+          --extra chroma --extra lancedb --extra faiss --extra milvus
+
+      - name: Run every test
+        run: uv run --frozen pytest tests -q

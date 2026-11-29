@@ -1,0 +1,137 @@
+site_name: Pagelore
+site_description: The open-source retrieval layer for any AI app. Files, web pages, S3 and text in; passages with citations out.
+site_author: Ahmed Saqr
+site_url: https://saqrianoo.github.io/Pagelore/
+repo_name: saqrianoo/Pagelore
+repo_url: https://github.com/saqrianoo/Pagelore
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; Ahmed Saqr. Released under the MIT license.
+
+theme:
+  name: material
+  logo: assets/icon.svg
+  favicon: assets/icon.svg
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - navigation.instant
+    - navigation.tracking
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - content.action.edit
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+plugins:
+  - search
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/saqrianoo/Pagelore
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - getting-started/index.md
+      - Installation: getting-started/installation.md
+      - Quick start: getting-started/quickstart.md
+      - Run with Docker: getting-started/docker.md
+  - Concepts:
+      - concepts/index.md
+      - Architecture: concepts/architecture.md
+      - Techniques: concepts/techniques.md
+  - Ingestion:
+      - ingestion/index.md
+      - File types: ingestion/file-types.md
+      - Docling: ingestion/docling.md
+      - Chunking: ingestion/chunking.md
+      - Text, web pages and S3: ingestion/sources.md
+      - Metadata and versions: ingestion/metadata.md
+      - Changing the vector DB or model: ingestion/reindexing.md
+  - Retrieval:
+      - retrieval/index.md
+      - Hybrid search: retrieval/hybrid.md
+      - Small-to-big: retrieval/small-to-big.md
+      - Reranking: retrieval/reranking.md
+  - LLM and evaluation:
+      - LLM (optional): llm.md
+      - Evaluation: evaluation/index.md
+      - Native or Docling?: evaluation/native-vs-docling.md
+  - Configuration:
+      - configuration/index.md
+      - Embedding providers: configuration/embeddings.md
+      - Vector databases: configuration/vector-databases.md
+      - Optional extras: configuration/extras.md
+      - Database migrations: configuration/migrations.md
+  - Reference:
+      - reference/index.md
+      - API endpoints: reference/api.md
+      - Project structure: reference/project-structure.md
+      - Limitations: reference/limitations.md
+  - Development:
+      - development/index.md
+      - Tests: development/tests.md
+      - CI and documentation: development/ci.md
