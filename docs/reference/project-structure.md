@@ -32,7 +32,9 @@ Pagelore/
 ├── tests/
 │   ├── unit/                   # Pure logic, providers with mocked clients
 │   └── integration/            # The API against Postgres and embedded vector DBs
-├── .github/workflows/          # CI: tests and the docs site
+├── .github/
+│   ├── workflows/              # CI: tests, the Docker image and the docs site
+│   └── scripts/                # The Docker image smoke test
 ├── mkdocs.yml                  # Docs site configuration
 ├── run.sh                      # Starts the app locally or in Docker (./run.sh --help)
 └── pyproject.toml              # Dependencies and optional extras (uv)

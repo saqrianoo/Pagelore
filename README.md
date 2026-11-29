@@ -13,6 +13,7 @@ you choose.
 
 <p>
   <a href="https://github.com/saqrianoo/Pagelore/actions/workflows/tests.yml"><img src="https://github.com/saqrianoo/Pagelore/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <a href="https://github.com/saqrianoo/Pagelore/actions/workflows/docker.yml"><img src="https://github.com/saqrianoo/Pagelore/actions/workflows/docker.yml/badge.svg" alt="Docker image"></a>
   <a href="https://saqrianoo.github.io/Pagelore/"><img src="https://img.shields.io/badge/docs-online-6D3FD0" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/python-3.10%20%E2%80%93%203.15-3776AB?logo=python&logoColor=white" alt="Python 3.10 - 3.15">
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
@@ -299,6 +300,21 @@ cp docker/env/.env.example.postgres docker/env/.env.postgres
 cp docker/env/.env.example.app docker/env/.env.app
 docker compose -f docker/docker-compose.yml up -d --build
 ```
+
+Or skip the build and run the published image (`linux/amd64` and
+`linux/arm64`):
+
+```bash
+export PAGELORE_IMAGE=ghcr.io/saqrianoo/pagelore:latest   # or :latest-slim, without PyTorch
+docker compose -f docker/docker-compose.yml pull fastapi
+docker compose -f docker/docker-compose.yml up -d --no-build
+```
+
+`latest` has sentence-transformers and FastEmbed for local models;
+`latest-slim` has only FastEmbed and is much smaller. Both have the hosted
+provider clients. Releases are tagged `0.1.0`, `0.1`, ..., and `edge`
+follows `main`. See
+[Run with Docker](https://saqrianoo.github.io/Pagelore/getting-started/docker/#use-the-published-image).
 
 | Service | Address | |
 |---|---|---|

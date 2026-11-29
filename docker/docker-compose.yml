@@ -29,7 +29,9 @@ services:
         # Debian packages for OCR / legacy Office files, e.g.
         # "tesseract-ocr libreoffice-core" (see docker/pagelore/Dockerfile)
         SYSTEM_PACKAGES: ${SYSTEM_PACKAGES:-}
-    image: pagelore:latest
+    # Set PAGELORE_IMAGE to run a published image instead of building one, e.g.
+    #   PAGELORE_IMAGE=ghcr.io/saqrianoo/pagelore:latest docker compose -f docker/docker-compose.yml up -d --no-build
+    image: ${PAGELORE_IMAGE:-pagelore:latest}
     container_name: pagelore-fastapi
     ports:
       - "${APP_PORT:-8000}:8000"

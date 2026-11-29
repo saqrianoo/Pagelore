@@ -1,0 +1,238 @@
+name: Docker image
+
+# Builds the image for linux/amd64 and linux/arm64 (on native runners), runs
+# a smoke test on each, and publishes them to the GitHub Container Registry:
+#
+#   ghcr.io/<owner>/pagelore:latest        the latest release (a v* tag)
+#   ghcr.io/<owner>/pagelore:0.1.0, :0.1   that release
+#   ghcr.io/<owner>/pagelore:edge          the main branch
+#   ghcr.io/<owner>/pagelore:sha-<commit>  one commit of main or a release
+#
+# and the same tags with -slim (latest-slim, 0.1.0-slim, edge-slim, ...) for
+# the slim variant. Pull requests build and test the images without pushing.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    paths:
+      - "src/**"
+      - "docker/pagelore/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+      - ".github/scripts/docker-smoke-test.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  # A newer push to a pull request cancels its build; pushes to main and
+  # releases are all published.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  # Clients of the hosted providers and server vector DBs. They are small,
+  # so both variants have them; only the local embedding models differ.
+  CLIENT_EXTRAS: >-
+    openai,anthropic,ollama,cohere,voyage,gemini,mistral,jina,huggingface,
+    bedrock,rerank-http,s3,pgvector,pinecone,weaviate,elasticsearch,tiktoken
+  PUSH: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant.name }} (${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          # Local embeddings and reranking with sentence-transformers (torch,
+          # CPU build) or FastEmbed (ONNX): the compose default.
+          - name: standard
+            suffix: ""
+            extras: sentence-transformers,fastembed
+            smoke_embedding: SENTENCE_TRANSFORMERS
+          # No torch: FastEmbed for local embeddings, or a hosted provider.
+          - name: slim
+            suffix: "-slim"
+            extras: fastembed
+            smoke_embedding: FASTEMBED
+        platform:
+          - { arch: amd64, os: linux/amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, os: linux/arm64, runner: ubuntu-24.04-arm }
+    # The smoke test's metadata DB; the container reaches it on localhost.
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg18
+        env:
+          POSTGRES_USER: pagelore
+          POSTGRES_PASSWORD: pagelore
+          POSTGRES_DB: pagelore
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pagelore -d pagelore"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare
+        id: prep
+        run: |
+          # Registry paths must be lowercase.
+          echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          extras="${{ matrix.variant.extras }},${CLIENT_EXTRAS}"
+          echo "extras=${extras// /}" >> "$GITHUB_OUTPUT"
+          echo "cache=${{ matrix.variant.name }}-${{ matrix.platform.arch }}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.prep.outputs.image }}
+          labels: |
+            org.opencontainers.image.title=Pagelore${{ matrix.variant.suffix }}
+            org.opencontainers.image.description=The open-source retrieval layer for any AI app: ingestion, chunking, hybrid search and reranking behind one API.
+
+      - name: Build for the smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/pagelore/Dockerfile
+          platforms: ${{ matrix.platform.os }}
+          build-args: PAGELORE_EXTRAS=${{ steps.prep.outputs.extras }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: pagelore-smoke:${{ steps.prep.outputs.cache }}
+          load: true
+          cache-from: type=gha,scope=${{ steps.prep.outputs.cache }}
+          cache-to: type=gha,mode=max,scope=${{ steps.prep.outputs.cache }}
+
+      - name: Smoke test
+        run: >-
+          .github/scripts/docker-smoke-test.sh
+          pagelore-smoke:${{ steps.prep.outputs.cache }}
+          ${{ matrix.variant.smoke_embedding }}
+
+      # Same inputs as above, so every layer comes from the builder's cache.
+      - name: Push by digest
+        id: push
+        if: env.PUSH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/pagelore/Dockerfile
+          platforms: ${{ matrix.platform.os }}
+          build-args: PAGELORE_EXTRAS=${{ steps.prep.outputs.extras }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.prep.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ steps.prep.outputs.cache }}
+
+      - name: Export the digest
+        if: env.PUSH == 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          digest="${{ steps.push.outputs.digest }}"
+          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+
+      - name: Upload the digest
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ steps.prep.outputs.cache }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish ${{ matrix.variant.name }}
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        variant:
+          - { name: standard, suffix: "" }
+          - { name: slim, suffix: "-slim" }
+    steps:
+      - name: Prepare
+        id: prep
+        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.variant.name }}-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          # The package page on GitHub shows the multi-platform index's
+          # annotations.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ steps.prep.outputs.image }}
+          flavor: |
+            latest=auto
+            suffix=${{ matrix.variant.suffix }},onlatest=true
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=edge,branch=main
+            type=sha,prefix=sha-
+          annotations: |
+            org.opencontainers.image.title=Pagelore${{ matrix.variant.suffix }}
+            org.opencontainers.image.description=The open-source retrieval layer for any AI app: ingestion, chunking, hybrid search and reranking behind one API.
+
+      - name: Create the multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+        run: |
+          args=()
+          while IFS= read -r tag; do args+=(--tag "$tag"); done \
+            < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          while IFS= read -r annotation; do args+=(--annotation "$annotation"); done \
+            < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do sources+=("${IMAGE}@sha256:${digest}"); done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+
+      - name: Inspect
+        run: |
+          docker buildx imagetools inspect \
+            "${{ steps.prep.outputs.image }}:${{ steps.meta.outputs.version }}"
