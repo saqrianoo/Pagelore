@@ -23,6 +23,56 @@ Before exposing the API beyond your machine, set `AUTH_ENABLED=true` and an
 `ADMIN_API_KEY` in `docker/env/.env.app`: see
 [Authentication](../configuration/authentication.md).
 
+## Use the published image
+
+Instead of building the image, you can pull a ready-made one from the GitHub
+Container Registry. It is built for `linux/amd64` and `linux/arm64` (Apple
+silicon, Graviton, Raspberry Pi 5), with Python 3.12:
+
+```bash
+export PAGELORE_IMAGE=ghcr.io/saqrianoo/pagelore:latest
+docker compose -f docker/docker-compose.yml pull fastapi
+docker compose -f docker/docker-compose.yml up -d --no-build
+```
+
+`--no-build` makes compose use the pulled image. The env files are the same
+as for a local build.
+
+There are two variants:
+
+| Image | Local models | Use it for |
+|---|---|---|
+| `ghcr.io/saqrianoo/pagelore:latest` | sentence-transformers (PyTorch, CPU build) and FastEmbed | The default setup: local embeddings and reranking |
+| `ghcr.io/saqrianoo/pagelore:latest-slim` | FastEmbed only (ONNX, no PyTorch) | A much smaller image: `EMBEDDING_PROVIDER=FASTEMBED`, or a hosted or server provider |
+
+Both have the clients for the hosted and server providers (OpenAI,
+Anthropic, Ollama, Cohere, Voyage, Gemini, Mistral, Jina, Hugging Face,
+Bedrock, rerank servers), S3, token-based chunking, and the Qdrant,
+pgvector, Pinecone, Weaviate and Elasticsearch vector DBs.
+They don't include Docling, OCR, local transcription, Chroma, Milvus,
+LanceDB or FAISS: for those, [build the image](#build-options) with the
+extras you need.
+
+| Tag | |
+|---|---|
+| `latest`, `latest-slim` | The latest release |
+| `0.1.0`, `0.1`, `0.1.0-slim`, ... | A release, or the latest patch of a minor version |
+| `edge`, `edge-slim` | The `main` branch, updated on every push |
+| `sha-<commit>`, `sha-<commit>-slim` | One commit |
+
+Pin a version in production (`:0.1.0`), so an upgrade only happens when you
+choose it. The entrypoint migrates the database on start, as in a local
+build.
+
+Without compose, give the container your settings and a volume:
+
+```bash
+docker run -d --name pagelore -p 8000:8000 \
+  --env-file docker/env/.env.app \
+  -v pagelore_data:/app/src/assets -v pagelore_models:/home/pagelore/.cache \
+  ghcr.io/saqrianoo/pagelore:latest
+```
+
 ## Services
 
 | Service | Address | |
