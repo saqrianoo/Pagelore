@@ -68,8 +68,10 @@ class ProjectController(BaseController):
     async def get_project(self, project_id: int) -> Project:
         return await run_in_threadpool(self._get_project, project_id)
 
-    async def list_projects(self, page: int, page_size: int) -> Tuple[List[Project], int]:
-        return await run_in_threadpool(self.project_model.list_projects, page, page_size)
+    async def list_projects(self, page: int, page_size: int,
+                            project_ids: Optional[List[int]] = None) -> Tuple[List[Project], int]:
+        return await run_in_threadpool(self.project_model.list_projects, page, page_size,
+                                       project_ids)
 
     async def update_project(self, project_id: int, **values) -> Project:
         return await run_in_threadpool(self._update_project, project_id, values)

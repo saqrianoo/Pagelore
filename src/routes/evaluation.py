@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path
 
 from controllers.EvaluationController import EvaluationController
+from .auth import Authorize
 from .dependencies import get_evaluation_controller
 from .errors import ingestion_http_errors
 from .schemas.evaluation import (EvaluateRequest, EvaluateResponse, QuestionsRequest,
@@ -11,6 +12,7 @@ from .schemas.evaluation import (EvaluateRequest, EvaluateResponse, QuestionsReq
 evaluation_router = APIRouter(
     prefix="/api/v1/projects",
     tags=["api_v1", "evaluation"],
+    dependencies=[Depends(Authorize())],
 )
 
 Evaluator = Annotated[EvaluationController, Depends(get_evaluation_controller)]

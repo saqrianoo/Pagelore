@@ -13,6 +13,7 @@ from controllers.IngestController import TextItem
 from models.db_schemes import Project
 from models.metadata_filter import validate_metadata
 from stores.sources.web import CrawlOptions
+from .auth import Authorize
 from .dependencies import get_ingest_controller
 from .errors import ingestion_http_errors
 from .schemas.data import UploadResponse
@@ -21,6 +22,7 @@ from .schemas.ingest import S3IngestRequest, SyncRequest, TextIngestRequest, Url
 ingest_router = APIRouter(
     prefix="/api/v1/projects",
     tags=["api_v1", "projects"],
+    dependencies=[Depends(Authorize())],
 )
 
 Ingest = Annotated[IngestController, Depends(get_ingest_controller)]

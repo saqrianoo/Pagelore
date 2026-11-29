@@ -6,6 +6,14 @@ class Settings(BaseSettings):
     APP_NAME: str
     APP_VERSION: str
 
+    # ========================= Authentication =========================
+    # Off: anyone who can reach the API can use all of it. On: every request
+    # (except GET /api/v1/ and the API docs) needs an API key.
+    AUTH_ENABLED: bool = False
+    # A key with every permission, kept in the environment rather than the
+    # database: use it to create the first keys. At least 32 characters.
+    ADMIN_API_KEY: Optional[str] = None
+
     # ========================= Vector DB Config =========================
     # One of: QDRANT, CHROMA, PINECONE, WEAVIATE, MILVUS, PGVECTOR, FAISS, LANCEDB, ELASTICSEARCH
     VECTOR_DB_BACKEND: str = "QDRANT"

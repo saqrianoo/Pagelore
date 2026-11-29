@@ -117,6 +117,8 @@ configuration.
   version, and the old version is deleted completely
 - **Stale detection and reindexing** after you change the vector DB or the
   embedding model
+- **API keys** with `read`, `write` and `admin` scopes, optionally limited
+  to some projects, with expiry and revocation
 - Protection against server-side request forgery (SSRF) for URL imports,
   and S3 credentials kept on the server
 - Docker Compose setup, Python 3.10 to 3.15, and a test suite that runs
@@ -963,6 +965,7 @@ them. These are the main groups:
 
 | Group | Key settings |
 |---|---|
+| Authentication | `AUTH_ENABLED`, `ADMIN_API_KEY` |
 | Vector DB | `VECTOR_DB_BACKEND`, `VECTOR_DB_URL`, `VECTOR_DB_API_KEY`, `VECTOR_DB_PATH`, `VECTOR_DB_DISTANCE_METHOD` |
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_QUERY_PREFIX` / `EMBEDDING_DOCUMENT_PREFIX` |
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
@@ -1059,10 +1062,36 @@ advisory lock during the upgrade, so replicas that start together (Kubernetes,
 `src/models/db_schemes/pagelore/README` for running migrations as a
 Kubernetes Job instead.
 
+### Authentication
+
+Authentication is off by default. Before exposing the API, turn it on and
+give it an admin key (at least 32 characters):
+
+```bash
+AUTH_ENABLED=true
+ADMIN_API_KEY="pl_..."   # python -c "import secrets; print('pl_' + secrets.token_urlsafe(32))"
+```
+
+Then create a key for each app. The key is returned only once; only its
+hash is stored:
+
+```bash
+curl -X POST localhost:8000/api/v1/auth/keys -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "chat-app", "scope": "read", "project_ids": [1], "expires_in_days": 90}'
+```
+
+Requests send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+`read` keys can search, `write` keys can also change projects and
+documents, and `admin` keys can also manage keys and the raw vector DB API.
+A key limited to projects gets 403 on any other project. The health check
+`GET /api/v1/` stays public.
+
 ## API reference
 
 Everything lives under `/api/v1`. The OpenAPI docs at `/docs` show every
-request and response schema.
+request and response schema. With authentication on, every endpoint except
+`GET /` needs an API key.
 
 <details open>
 <summary><b>Projects and documents</b></summary>
@@ -1106,6 +1135,18 @@ request and response schema.
 </details>
 
 <details>
+<summary><b>API keys</b></summary>
+
+| Endpoint | |
+|---|---|
+| `POST /auth/keys` | Create a key (`name`, `scope`, optional `project_ids`, `expires_in_days`); the key is shown once |
+| `GET /auth/keys` | List keys, without the keys themselves |
+| `GET/DELETE /auth/keys/{id}` | Get or revoke a key |
+| `GET /auth/me` | What the current key can do |
+
+</details>
+
+<details>
 <summary><b>Building blocks: data, embeddings and the raw vector DB</b></summary>
 
 | Endpoint | |
@@ -1141,7 +1182,7 @@ Pagelore/
 │   ├── models/
 │   │   ├── db_schemes/pagelore # SQLAlchemy tables and Alembic migrations
 │   │   ├── metadata_filter.py  # Metadata validation and the filter language
-│   │   └── *Model.py           # Data access for projects, documents, chunks
+│   │   └── *Model.py           # Data access for projects, documents, chunks, API keys
 │   ├── stores/
 │   │   ├── loaders/            # Text extraction, one loader per format (or Docling)
 │   │   ├── chunking/           # The chunking strategies
@@ -1195,6 +1236,9 @@ The vector DB tests run against every embedded backend that is installed
 
 ## Limitations
 
+- **Authentication is off by default** (`AUTH_ENABLED=false`): turn it on
+  before exposing the API. There are API keys, but no user accounts or
+  logins.
 - **Excel formulas** are read from the values Excel cached on its last
   save. A file written by a script that was never opened in Excel can have
   empty formula cells.

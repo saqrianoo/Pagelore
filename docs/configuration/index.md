@@ -27,6 +27,15 @@ them all by group, with their defaults. Restart the app after a change.
 | `APP_NAME` | `pagelore` | Shown by `GET /` |
 | `APP_VERSION` | `0.1.0` | Shown by `GET /` |
 
+## Authentication
+
+See [Authentication](authentication.md).
+
+| Setting | Default | |
+|---|---|---|
+| `AUTH_ENABLED` | `false` | Requests need an API key |
+| `ADMIN_API_KEY` | empty | An admin key from the environment (at least 32 characters), to create the first keys |
+
 ## Vector DB
 
 See [Vector databases](vector-databases.md).

@@ -11,6 +11,8 @@ from controllers import (
     VectorDBController,
 )
 from stores.embeddings.EmbeddingInterface import EmbeddingError
+from models.enums import ApiKeyScopeEnum
+from .auth import Authorize
 from .dependencies import get_vectordb_controller
 from .schemas.vectordb import (
     COLLECTION_NAME_PATTERN,
@@ -30,6 +32,7 @@ logger = logging.getLogger("uvicorn.error")
 vectordb_router = APIRouter(
     prefix="/api/v1/vectordb",
     tags=["api_v1", "vectordb"],
+    dependencies=[Depends(Authorize(ApiKeyScopeEnum.ADMIN))],
 )
 
 Controller = Annotated[VectorDBController, Depends(get_vectordb_controller)]

@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 
 from controllers import LLMController
+from .auth import Authorize
 from .dependencies import get_llm_controller
 from .errors import ingestion_http_errors
 from .schemas.llm import LLMCheckResponse, LLMModelResponse
@@ -10,6 +11,7 @@ from .schemas.llm import LLMCheckResponse, LLMModelResponse
 llm_router = APIRouter(
     prefix="/api/v1/llm",
     tags=["api_v1", "llm"],
+    dependencies=[Depends(Authorize())],
 )
 
 Controller = Annotated[LLMController, Depends(get_llm_controller)]

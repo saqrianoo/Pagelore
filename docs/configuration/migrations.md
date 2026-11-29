@@ -61,6 +61,7 @@ workingDir: /app/src/models/db_schemes/pagelore
 | `c91f3a6d2e48` | Document sources, metadata, external ids and versions |
 | `d4e8a17b5c63` | Parent chunks (small-to-big) |
 | `e5a2c94f1b37` | The LLM-written chunk context |
+| `f7c2b9d41a86` | API keys ([Authentication](authentication.md)) |
 
 ## Writing a migration
 

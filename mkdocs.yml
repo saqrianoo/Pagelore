@@ -122,6 +122,7 @@ nav:
       - Native or Docling?: evaluation/native-vs-docling.md
   - Configuration:
       - configuration/index.md
+      - Authentication: configuration/authentication.md
       - Embedding providers: configuration/embeddings.md
       - Vector databases: configuration/vector-databases.md
       - Optional extras: configuration/extras.md

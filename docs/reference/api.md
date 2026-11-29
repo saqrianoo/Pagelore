@@ -10,6 +10,22 @@ request and response field:
 
 Paths below are relative to `/api/v1`.
 
+When [authentication](../configuration/authentication.md) is on, every
+endpoint except `GET /` needs an API key, sent as `Authorization: Bearer
+<key>` or `X-API-Key: <key>`.
+
+## API keys
+
+All need an admin key, except `GET /auth/me`.
+
+| Endpoint | |
+|---|---|
+| `POST /auth/keys` | Create a key: `name`, `scope` (`read`, `write`, `admin`), optional `project_ids` and `expires_in_days`. The key is in the response, only this once (201) |
+| `GET /auth/keys` | List keys, newest first |
+| `GET /auth/keys/{id}` | Get a key (without the key itself) |
+| `DELETE /auth/keys/{id}` | Revoke a key (204) |
+| `GET /auth/me` | What the current key can do: its scope and projects |
+
 ## Projects
 
 | Endpoint | |
@@ -89,9 +105,10 @@ Errors return `{"detail": "..."}` with a readable reason.
 
 | Status | When |
 |---|---|
-| 400 | Invalid values the schema could not catch, or a project with nothing to ask about |
-| 403 | A URL or S3 bucket that is not allowed (private network, `S3_BUCKETS`) |
-| 404 | The project, document, collection, web page or S3 object does not exist |
+| 400 | Invalid values the schema could not catch, a project with nothing to ask about, or an admin key limited to projects |
+| 401 | Authentication is on and the API key is missing, unknown, revoked or expired |
+| 403 | The API key's scope is too low or it can't use the project, or a URL or S3 bucket that is not allowed (private network, `S3_BUCKETS`) |
+| 404 | The project, document, collection, API key, web page or S3 object does not exist |
 | 409 | A conflict: the project name exists, the document is being processed, the index doesn't match the configured model, no reranker or LLM is configured, a reindex would recreate a shared collection |
 | 413 | A file or download over the size limits |
 | 422 | Invalid request fields, a file that can't be read, or invalid chunking options |

@@ -5,6 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from controllers import EmbeddingController
 from stores.embeddings.EmbeddingInterface import EmbeddingError
+from models.enums import ApiKeyScopeEnum
+from .auth import Authorize, access
 from .dependencies import get_embedding_controller
 from .schemas.embeddings import EmbeddingModelResponse, EmbedRequest, EmbedResponse
 
@@ -13,6 +15,7 @@ logger = logging.getLogger("uvicorn.error")
 embeddings_router = APIRouter(
     prefix="/api/v1/embeddings",
     tags=["api_v1", "embeddings"],
+    dependencies=[Depends(Authorize())],
 )
 
 Controller = Annotated[EmbeddingController, Depends(get_embedding_controller)]
@@ -34,6 +37,7 @@ async def get_model(controller: Controller):
     response_model=EmbedResponse,
     responses={502: {"description": "The embedding provider failed."}},
 )
+@access(ApiKeyScopeEnum.READ)
 async def embed(request: EmbedRequest, controller: Controller):
     """Embed texts with the configured model."""
     try:

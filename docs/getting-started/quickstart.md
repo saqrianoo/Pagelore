@@ -10,6 +10,12 @@ runs at `localhost:8000` ([Installation](installation.md)).
     <http://localhost:8000/docs>, which show every field of every request
     and response.
 
+!!! note "Authentication"
+
+    Authentication is off by default, so these requests need no key. With
+    `AUTH_ENABLED=true`, add `-H "Authorization: Bearer $PAGELORE_KEY"` to
+    each one. See [Authentication](../configuration/authentication.md).
+
 ## 1. Create a project
 
 A **project** is a set of documents with its own vector collection. It can

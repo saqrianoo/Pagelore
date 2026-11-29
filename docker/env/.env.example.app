@@ -6,6 +6,12 @@
 APP_NAME="pagelore"
 APP_VERSION="0.1.0"
 
+# ========================= Authentication =========================
+# Requests need an API key when this is true; ADMIN_API_KEY (32+ characters)
+# creates the first keys. See src/.env.example.
+AUTH_ENABLED=false
+ADMIN_API_KEY=
+
 # ========================= Metadata DB Config =========================
 # Same credentials as docker/env/.env.postgres
 POSTGRES_USERNAME="admin"

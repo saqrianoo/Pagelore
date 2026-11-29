@@ -1,4 +1,5 @@
 from .base import base_router
+from .auth import auth_router
 from .vectordb import vectordb_router
 from .embeddings import embeddings_router
 from .projects import projects_router
