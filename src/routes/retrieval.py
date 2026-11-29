@@ -3,6 +3,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path
 
 from controllers.RetrievalController import RetrievalController
+from models.enums import ApiKeyScopeEnum
+from .auth import Authorize, CurrentPrincipal, access, check_project_access
 from .dependencies import get_retrieval_controller
 from .errors import ingestion_http_errors
 from .schemas.retrieval import MultiRetrieveRequest, RetrieveRequest, RetrieveResponse
@@ -10,6 +12,7 @@ from .schemas.retrieval import MultiRetrieveRequest, RetrieveRequest, RetrieveRe
 retrieval_router = APIRouter(
     prefix="/api/v1",
     tags=["api_v1", "retrieval"],
+    dependencies=[Depends(Authorize())],
 )
 
 Retriever = Annotated[RetrievalController, Depends(get_retrieval_controller)]
@@ -27,6 +30,7 @@ RETRIEVE_ERRORS = {
 
 @retrieval_router.post("/projects/{project_id}/retrieve", response_model=RetrieveResponse,
                        response_model_exclude_none=True, responses=RETRIEVE_ERRORS)
+@access(ApiKeyScopeEnum.READ)
 async def retrieve(project_id: ProjectId, request: RetrieveRequest, retriever: Retriever):
     """The chunks of a project most relevant to a query, with their text,
     score, location and a citation.
@@ -44,9 +48,12 @@ async def retrieve(project_id: ProjectId, request: RetrieveRequest, retriever: R
 
 @retrieval_router.post("/retrieve", response_model=RetrieveResponse,
                        response_model_exclude_none=True, responses=RETRIEVE_ERRORS)
-async def retrieve_many(request: MultiRetrieveRequest, retriever: Retriever):
+@access(ApiKeyScopeEnum.READ)
+async def retrieve_many(request: MultiRetrieveRequest, retriever: Retriever,
+                        principal: CurrentPrincipal):
     """Like ``POST /projects/{id}/retrieve``, over several projects at once
     (one ranking; projects sharing a collection are searched together)."""
+    check_project_access(principal, request.project_ids)
     with ingestion_http_errors("Retrieve"):
         return await retriever.retrieve(request.project_ids, query=request.query,
                                         vector=request.vector, options=request.to_options())

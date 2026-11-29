@@ -57,18 +57,33 @@ class ProjectModel(BaseDataModel):
         with self.db_client() as session:
             return session.get(Project, project_id)
 
+    def missing_project_ids(self, project_ids: List[int]) -> List[int]:
+        """The ids in ``project_ids`` that have no project."""
+        if not project_ids:
+            return []
+        with self.db_client() as session:
+            found = set(session.execute(
+                select(Project.project_id).where(Project.project_id.in_(project_ids))
+            ).scalars())
+        return sorted(set(project_ids) - found)
+
     def get_project_by_name(self, project_name: str) -> Optional[Project]:
         with self.db_client() as session:
             return session.execute(
                 select(Project).where(Project.project_name == project_name)
             ).scalar_one_or_none()
 
-    def list_projects(self, page: int = 1, page_size: int = 50) -> Tuple[List[Project], int]:
-        """One page of projects, newest first, and the total count."""
+    def list_projects(self, page: int = 1, page_size: int = 50,
+                      project_ids: Optional[List[int]] = None) -> Tuple[List[Project], int]:
+        """One page of projects, newest first, and the total count.
+        ``project_ids`` limits them to those projects."""
+        where = (Project.project_id.in_(project_ids),) if project_ids is not None else ()
         with self.db_client() as session:
-            total = session.execute(select(func.count()).select_from(Project)).scalar_one()
+            total = session.execute(
+                select(func.count()).select_from(Project).where(*where)).scalar_one()
             projects = session.execute(
                 select(Project)
+                .where(*where)
                 .order_by(Project.project_id.desc())
                 .offset((page - 1) * page_size)
                 .limit(page_size)

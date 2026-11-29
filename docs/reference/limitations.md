@@ -7,9 +7,10 @@ What Pagelore does not do, or does with caveats. Most have a workaround.
 - **No answer generation.** Pagelore retrieves passages; your app sends
   them to the LLM of its choice. The optional [LLM](../llm.md) is used only
   for internal work.
-- **No authentication.** The API has no users, keys or permissions yet.
-  Run it on a private network or behind a gateway that authenticates
-  requests.
+- **Authentication is off by default.** Until you set `AUTH_ENABLED=true`,
+  anyone who can reach the API can use all of it. With it on, callers use
+  [API keys](../configuration/authentication.md). There are no user
+  accounts or logins: put your app's own login in front of Pagelore.
 
 ## Files
 

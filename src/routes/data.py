@@ -12,6 +12,7 @@ from stores.chunking.ChunkerFactory import ChunkerFactory
 from stores.chunking.ChunkerInterface import ChunkingConfig
 from stores.loaders.LoaderFactory import LoaderFactory, is_archive
 from utils.config import Settings, get_settings
+from .auth import Authorize
 from .dependencies import get_process_controller, get_project_controller
 from .errors import ingestion_http_errors
 from .schemas.data import (ChunkingOptions, FileTypesResponse, PreviewResponse, Strategy,
@@ -20,6 +21,7 @@ from .schemas.data import (ChunkingOptions, FileTypesResponse, PreviewResponse, 
 data_router = APIRouter(
     prefix="/api/v1/data",
     tags=["api_v1", "data"],
+    dependencies=[Depends(Authorize())],
 )
 
 

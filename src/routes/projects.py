@@ -15,6 +15,7 @@ from models.db_schemes import Document
 from models.enums import DocumentSourceEnum, DocumentStatusEnum
 from models.metadata_filter import parse_metadata_json, validate_metadata_filter
 from stores.loaders.LoaderFactory import is_archive
+from .auth import Authorize, CurrentPrincipal
 from .data import chunking_form
 from .dependencies import get_ingest_controller, get_process_controller, get_project_controller
 from .errors import ingestion_http_errors
@@ -44,6 +45,7 @@ logger = logging.getLogger("uvicorn.error")
 projects_router = APIRouter(
     prefix="/api/v1/projects",
     tags=["api_v1", "projects"],
+    dependencies=[Depends(Authorize())],
 )
 
 Projects = Annotated[ProjectController, Depends(get_project_controller)]
@@ -64,9 +66,14 @@ DOCUMENT_NOT_FOUND = {404: {"description": "Project or document not found."}}
                       responses={409: {"description": "The name is taken, or the named "
                                                       "collection belongs to another embedding "
                                                       "model."}})
-async def create_project(request: CreateProjectRequest, projects: Projects):
+async def create_project(request: CreateProjectRequest, projects: Projects,
+                         principal: CurrentPrincipal):
     """Create a project and its vector DB collection (for the configured
-    embedding model)."""
+    embedding model). Keys limited to projects can't create one."""
+    if not principal.all_projects:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="This key is limited to some projects, so it can't create "
+                                   "projects.")
     with ingestion_http_errors("Create project"):
         project = await projects.create_project(
             project_name=request.project_name,
@@ -79,9 +86,13 @@ async def create_project(request: CreateProjectRequest, projects: Projects):
 
 
 @projects_router.get("", response_model=ProjectListResponse)
-async def list_projects(projects: Projects, page: Page = 1, page_size: PageSize = 50):
+async def list_projects(projects: Projects, principal: CurrentPrincipal, page: Page = 1,
+                        page_size: PageSize = 50):
+    """The projects, newest first (for a key limited to projects, only
+    those)."""
+    allowed = None if principal.all_projects else sorted(principal.project_ids)
     with ingestion_http_errors("List projects"):
-        items, total = await projects.list_projects(page, page_size)
+        items, total = await projects.list_projects(page, page_size, allowed)
     return {"projects": [p.to_dict() for p in items], "total": total,
             "page": page, "page_size": page_size}
 

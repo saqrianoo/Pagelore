@@ -32,11 +32,14 @@ os.environ["ARCHIVE_MAX_FILES"] = "50"
 os.environ["URL_CRAWL_DELAY_MS"] = "0"
 os.environ["URL_ALLOW_PRIVATE_NETWORKS"] = "false"
 os.environ.pop("S3_BUCKETS", None)
+# Authentication is off unless a test turns it on (a developer's .env may set it).
+os.environ["AUTH_ENABLED"] = "false"
+os.environ.pop("ADMIN_API_KEY", None)
 
 from fakes import make_fake_reranker, make_hash_embedder, write_pdf  # noqa: E402
 
 TEST_DATABASE_ENV = "PAGELORE_TEST_DATABASE_URL"
-TABLES = "projects, documents, parent_chunks, chunks, collections"
+TABLES = "projects, documents, parent_chunks, chunks, collections, api_keys"
 
 
 @pytest.fixture

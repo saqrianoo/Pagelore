@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from fastapi import HTTPException, status
 
 from controllers import (
+    ApiKeyNotFoundError,
     CollectionNotFoundError,
     DocumentBusyError,
     DocumentNotFoundError,
@@ -37,7 +38,8 @@ def ingestion_http_errors(action: str):
         yield
     except HTTPException:
         raise
-    except (ProjectNotFoundError, DocumentNotFoundError, CollectionNotFoundError) as e:
+    except (ProjectNotFoundError, DocumentNotFoundError, CollectionNotFoundError,
+            ApiKeyNotFoundError) as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except (ProjectExistsError, DocumentBusyError, UnregisteredCollectionError,
             EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError,

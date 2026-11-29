@@ -2,10 +2,10 @@ from typing import Optional
 
 from fastapi import Request
 
-from controllers import (DataController, EmbeddingController, EvaluationController,
+from controllers import (AuthController, DataController, EmbeddingController, EvaluationController,
                          IngestController, LLMController, ProcessController, ProjectController,
                          RerankController, RetrievalController, VectorDBController)
-from models import ChunkModel, CollectionModel, DocumentModel, ProjectModel
+from models import ApiKeyModel, ChunkModel, CollectionModel, DocumentModel, ProjectModel
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.llm.LLMInterface import LLMInterface
 from stores.rerankers.RerankerInterface import RerankerInterface
@@ -108,3 +108,9 @@ def get_ingest_controller(request: Request) -> IngestController:
         web_transport=getattr(request.app.state, "web_transport", None),
         s3_client=getattr(request.app.state, "s3_client", None),
     )
+
+
+def get_auth_controller(request: Request) -> AuthController:
+    db_client = get_db_client(request)
+    return AuthController(api_key_model=ApiKeyModel.create_instance(db_client=db_client),
+                          project_model=ProjectModel.create_instance(db_client=db_client))

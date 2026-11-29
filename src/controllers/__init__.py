@@ -24,3 +24,5 @@ from .VectorDBController import (
     VectorDBController,
     VectorSizeMismatchError,
 )
+from .AuthController import (ADMIN_KEY, ANONYMOUS, ApiKeyNotFoundError, AuthController,
+                             AuthSetupError, Principal)

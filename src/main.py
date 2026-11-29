@@ -3,8 +3,10 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from utils.config import get_settings
 from utils.openapi import openapi_with_file_pickers
+from controllers import AuthController
+from models import ApiKeyModel, ProjectModel
 from contextlib import ExitStack, asynccontextmanager
-from routes import (base_router, data_router, embeddings_router, evaluation_router,
+from routes import (auth_router, base_router, data_router, embeddings_router, evaluation_router,
                     ingest_router, llm_router, projects_router, rerank_router,
                     retrieval_router, vectordb_router)
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
@@ -39,6 +41,21 @@ def check_metadata_db(engine):
         )
 
 
+def check_authentication(settings, db_client):
+    """With AUTH_ENABLED, fail startup unless an admin can get in (an
+    ADMIN_API_KEY or an admin key in the DB); without it, warn."""
+    if not settings.AUTH_ENABLED:
+        logger.warning("Authentication is off (AUTH_ENABLED=false): anyone who can reach the "
+                       "API can use all of it.")
+        if settings.ADMIN_API_KEY:
+            logger.warning("ADMIN_API_KEY is set but not used: AUTH_ENABLED is false.")
+        return
+    auth = AuthController(api_key_model=ApiKeyModel.create_instance(db_client=db_client),
+                          project_model=ProjectModel.create_instance(db_client=db_client))
+    way_in = auth.check_setup(settings.ADMIN_API_KEY)
+    logger.info(f"Authentication is on: requests need an API key (admin access: {way_in}).")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: one client of each kind for the whole app, shared by every
@@ -68,6 +85,8 @@ async def lifespan(app: FastAPI):
         app.state.db_client = sessionmaker(db_engine, expire_on_commit=False)
         logger.info(f"Connected to metadata DB: {postgres_conn.host}:"
                     f"{postgres_conn.port}/{postgres_conn.database}")
+
+        check_authentication(settings, app.state.db_client)
 
         vectordb_client = VectorDBProviderFactory(config=settings).create(
             provider=settings.VECTOR_DB_BACKEND
@@ -139,6 +158,7 @@ app.add_middleware(
 )
 
 app.include_router(base_router)
+app.include_router(auth_router)
 app.include_router(vectordb_router)
 app.include_router(embeddings_router)
 app.include_router(projects_router)

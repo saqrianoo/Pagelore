@@ -16,7 +16,7 @@ Pagelore/
 │   ├── models/
 │   │   ├── db_schemes/pagelore # SQLAlchemy tables and Alembic migrations
 │   │   ├── metadata_filter.py  # Metadata validation and the filter language
-│   │   └── *Model.py           # Data access for projects, documents, chunks
+│   │   └── *Model.py           # Data access for projects, documents, chunks, API keys
 │   ├── stores/
 │   │   ├── loaders/            # Text extraction, one loader per format (or Docling)
 │   │   ├── chunking/           # The chunking strategies

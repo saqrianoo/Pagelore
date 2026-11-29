@@ -19,6 +19,10 @@ Edit both env files first: see [Installation, step 2](installation.md#2-create-t
 In `docker/env/.env.app` the hosts are the service names (`postgres`,
 `qdrant`), not `localhost`.
 
+Before exposing the API beyond your machine, set `AUTH_ENABLED=true` and an
+`ADMIN_API_KEY` in `docker/env/.env.app`: see
+[Authentication](../configuration/authentication.md).
+
 ## Services
 
 | Service | Address | |
