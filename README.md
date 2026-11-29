@@ -12,6 +12,8 @@ citation-ready knowledge, using the vector database and embedding model
 you choose.
 
 <p>
+  <a href="https://github.com/saqrianoo/Pagelore/actions/workflows/tests.yml"><img src="https://github.com/saqrianoo/Pagelore/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <a href="https://saqrianoo.github.io/Pagelore/"><img src="https://img.shields.io/badge/docs-online-6D3FD0" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/python-3.10%20%E2%80%93%203.15-3776AB?logo=python&logoColor=white" alt="Python 3.10 - 3.15">
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL">
@@ -28,7 +30,7 @@ you choose.
   <a href="#retrieval">Retrieval</a> &bull;
   <a href="#configuration">Configuration</a> &bull;
   <a href="#api-reference">API</a> &bull;
-  <a href="#roadmap">Roadmap</a>
+  <a href="https://saqrianoo.github.io/Pagelore/"><b>Documentation</b></a>
 </p>
 
 </div>
@@ -41,7 +43,8 @@ chunks and indexes them in your vector database. Your app sends a question
 and gets back the most relevant passages, each with a ready-made citation
 such as `report.pdf, pages 3-4, Refunds > Terms`.
 
-Pagelore is **the semantic layer only: it never calls an LLM**. Any chatbot,
+Pagelore is **the semantic layer only: it never uses an LLM to answer
+questions** (an optional LLM only helps with internal work). Any chatbot,
 agent or AI app can use it for retrieval, with any model, and the embedding
 model, vector database and reranker can each be swapped through
 configuration.
@@ -169,7 +172,7 @@ flowchart LR
 option is documented in its file.
 
 ```bash
-git clone https://github.com/ahmedhassan456/Pagelore.git && cd Pagelore
+git clone https://github.com/saqrianoo/Pagelore.git && cd Pagelore
 
 cp src/.env.example src/.env                                     # the app (./run.sh)
 cp docker/env/.env.example.postgres docker/env/.env.postgres     # Postgres and pgAdmin
