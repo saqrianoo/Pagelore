@@ -1,25 +1,26 @@
 import json
 import logging
 import shutil
-import tempfile
 from collections import Counter
 from typing import Annotated, List, Optional
 
-from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Path, Query,
+from fastapi import (APIRouter, Depends, File, Form, HTTPException, Path, Query,
                      Response, UploadFile, status)
 from starlette.concurrency import run_in_threadpool
 
-from controllers import IndexState, IngestController, ProcessController, ProjectController
+from controllers import (IndexState, IngestController, JobController, ProcessController,
+                         ProjectController)
 from models.DocumentModel import DocumentSource, is_current
 from models.db_schemes import Document
-from models.enums import DocumentSourceEnum, DocumentStatusEnum
+from models.enums import DocumentSourceEnum, DocumentStatusEnum, JobKindEnum
 from models.metadata_filter import parse_metadata_json, validate_metadata_filter
 from stores.loaders.LoaderFactory import is_archive
 from .auth import Authorize, CurrentPrincipal
 from .data import chunking_form
-from .dependencies import get_ingest_controller, get_process_controller, get_project_controller
+from .dependencies import (get_ingest_controller, get_job_controller, get_process_controller,
+                           get_project_controller)
 from .errors import ingestion_http_errors
-from .ingest import finish_ingest
+from .ingest import finish_ingest, make_work_dir
 from .schemas.data import (
     ChunkingOptions,
     ChunkListResponse,
@@ -51,6 +52,7 @@ projects_router = APIRouter(
 Projects = Annotated[ProjectController, Depends(get_project_controller)]
 Processor = Annotated[ProcessController, Depends(get_process_controller)]
 Ingest = Annotated[IngestController, Depends(get_ingest_controller)]
+Jobs = Annotated[JobController, Depends(get_job_controller)]
 ProjectId = Annotated[int, Path(ge=1)]
 DocumentId = Annotated[int, Path(ge=1)]
 Page = Annotated[int, Query(ge=1)]
@@ -153,7 +155,7 @@ async def index_status(project_id: ProjectId, processor: Processor):
     422: {"description": "Invalid chunking options."},
     502: {"description": "The embedding provider failed."}})
 async def reindex_project(project_id: ProjectId, request: ReindexRequest,
-                          background_tasks: BackgroundTasks, processor: Processor):
+                          processor: Processor, jobs: Jobs):
     """Bring the project's index in line with the configured vector DB and
     embedding model, after changing either:
 
@@ -164,7 +166,8 @@ async def reindex_project(project_id: ProjectId, request: ReindexRequest,
        text (``reload``: from the kept file), keeping the chunking options it
        was indexed with unless ``chunking`` is given.
 
-    Documents only stored (``process=false``) are left alone."""
+    Documents only stored (``process=false``) are left alone. With
+    ``background``, step 2 runs as a job (``job_id``)."""
     options = request.chunking.to_options() if request.chunking else None
     with ingestion_http_errors("Re-index"):
         project = await run_in_threadpool(processor.get_project, project_id)
@@ -173,11 +176,14 @@ async def reindex_project(project_id: ProjectId, request: ReindexRequest,
         targets = plan["targets"]
         response = {"project_id": project_id, "collection": plan["collection"],
                     "processing": "none", "targets": len(targets), "counts": {},
-                    "results": [], "skipped": plan["skipped"], "index": None}
+                    "results": [], "skipped": plan["skipped"], "index": None,
+                    "job_id": None}
         if targets and request.background:
-            background_tasks.add_task(processor.run_reindex, project, targets, options,
-                                      request.reload, request.force)
+            job = await run_in_threadpool(jobs.enqueue, project_id, JobKindEnum.REINDEX, {
+                "document_ids": [d.document_id for d in targets], "chunking": options,
+                "reload": request.reload, "force": request.force})
             response["processing"] = "background"
+            response["job_id"] = job.job_id
             return response
         if targets:
             documents = await run_in_threadpool(processor.run_reindex, project, targets,
@@ -214,12 +220,12 @@ async def upload_documents(
     files: Annotated[List[UploadFile], File(description="Any supported file type; ZIP and TAR "
                                                         "archives are expanded.")],
     chunking: Annotated[ChunkingOptions, Depends(chunking_form)],
-    background_tasks: BackgroundTasks,
     ingest: Ingest,
+    jobs: Jobs,
     process: Annotated[bool, Form(description="Extract, chunk and index the files "
                                               "(false: only store them).")] = True,
     background: Annotated[bool, Form(description="Return at once and process afterwards; "
-                                                 "poll the documents' status.")] = False,
+                                                 "poll the job (job_id).")] = False,
     metadata: Annotated[Optional[str], Form(
         description="Your metadata for every file, as a JSON object, e.g. "
                     "{\"team\": \"legal\", \"year\": 2025}. Omitted: a new version keeps "
@@ -254,7 +260,7 @@ async def upload_documents(
         options = chunking.to_options()
         ingest.processor.chunking_config(project, options)  # reject bad options before storing
 
-        work_dir = tempfile.mkdtemp(prefix="pagelore-upload-")
+        work_dir = make_work_dir(jobs, background, "upload")
         try:
             received = await run_in_threadpool(
                 ingest.data.receive_files, project_id,
@@ -262,14 +268,15 @@ async def upload_documents(
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
-        mode = await finish_ingest(ingest, project, received, process, background, options,
-                                   work_dir, background_tasks)
+        mode, job_id = await finish_ingest(ingest, project, received, process, background,
+                                           options, work_dir, jobs, JobKindEnum.UPLOAD)
 
     return {
         "project_id": project_id,
         "results": [item.to_dict() for item in received],
         "counts": dict(Counter(item.status for item in received)),
         "processing": mode,
+        "job_id": job_id,
     }
 
 
@@ -366,11 +373,11 @@ async def delete_document(project_id: ProjectId, document_id: DocumentId, proces
                                                "chunking options."},
                           502: {"description": "The embedding provider failed."}})
 async def process_document(project_id: ProjectId, document_id: DocumentId,
-                           request: ProcessRequest, background_tasks: BackgroundTasks,
-                           processor: Processor):
+                           request: ProcessRequest, processor: Processor, jobs: Jobs):
     """Re-chunk and re-index a document (e.g. with other chunking options),
     from its stored text, or from the kept file with ``reload``. Its old
-    chunks and vectors are replaced."""
+    chunks and vectors are replaced. With ``background``, it is processed by
+    a job (``job_id``)."""
     options = request.chunking.to_options() if request.chunking else None
     with ingestion_http_errors("Process document"):
         project = await run_in_threadpool(processor.get_project, project_id)
@@ -380,9 +387,10 @@ async def process_document(project_id: ProjectId, document_id: DocumentId,
             if document.status == DocumentStatusEnum.PROCESSING.value and not request.force:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                                     detail=f"Document {document_id} is being processed.")
-            background_tasks.add_task(processor.process_quietly, project, document, None,
-                                      options, request.reload, request.force)
-            return document.to_dict()
+            job = await run_in_threadpool(jobs.enqueue, project_id, JobKindEnum.PROCESS, {
+                "document_id": document_id, "chunking": options, "reload": request.reload,
+                "force": request.force})
+            return {**document.to_dict(), "job_id": job.job_id}
         document = await processor.process_document(project, document, None, options,
                                                     request.reload, request.force)
         state = await run_in_threadpool(processor.try_index_state, project)

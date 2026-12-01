@@ -50,7 +50,7 @@ curl -X POST localhost:8000/api/v1/projects/1/reindex \
 | `reload` | `false` | Re-extract each file from the kept copy |
 | `force` | `false` | Also take documents stuck in `processing` |
 | `recreate_shared` | `false` | Required to recreate a collection that other projects also use. Their documents then show as stale until they are re-indexed too |
-| `background` | `false` | Return at once |
+| `background` | `false` | Return at once with a `job_id` ([Background jobs](jobs.md)) |
 
 ## Typical changes
 

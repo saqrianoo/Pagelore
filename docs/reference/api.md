@@ -63,6 +63,17 @@ See [Ingestion](../ingestion/index.md) and [Text, web and S3](../ingestion/sourc
 | `GET /projects/{id}/documents/{doc}/chunks` | Its chunks in reading order, with their locations |
 | `GET /projects/{id}/documents/{doc}/parents` | Its parent chunks ([small-to-big](../retrieval/small-to-big.md)) |
 
+## Background jobs
+
+Requests sent with `background: true` answer with a `job_id`
+([Background jobs](../ingestion/jobs.md)).
+
+| Endpoint | |
+|---|---|
+| `GET /projects/{id}/jobs` | List jobs, newest first: `page`, `page_size` (50, at most 200), filter by `status` and `kind` |
+| `GET /projects/{id}/jobs/{job}` | Get a job: `status`, `progress`, and its `result` or `error` when it ends |
+| `POST /projects/{id}/jobs/{job}/cancel` | Cancel it: a queued job at once, a running one after its current document |
+
 ## Retrieval and reranking
 
 | Endpoint | |
@@ -108,7 +119,7 @@ Errors return `{"detail": "..."}` with a readable reason.
 | 400 | Invalid values the schema could not catch, a project with nothing to ask about, or an admin key limited to projects |
 | 401 | Authentication is on and the API key is missing, unknown, revoked or expired |
 | 403 | The API key's scope is too low or it can't use the project, or a URL or S3 bucket that is not allowed (private network, `S3_BUCKETS`) |
-| 404 | The project, document, collection, API key, web page or S3 object does not exist |
+| 404 | The project, document, job, collection, API key, web page or S3 object does not exist |
 | 409 | A conflict: the project name exists, the document is being processed, the index doesn't match the configured model, no reranker or LLM is configured, a reindex would recreate a shared collection |
 | 413 | A file or download over the size limits |
 | 422 | Invalid request fields, a file that can't be read, or invalid chunking options |

@@ -662,7 +662,7 @@ class RetrievalController(BaseController):
 
         chunks = {c.chunk_id: c for c in self.chunk_model.get_chunks(
             list(dict.fromkeys([h[0] for h in vector_hits] + [h[0] for h in keyword_hits])),
-            project_ids=project_ids)}
+            project_ids=project_ids, indexed_only=True)}
 
         def usable(chunk_id: int, seen: set) -> Optional[DataChunk]:
             """The hit's chunk, unless it is gone, repeated or filtered out."""

@@ -7,13 +7,13 @@ temporary file with its sha256, registered (duplicate / version /
 ``on_conflict``) by ``DataController.register``, then processed. A new
 version replaces the older ones once it is indexed.
 
-Synchronous: routes call it from the threadpool or a background task.
+Synchronous: routes call it from the threadpool, background jobs from their
+worker threads.
 """
 import hashlib
 import json
 import logging
 import os
-import shutil
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -50,6 +50,8 @@ class IngestReport:
     # Crawl / listing counters (pages fetched, blocked by robots.txt, ...).
     stats: Dict[str, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    # The import stopped early (``should_stop``).
+    stopped: bool = False
 
     def counts(self) -> Dict[str, int]:
         return dict(Counter(item.status for item in self.results))
@@ -99,16 +101,27 @@ class IngestController(BaseController):
         return selected
 
     def process_received(self, project: Project, received: List[ReceivedFile],
-                               chunking: Optional[dict] = None) -> None:
+                               chunking: Optional[dict] = None,
+                               should_stop: Optional[Callable[[], bool]] = None,
+                               on_document: Optional[Callable[[Document], None]] = None
+                               ) -> bool:
         """Process the documents that need it, one after another, and set
-        each result's status to indexed / failed."""
+        each result's status to indexed / failed. Background jobs pass
+        ``should_stop`` (checked before each document: False stops early,
+        and the result is False) and ``on_document`` (called after each)."""
         to_process = self.select_for_processing(received)
         processed: Dict[int, Document] = {}
+        completed = True
         for item in to_process:
+            if should_stop is not None and should_stop():
+                completed = False
+                break
             options = item.chunking if item.chunking is not None else chunking
             document = self.processor.process_quietly(project, item.document, item.path,
                                                       options)
             processed[document.document_id] = document
+            if on_document is not None:
+                on_document(document)
         for item in received:
             document = processed.get(item.document.document_id) if item.document else None
             if document is None:
@@ -122,35 +135,7 @@ class IngestController(BaseController):
             else:
                 item.status = UploadStatus.FAILED
                 item.message = document.error
-
-    def process_and_clean(self, project: Project, received: List[ReceivedFile],
-                                chunking: Optional[dict], work_dir: str) -> None:
-        """For background tasks: process, then delete the temporary files."""
-        try:
-            self.process_received(project, received, chunking)
-        except Exception as error:
-            self.logger.exception(f"Background processing in project {project.project_id} "
-                                  f"failed: {error}")
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-
-    def run_in_background(self, label: str, project: Project,
-                                job: Callable[[], IngestReport], process: bool,
-                                chunking: Optional[dict], work_dir: str) -> None:
-        """A whole import (fetch, register, process) as a background task;
-        the outcome is logged (and visible in the project's documents)."""
-        try:
-            report = job()
-            if process:
-                self.process_received(project, report.results, chunking)
-            self.logger.info(f"{label} into project {project.project_id}: {report.counts()} "
-                             f"{report.stats or ''}")
-            for warning in report.warnings:
-                self.logger.warning(f"{label} into project {project.project_id}: {warning}")
-        except Exception as error:
-            self.logger.exception(f"{label} into project {project.project_id} failed: {error}")
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        return completed
 
     # ------------------------- shared steps -------------------------
 
@@ -167,6 +152,29 @@ class IngestController(BaseController):
         updated = self.document_model.update_document(
             document.document_id, source_info={**(document.source_info or {}), **info})
         item.document = updated or document
+
+    def _reusable(self, document: Document) -> bool:
+        """Whether an import can keep a stored document without fetching it
+        again (a conditional request, an unchanged ETag): it needs no
+        processing, or its original is kept for it. A document stored but
+        not processed by an earlier run, without ``FILE_KEEP_ORIGINALS``,
+        has only the file that run downloaded, which is gone."""
+        if document.status not in (DocumentStatusEnum.PENDING.value,
+                                   DocumentStatusEnum.FAILED.value):
+            return True
+        return self.data.get_document_file_path(document) is not None
+
+    def _chunking_of(self, document: Document) -> Optional[dict]:
+        """The chunking options a sync processes a document's new version
+        with: those it was indexed with, or, for a version not processed yet
+        (stored by a sync that stopped before), those of the one before."""
+        chunking = previous_chunking(document)
+        if chunking is None:
+            for older in reversed(self.document_model.older_versions(document)):
+                chunking = previous_chunking(older)
+                if chunking is not None:
+                    break
+        return chunking
 
     @staticmethod
     def _failed(name: str, error: SourceError, source_uri: Optional[str]) -> ReceivedFile:
@@ -233,7 +241,8 @@ class IngestController(BaseController):
 
     def _known_page(self, project_id: int, url: str) -> Optional[KnownPage]:
         latest = self.document_model.latest_version(project_id, url)
-        if latest is None or latest.source != DocumentSourceEnum.URL.value:
+        if latest is None or latest.source != DocumentSourceEnum.URL.value or \
+                not self._reusable(latest):
             return None
         info = latest.source_info or {}
         if not info.get("etag") and not info.get("last_modified"):
@@ -255,7 +264,8 @@ class IngestController(BaseController):
             latest = self.document_model.latest_version(project_id, page.url)
             return ReceivedFile(latest.file_name, UploadStatus.UNCHANGED, document=latest,
                                 file_size=latest.file_size, source_uri=resource.final_url,
-                                message="Not modified since it was fetched (HTTP 304).")
+                                message="Not modified since it was fetched (HTTP 304).",
+                                chunking=chunking)
         file_name = safe_file_name(file_name_for_url(resource.final_url, resource.content_type,
                                                      self.data.loader_factory.is_supported))
         info = {**resource.info(), "fetched_at": _now()}
@@ -271,9 +281,12 @@ class IngestController(BaseController):
 
     def ingest_urls(self, project_id: int, urls: Sequence[str], options: CrawlOptions,
                           work_dir: str, metadata: Optional[dict] = None,
-                          on_conflict: str = OnConflictEnum.NEW_VERSION.value) -> IngestReport:
+                          on_conflict: str = OnConflictEnum.NEW_VERSION.value,
+                          should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
         """Fetch the URLs (and, with ``options``, crawl from them); each
-        page or file becomes a document keyed by its URL."""
+        page or file becomes a document keyed by its URL. Background jobs
+        pass ``should_stop`` (checked before each page: True stops the
+        import there)."""
         seeds = self.check_urls(urls)
         report = IngestReport()
         with self.web_fetcher() as fetcher:
@@ -281,6 +294,9 @@ class IngestController(BaseController):
                                  delay_seconds=self.settings.URL_CRAWL_DELAY_MS / 1000,
                                  known=lambda url: self._known_page(project_id, url))
             for page in crawler.crawl(seeds, options):
+                if should_stop is not None and should_stop():
+                    report.stopped = True
+                    break
                 report.results.append(self._register_page(project_id, page, metadata,
                                                           on_conflict))
         report.stats = crawler.stats
@@ -297,10 +313,12 @@ class IngestController(BaseController):
                              chunking: Optional[dict] = None) -> ReceivedFile:
         latest = self.document_model.latest_version(project_id, obj.uri)
         if latest is not None and latest.source == DocumentSourceEnum.S3.value and obj.etag \
-                and (latest.source_info or {}).get("etag") == obj.etag:
+                and (latest.source_info or {}).get("etag") == obj.etag and \
+                self._reusable(latest):
             return ReceivedFile(latest.file_name, UploadStatus.UNCHANGED, document=latest,
                                 file_size=latest.file_size, source_uri=obj.uri,
-                                message="The object's ETag did not change.")
+                                message="The object's ETag did not change.",
+                                chunking=chunking)
         file_name = safe_file_name(obj.key)
         try:
             size, file_hash = reader.download(obj, path, self.max_file_size)
@@ -320,10 +338,12 @@ class IngestController(BaseController):
                         exclude: Sequence[str] = (), max_objects: Optional[int] = None,
                         metadata: Optional[dict] = None,
                         on_conflict: str = OnConflictEnum.NEW_VERSION.value,
-                        reader: Optional[S3Reader] = None) -> IngestReport:
+                        reader: Optional[S3Reader] = None,
+                        should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
         """Import the objects under ``prefix`` (or exactly ``keys``) that
         match the globs; each becomes a document keyed ``s3://bucket/key``.
-        Objects whose ETag did not change are not downloaded again."""
+        Objects whose ETag did not change are not downloaded again.
+        ``should_stop`` is checked before each object (as for web pages)."""
         reader = reader or self.s3_reader()
         limit = min(max_objects or self.settings.S3_MAX_OBJECTS, self.settings.S3_MAX_OBJECTS)
         objects, truncated = reader.list_objects(bucket, prefix, keys, include, exclude, limit)
@@ -332,6 +352,9 @@ class IngestController(BaseController):
             report.warnings.append(f"More than {limit} objects match; only the first {limit} "
                                    "were imported (max_objects, S3_MAX_OBJECTS).")
         for index, obj in enumerate(objects):
+            if should_stop is not None and should_stop():
+                report.stopped = True
+                break
             path = os.path.join(work_dir, f"s3-{index}{disk_suffix(obj.key)}")
             report.results.append(self._import_object(project_id, reader, obj, path, metadata,
                                                       on_conflict))
@@ -352,18 +375,24 @@ class IngestController(BaseController):
 
     def sync(self, project: Project, work_dir: str,
                    document_ids: Optional[Sequence[int]] = None,
-                   delete_missing: bool = False) -> IngestReport:
+                   delete_missing: bool = False,
+                   should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
         """Re-read every web and S3 document (the latest version of each):
         unchanged ones stay; changed ones get a new version, processed with
         the chunking options of the one it replaces; gone ones (HTTP 404 /
         410, no such key) are reported, or deleted with ``delete_missing``.
-        Uploaded and text documents have no source to re-read."""
+        Uploaded and text documents have no source to re-read.
+        ``should_stop`` is checked before each document (as for web pages)."""
         targets = self.sync_targets(project.project_id, document_ids)
-        report = IngestReport(stats={"checked": len(targets)})
+        report = IngestReport(stats={"checked": 0})
         fetcher: Optional[WebFetcher] = None
         reader: Optional[S3Reader] = None
         try:
             for index, (external_id, documents) in enumerate(targets.items()):
+                if should_stop is not None and should_stop():
+                    report.stopped = True
+                    break
+                report.stats["checked"] += 1
                 document = documents[0]
                 path = os.path.join(work_dir, f"sync-{index}{disk_suffix(document.file_name)}")
                 if document.source == DocumentSourceEnum.URL.value:
@@ -392,7 +421,7 @@ class IngestController(BaseController):
     def _sync_url(self, project_id: int, fetcher: WebFetcher, document: Document,
                         path: str) -> ReceivedFile:
         url = document.external_id
-        info = document.source_info or {}
+        info = (document.source_info or {}) if self._reusable(document) else {}
         try:
             resource = fetcher.fetch(url, path, self.max_file_size, etag=info.get("etag"),
                                      last_modified=info.get("last_modified"))
@@ -404,7 +433,7 @@ class IngestController(BaseController):
             return item
         page = CrawledPage(url, 0, resource=resource)
         item = self._register_page(project_id, page, None, OnConflictEnum.NEW_VERSION.value,
-                                   previous_chunking(document))
+                                   self._chunking_of(document))
         if item.status == UploadStatus.DUPLICATE:
             # Now the same as another document of the project.
             item.message = f"The page now has the content of document " \
@@ -424,7 +453,7 @@ class IngestController(BaseController):
             item.document = document
             return item
         item = self._import_object(project_id, reader, obj, path, None,
-                                   OnConflictEnum.NEW_VERSION.value, previous_chunking(document))
+                                   OnConflictEnum.NEW_VERSION.value, self._chunking_of(document))
         if item.status == UploadStatus.DUPLICATE:
             item.message = f"The object now has the content of document " \
                            f"{item.document.document_id}; document {document.document_id} " \

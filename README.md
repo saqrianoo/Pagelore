@@ -353,8 +353,9 @@ curl -X POST localhost:8000/api/v1/projects/1/documents \
 
 Every file gets its own result (`indexed`, `duplicate`, `skipped`,
 `unsupported`, `rejected` or `failed`) with a reason. One bad file never
-fails the rest. Send `background=true` to return at once, then poll the
-documents' `status`.
+fails the rest. Send `background=true` to return at once with a `job_id`,
+then poll `GET /api/v1/projects/{id}/jobs/{job_id}`. Jobs live in Postgres,
+so a restart resumes them instead of losing them.
 
 Each vector's payload holds `chunk_id`, `document_id`, `file_name` and
 `chunk_index`. When the format has a location, it also holds it:
@@ -991,6 +992,7 @@ them. These are the main groups:
 | Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `CHUNK_LLM_CONTEXT`, `PARENT_CHUNK_SIZE` |
 | Web pages | `URL_MAX_PAGES`, `URL_CRAWL_DELAY_MS`, `URL_FETCH_TIMEOUT_SECONDS`, `URL_ALLOW_PRIVATE_NETWORKS`, `URL_USER_AGENT` |
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |
+| Background jobs | `JOB_WORKERS`, `JOB_POLL_SECONDS`, `JOB_STALE_SECONDS`, `JOB_MAX_ATTEMPTS`, `JOB_RETENTION_DAYS` |
 | Retrieval | `TEXT_SEARCH_LANGUAGE` |
 | Optional file types | `OCR_LANGUAGES`, `TRANSCRIPTION_PROVIDER`, `TRANSCRIPTION_MODEL` |
 | Docling | `DOCUMENT_EXTRACTOR`, `DOCLING_EXTENSIONS`, `DOCLING_FALLBACK`, `DOCLING_OCR`, `DOCLING_TABLE_STRUCTURE`, `DOCLING_TIMEOUT`, `DOCLING_DEVICE`, `DOCLING_ARTIFACTS_PATH` |
@@ -1131,6 +1133,9 @@ request and response schema. With authentication on, every endpoint except
 | `GET /projects/{id}/documents/{doc}/parents` | Parent chunks (small-to-big) in reading order |
 | `GET /projects/{id}/index` | Whether the index matches the configured vector DB and model |
 | `POST /projects/{id}/reindex` | Rebuild what is stale or failed (`all=true`: every document) |
+| `GET /projects/{id}/jobs` | List background jobs (filter by `status`, `kind`) |
+| `GET /projects/{id}/jobs/{job}` | A job's status, progress, and result or error |
+| `POST /projects/{id}/jobs/{job}/cancel` | Cancel a queued or running job |
 
 </details>
 
@@ -1268,8 +1273,8 @@ The vector DB tests run against every embedded backend that is installed
 - **JavaScript:** web pages are read as served, without running
   JavaScript, so pages that build their content in the browser come back
   mostly empty.
-- **Background imports** (`"background": true`) only log their outcome.
-  Poll the project's documents to follow them.
+- **Background jobs run in the API process** (`JOB_WORKERS` threads). They
+  survive restarts, but there is no separate worker service yet.
 - **Sync** re-reads the documents a project already has. It does not find
   new pages or objects; import the URL or prefix again for those.
 - **BM25 scores** can't be compared across projects with different

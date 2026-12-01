@@ -281,12 +281,18 @@ class ChunkModel(BaseDataModel):
         return list(chunks), total
 
     def get_chunks(self, chunk_ids: List[int], project_id: Optional[int] = None,
-                         project_ids: Optional[Sequence[int]] = None) -> List[DataChunk]:
+                         project_ids: Optional[Sequence[int]] = None,
+                         indexed_only: bool = False) -> List[DataChunk]:
         """Chunks by id (e.g. search hits), in the order of ``chunk_ids``;
-        ids that do not exist (or are in another project) are left out."""
+        ids that do not exist (or are in another project) are left out, and
+        with ``indexed_only`` those of documents not indexed (being
+        processed, or interrupted: their vectors may still be there)."""
         if not chunk_ids:
             return []
         query = select(DataChunk).where(DataChunk.chunk_id.in_(chunk_ids))
+        if indexed_only:
+            query = query.join(Document, Document.document_id == DataChunk.document_id) \
+                .where(Document.status == DocumentStatusEnum.INDEXED.value)
         if project_id is not None:
             query = query.where(DataChunk.project_id == project_id)
         if project_ids is not None:

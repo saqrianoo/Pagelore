@@ -180,6 +180,23 @@ class Settings(BaseSettings):
     # Most objects one request imports.
     S3_MAX_OBJECTS: int = 1000
 
+    # ========================= Background jobs =========================
+    # Requests with background=true are queued in Postgres (the jobs table)
+    # and run by worker threads; a restart resumes them.
+    # Threads of this process that run jobs; 0 = this process runs none
+    # (another process does).
+    JOB_WORKERS: int = 2
+    # Seconds between looks at the queue when idle (new jobs of this process
+    # start at once).
+    JOB_POLL_SECONDS: float = 2
+    # A running job whose worker sent no heartbeat for this long is taken as
+    # dead (the server restarted or crashed): queued again, or failed.
+    JOB_STALE_SECONDS: float = 120
+    # Runs a job gets before an interrupted job is failed instead of queued again.
+    JOB_MAX_ATTEMPTS: int = 3
+    # Finished jobs are deleted after this many days.
+    JOB_RETENTION_DAYS: float = 14
+
     # ========================= Retrieval Config =========================
     # Postgres text search configuration for new projects' keyword index
     # (stemming and stop words): english, arabic, french, ..., or simple (no

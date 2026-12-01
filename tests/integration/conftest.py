@@ -61,6 +61,31 @@ class Api:
         assert response.status_code == expect, response.text
         return response.json()
 
+    def worker(self, **settings):
+        """A job worker (no threads) over the test app; ``settings``
+        override JOB_* values, e.g. JOB_MAX_ATTEMPTS=1."""
+        import main
+        from utils.config import get_settings
+        base = get_settings()
+        merged = base.model_copy(update=settings) if settings else base
+        return main.make_job_worker(self.env.app, merged)
+
+    def run_jobs(self, **settings):
+        """Run every queued job; their ids."""
+        return self.worker(**settings).run_pending()
+
+    def job(self, project_id, job_id, expect=200):
+        response = self.client.get(f"/api/v1/projects/{project_id}/jobs/{job_id}")
+        assert response.status_code == expect, response.text
+        return response.json()
+
+    def run_job(self, project_id, job_id):
+        """Run the queued jobs, then return this one (it must be finished)."""
+        self.run_jobs()
+        job = self.job(project_id, job_id)
+        assert job["status"] in ("succeeded", "failed", "cancelled"), job
+        return job
+
     def sql(self, statement, **params):
         with self.env.engine.connect() as connection:
             return connection.execute(text(statement), params).scalar()

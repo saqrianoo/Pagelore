@@ -8,6 +8,8 @@ class BaseController:
         self.database_dir = os.path.join(self.base_dir, "assets", "database")
         # Uploaded files, one folder per project (FILE_KEEP_ORIGINALS).
         self.files_dir = os.path.join(self.base_dir, "assets", "files")
+        # Files background jobs still need (uploads, text), one folder per job.
+        self.jobs_dir = os.path.join(self.base_dir, "assets", "jobs")
 
     def get_database_path(self, db_name: str) -> str:
         database_path = os.path.join(self.database_dir, db_name)

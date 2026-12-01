@@ -96,7 +96,7 @@ Each scope includes the ones before it.
 | Scope | Can |
 |---|---|
 | `read` | Every `GET`, plus retrieval (`POST /projects/{id}/retrieve`, `POST /retrieve`), `POST /rerank` and `POST /embeddings` |
-| `write` | Also create, change and delete projects and documents, and use the LLM, evaluation and preview endpoints |
+| `write` | Also create, change and delete projects and documents, cancel background jobs, and use the LLM, evaluation and preview endpoints |
 | `admin` | Also manage API keys (`/auth/keys`) and use the raw vector DB API (`/vectordb`), which isn't tied to projects |
 
 An app that only searches needs a `read` key. Use `write` for the service

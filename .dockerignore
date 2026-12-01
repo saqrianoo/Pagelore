@@ -6,6 +6,7 @@
 **/.env.*
 !**/.env.example
 src/assets/database
+src/assets/jobs
 # local Alembic config (holds the DB password)
 src/models/db_schemes/*/alembic.ini
 docker/env

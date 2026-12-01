@@ -243,6 +243,19 @@ class VectorDBController(BaseController):
                     f"'{entry.collection_name}' stores {entry.embedding_size}-d vectors."
                 )
 
+    def embed_texts(self, collection_name: str, texts: List[str]) -> List[list]:
+        """The vectors of ``texts``, for the collection (whose embedding model
+        must be the configured one)."""
+        return self._embed(self._resolve(collection_name), texts)
+
+    def _embed(self, entry, texts: List[str]) -> List[list]:
+        self._check_model(entry)
+        embedded = self.embedding_client.embed_documents(texts)
+        if len(embedded) != len(texts):
+            raise EmbeddingError(f"The embedding provider returned {len(embedded)} vectors "
+                                 f"for {len(texts)} texts.")
+        return embedded
+
     def _insert_records(self, collection_name: str, records: List[dict],
                               texts: Optional[List[Optional[str]]],
                               vectors: Optional[List[Optional[list]]],
@@ -263,15 +276,11 @@ class VectorDBController(BaseController):
 
         text_indexes = [i for i in range(n) if texts[i] is not None]
         if text_indexes:
-            self._check_model(entry)
-            embedded = self.embedding_client.embed_documents([
+            embedded = self._embed(entry, [
                 embedding_texts[i] if embedding_texts is not None and embedding_texts[i]
                 else texts[i]
                 for i in text_indexes
             ])
-            if len(embedded) != len(text_indexes):
-                raise EmbeddingError(f"The embedding provider returned {len(embedded)} vectors "
-                                 f"for {len(text_indexes)} texts.")
             records = list(records)
             for i, vector in zip(text_indexes, embedded):
                 vectors[i] = vector
