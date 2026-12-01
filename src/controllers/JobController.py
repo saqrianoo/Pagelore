@@ -4,9 +4,9 @@ each kind of job (``run``).
 A job's payload holds what it needs to run again from the start: the
 request's options, and for uploads and text the documents already created
 and the folder (under ``assets/jobs``) holding their files. Running again is
-safe: documents this job already processed (``documents.job_id``) are not
-processed twice, and web / S3 imports find what they stored before
-(duplicate, unchanged).
+safe: documents this job already indexed (``documents.job_id``) are not
+processed twice (those it failed on are tried again), and web / S3 imports
+find what they stored before (duplicate, unchanged).
 
 Synchronous: routes call it from the threadpool, workers from their threads.
 """
@@ -15,7 +15,8 @@ import os
 import shutil
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .DataController import ReceivedFile, UploadStatus
@@ -37,8 +38,6 @@ from stores.sources.web import CrawlOptions
 # Errors whose message is meant for API users (no internals or secrets).
 USER_ERRORS = (SourceError, ChunkingError, LoaderError, ProcessingError, ProjectNotFoundError,
                DocumentNotFoundError, DocumentBusyError, ReindexConflictError)
-
-DONE = (DocumentStatusEnum.INDEXED.value, DocumentStatusEnum.FAILED.value)
 
 # Staging folders no unfinished job names are deleted after this long.
 ORPHAN_SECONDS = 3600
@@ -111,11 +110,11 @@ def _document_summary(document: Document) -> Dict[str, Any]:
             "error": document.error}
 
 
-def _counts(statuses: Sequence[str]) -> Dict[str, int]:
-    counts: Dict[str, int] = {}
-    for status in statuses:
-        counts[status] = counts.get(status, 0) + 1
-    return counts
+def done_by(run: JobRun, document: Optional[Document]) -> bool:
+    """An earlier run of this job indexed the document (a failure noted on
+    it, or a document it failed on, is processed again)."""
+    return document is not None and document.job_id == run.job_id and \
+        document.status == DocumentStatusEnum.INDEXED.value and not document.error
 
 
 class JobController(BaseController):
@@ -253,8 +252,9 @@ class JobController(BaseController):
 
     # Uploads and text: documents already created, files in the staging folder.
 
-    def _received_item(self, run: JobRun, entry: Dict[str, Any], work_dir: str) -> ReceivedFile:
-        document = self.document_model.get_document(run.project_id, entry["document_id"])
+    @staticmethod
+    def _received_item(entry: Dict[str, Any], document: Optional[Document],
+                       work_dir: str) -> ReceivedFile:
         path = os.path.join(work_dir, entry["path"]) if entry.get("path") else None
         item = ReceivedFile(entry["file_name"], UploadStatus.CREATED, path=path,
                             file_size=entry.get("file_size"), document=document,
@@ -267,17 +267,16 @@ class JobController(BaseController):
                            "processed."
         elif document.status == DocumentStatusEnum.INDEXED.value:
             item.status = UploadStatus.INDEXED  # by an earlier run, or a request
-        elif document.status == DocumentStatusEnum.FAILED.value and \
-                document.job_id == run.job_id:
-            item.status = UploadStatus.FAILED   # an earlier run of this job
-            item.message = document.error
         return item
 
     def _run_received(self, run: JobRun) -> Dict[str, Any]:
         project = self.processor.get_project(run.project_id)
         work_dir = self.staging_path(run.payload["work_dir"])
-        received = [self._received_item(run, entry, work_dir)
-                    for entry in run.payload.get("items", [])]
+        entries = run.payload.get("items", [])
+        documents = {d.document_id: d for d in self.document_model.get_documents(
+            [entry["document_id"] for entry in entries]) if d.project_id == run.project_id}
+        received = [self._received_item(entry, documents.get(entry["document_id"]), work_dir)
+                    for entry in entries]
         return self._process(run, project, received, run.payload.get("chunking"))
 
     def _process(self, run: JobRun, project: Project, received: List[ReceivedFile],
@@ -285,25 +284,18 @@ class JobController(BaseController):
                        process: bool = True, warnings: Sequence[str] = ()) -> Dict[str, Any]:
         """Process what was received (skipping what this job already did)
         and sum it up."""
-        for item in received:
-            document = item.document
-            if item.status != UploadStatus.CREATED and document is not None and \
-                    document.job_id == run.job_id and document.status in DONE:
-                # Met again by a web / S3 import run again: done before.
-                item.status = UploadStatus.INDEXED if document.status == \
-                    DocumentStatusEnum.INDEXED.value else UploadStatus.FAILED
-                item.message = document.error
+        done = [item for item in received if done_by(run, item.document)]
+        for item in done:
+            # Indexed by an earlier run (met again by a web / S3 import).
+            item.status = UploadStatus.INDEXED
         to_process = self.ingest.select_for_processing(received) if process else []
-        progress = Progress(run, total=len(to_process))
-        for item in received:
-            if item.document is not None and item.document.job_id == run.job_id and \
-                    item.status in (UploadStatus.INDEXED, UploadStatus.FAILED):
-                progress.data["total"] += 1
-                progress.count(item.document)
+        progress = Progress(run, total=len(to_process) + len(done))
+        for item in done:
+            progress.count(item.document)
         progress.report()
 
         def result() -> Dict[str, Any]:
-            data = {"counts": _counts([item.status for item in received]),
+            data = {"counts": dict(Counter(item.status for item in received)),
                     "results": [_item_summary(item) for item in received]}
             if report is not None:
                 data["stats"] = report.stats
@@ -356,8 +348,8 @@ class JobController(BaseController):
         project = self.processor.get_project(run.project_id)
         documents = [d for d in self.document_model.get_documents(payload["document_ids"])
                      if d.project_id == run.project_id]
-        done = [d for d in documents if d.job_id == run.job_id and d.status in DONE]
-        todo = [d for d in documents if not (d.job_id == run.job_id and d.status in DONE)]
+        done = [d for d in documents if done_by(run, d)]
+        todo = [d for d in documents if not done_by(run, d)]
         progress = Progress(run, total=len(documents))
         for document in done:
             progress.count(document)
@@ -367,7 +359,7 @@ class JobController(BaseController):
                                              payload.get("force", False),
                                              run.should_stop, progress.document)
         finished = done + results
-        result = {"counts": _counts([d.status for d in finished]),
+        result = {"counts": dict(Counter(d.status for d in finished)),
                   "results": [_document_summary(d) for d in finished]}
         if len(results) < len(todo):
             raise JobStopped(result)
@@ -377,9 +369,10 @@ class JobController(BaseController):
         payload = run.payload
         project = self.processor.get_project(run.project_id)
         document = self.processor.get_document(run.project_id, payload["document_id"])
-        if document.job_id == run.job_id and document.status in DONE:
-            pass  # an earlier run of this job processed it
-        else:
+        if not done_by(run, document):  # else an earlier run of this job did it
+            # Options it cannot use fail the job (``process`` would raise them
+            # before recording anything on the document).
+            self.processor.chunking_config(project, payload.get("chunking"))
             run.report({"stage": "processing", "total": 1, "done": 0})
             try:
                 document = self.processor.process(project, document, None,
@@ -396,7 +389,3 @@ class JobController(BaseController):
                 document.error or "").startswith("Re-processing failed"):
             raise JobFailed(document.error or "Processing failed.", result)
         return result
-
-
-def crawl_payload(crawl: CrawlOptions) -> Dict[str, Any]:
-    return asdict(crawl)

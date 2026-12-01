@@ -380,8 +380,12 @@ class ProcessController(BaseController):
         contexts = self._chunk_contexts(document, loaded, chunks) if config.llm_context \
             else [None] * len(chunks)
 
-        # Re-processing: drop the previous chunks and vectors first.
+        # Re-processing: drop the previous chunks and vectors first. The
+        # document stops counting as indexed into the collection before they
+        # go, so a job interrupted from here on does not keep it ``indexed``.
         progress["written"] = True
+        if document.collection_id is not None:
+            self.document_model.update_document(document.document_id, collection_id=None)
         self._cleanup(project, document)
 
         parents = self._parents(loaded, chunks, config)

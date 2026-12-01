@@ -406,8 +406,9 @@ class DocumentModel(BaseDataModel):
                                    force: bool = False) -> Optional[Tuple[Document, str]]:
         """Mark a document ``processing`` unless it already is (``force``
         takes it anyway, e.g. after a crash), recording the background job
-        that took it (``current_job_id``). Returns ``(document, previous
-        status)``, or None if it is busy or gone."""
+        that took it (``current_job_id``) and the status it had (what an
+        interrupted job puts back). Returns ``(document, previous status)``,
+        or None if it is busy or gone."""
         with self.db_client() as session:
             with session.begin():
                 document = session.get(Document, document_id, with_for_update=True)
@@ -417,6 +418,9 @@ class DocumentModel(BaseDataModel):
                 if previous == DocumentStatusEnum.PROCESSING.value and not force:
                     return None
                 document.status = DocumentStatusEnum.PROCESSING.value
+                if previous != DocumentStatusEnum.PROCESSING.value:
+                    # (Taken over with ``force``: what it had before stays.)
+                    document.previous_status = previous
                 # The background job doing it (None: a request).
                 document.job_id = current_job_id.get()
             session.refresh(document)

@@ -66,6 +66,10 @@ class Document(SQLAlchemyBase):
     # interrupted by a restart resets the documents it left ``processing``.
     job_id = Column(Integer, ForeignKey("jobs.job_id", ondelete="SET NULL"), nullable=True,
                     index=True)
+    # The status it had when it was last claimed for processing. A job
+    # interrupted by a restart puts it back: an indexed document whose index
+    # was not replaced yet (``collection_id`` still set) stays indexed.
+    previous_status = Column(String(16), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),

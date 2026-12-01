@@ -7,7 +7,11 @@
   requeues jobs whose worker died (no heartbeat for ``JOB_STALE_SECONDS``)
   and, hourly, deletes old finished jobs and orphaned staging folders.
 - ``stop`` lets each running job finish its current document, then puts
-  the job back in the queue (that run does not count as an attempt).
+  the job back in the queue (that run does not count as an attempt). A
+  document still running when ``stop`` gives up fails as the app closes its
+  clients under it; the job, back in the queue (or requeued once its
+  heartbeat is stale), processes it again: a job skips only the documents
+  it indexed.
 
 Tests use ``run_once`` / ``run_pending`` instead of threads.
 """
@@ -74,7 +78,9 @@ class JobWorker:
 
     def stop(self, timeout: float = 8.0) -> None:
         """Stop the threads; running jobs stop after their current document
-        and go back to the queue. Waits up to ``timeout`` seconds."""
+        and go back to the queue. Waits up to ``timeout`` seconds: a document
+        still processing then fails when the clients close, and is processed
+        again when its job resumes."""
         if not self._threads:
             return
         self._stopping.set()

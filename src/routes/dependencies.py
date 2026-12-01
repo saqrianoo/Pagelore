@@ -143,6 +143,15 @@ def get_job_controller(request: Request) -> JobController:
     return build_job_controller(request.app.state)
 
 
+def get_job_model(request: Request) -> JobModel:
+    """Only the jobs table: what polling needs (no clients, no controllers)."""
+    return JobModel.create_instance(db_client=get_db_client(request))
+
+
+def get_project_model(request: Request) -> ProjectModel:
+    return ProjectModel.create_instance(db_client=get_db_client(request))
+
+
 def get_auth_controller(request: Request) -> AuthController:
     db_client = get_db_client(request)
     return AuthController(api_key_model=ApiKeyModel.create_instance(db_client=db_client),

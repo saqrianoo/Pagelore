@@ -151,6 +151,29 @@ class IngestController(BaseController):
             document.document_id, source_info={**(document.source_info or {}), **info})
         item.document = updated or document
 
+    def _reusable(self, document: Document) -> bool:
+        """Whether an import can keep a stored document without fetching it
+        again (a conditional request, an unchanged ETag): it needs no
+        processing, or its original is kept for it. A document stored but
+        not processed by an earlier run, without ``FILE_KEEP_ORIGINALS``,
+        has only the file that run downloaded, which is gone."""
+        if document.status not in (DocumentStatusEnum.PENDING.value,
+                                   DocumentStatusEnum.FAILED.value):
+            return True
+        return self.data.get_document_file_path(document) is not None
+
+    def _chunking_of(self, document: Document) -> Optional[dict]:
+        """The chunking options a sync processes a document's new version
+        with: those it was indexed with, or, for a version not processed yet
+        (stored by a sync that stopped before), those of the one before."""
+        chunking = previous_chunking(document)
+        if chunking is None:
+            for older in reversed(self.document_model.older_versions(document)):
+                chunking = previous_chunking(older)
+                if chunking is not None:
+                    break
+        return chunking
+
     @staticmethod
     def _failed(name: str, error: SourceError, source_uri: Optional[str]) -> ReceivedFile:
         status = UploadStatus.MISSING if isinstance(error, SourceMissingError) \
@@ -216,7 +239,8 @@ class IngestController(BaseController):
 
     def _known_page(self, project_id: int, url: str) -> Optional[KnownPage]:
         latest = self.document_model.latest_version(project_id, url)
-        if latest is None or latest.source != DocumentSourceEnum.URL.value:
+        if latest is None or latest.source != DocumentSourceEnum.URL.value or \
+                not self._reusable(latest):
             return None
         info = latest.source_info or {}
         if not info.get("etag") and not info.get("last_modified"):
@@ -238,7 +262,8 @@ class IngestController(BaseController):
             latest = self.document_model.latest_version(project_id, page.url)
             return ReceivedFile(latest.file_name, UploadStatus.UNCHANGED, document=latest,
                                 file_size=latest.file_size, source_uri=resource.final_url,
-                                message="Not modified since it was fetched (HTTP 304).")
+                                message="Not modified since it was fetched (HTTP 304).",
+                                chunking=chunking)
         file_name = safe_file_name(file_name_for_url(resource.final_url, resource.content_type,
                                                      self.data.loader_factory.is_supported))
         info = {**resource.info(), "fetched_at": _now()}
@@ -280,10 +305,12 @@ class IngestController(BaseController):
                              chunking: Optional[dict] = None) -> ReceivedFile:
         latest = self.document_model.latest_version(project_id, obj.uri)
         if latest is not None and latest.source == DocumentSourceEnum.S3.value and obj.etag \
-                and (latest.source_info or {}).get("etag") == obj.etag:
+                and (latest.source_info or {}).get("etag") == obj.etag and \
+                self._reusable(latest):
             return ReceivedFile(latest.file_name, UploadStatus.UNCHANGED, document=latest,
                                 file_size=latest.file_size, source_uri=obj.uri,
-                                message="The object's ETag did not change.")
+                                message="The object's ETag did not change.",
+                                chunking=chunking)
         file_name = safe_file_name(obj.key)
         try:
             size, file_hash = reader.download(obj, path, self.max_file_size)
@@ -375,7 +402,7 @@ class IngestController(BaseController):
     def _sync_url(self, project_id: int, fetcher: WebFetcher, document: Document,
                         path: str) -> ReceivedFile:
         url = document.external_id
-        info = document.source_info or {}
+        info = (document.source_info or {}) if self._reusable(document) else {}
         try:
             resource = fetcher.fetch(url, path, self.max_file_size, etag=info.get("etag"),
                                      last_modified=info.get("last_modified"))
@@ -387,7 +414,7 @@ class IngestController(BaseController):
             return item
         page = CrawledPage(url, 0, resource=resource)
         item = self._register_page(project_id, page, None, OnConflictEnum.NEW_VERSION.value,
-                                   previous_chunking(document))
+                                   self._chunking_of(document))
         if item.status == UploadStatus.DUPLICATE:
             # Now the same as another document of the project.
             item.message = f"The page now has the content of document " \
@@ -407,7 +434,7 @@ class IngestController(BaseController):
             item.document = document
             return item
         item = self._import_object(project_id, reader, obj, path, None,
-                                   OnConflictEnum.NEW_VERSION.value, previous_chunking(document))
+                                   OnConflictEnum.NEW_VERSION.value, self._chunking_of(document))
         if item.status == UploadStatus.DUPLICATE:
             item.message = f"The object now has the content of document " \
                            f"{item.document.document_id}; document {document.document_id} " \

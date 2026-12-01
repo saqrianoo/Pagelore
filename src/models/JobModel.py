@@ -2,7 +2,7 @@ from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy import and_, case, delete, func, literal, select, tuple_, update
 from sqlalchemy.orm import defer
 
 from .BaseDataModel import BaseDataModel
@@ -16,6 +16,9 @@ current_job_id: ContextVar[Optional[int]] = ContextVar("current_job_id", default
 
 FINISHED = [JobStatusEnum.SUCCEEDED.value, JobStatusEnum.FAILED.value,
             JobStatusEnum.CANCELLED.value]
+
+# Jobs whose payload lists documents created before the job ran.
+RECEIVED_KINDS = (JobKindEnum.UPLOAD.value, JobKindEnum.TEXT.value)
 
 
 class JobModel(BaseDataModel):
@@ -88,6 +91,9 @@ class JobModel(BaseDataModel):
                     job.status = JobStatusEnum.CANCELLED.value
                     job.finished_at = func.now()
                     job.cancel_requested = True
+                    self._fail_unprocessed(session, job.kind, job.payload,
+                                           f"Job {job.job_id} was cancelled before this "
+                                           "document was processed.")
                 elif job.status == JobStatusEnum.RUNNING.value:
                     job.cancel_requested = True
             session.refresh(job)
@@ -155,21 +161,28 @@ class JobModel(BaseDataModel):
                                   "finished_at": func.now()}
         if progress is not None:
             values["progress"] = self.strip_nul(progress)
+        status = JobStatusEnum(status)
         with self.db_client() as session:
             with session.begin():
-                done = session.execute(
+                row = session.execute(
                     update(Job)
                     .where(Job.job_id == job_id, Job.worker_id == worker_id,
                            Job.status == JobStatusEnum.RUNNING.value)
                     .values(**values)
-                ).rowcount
-                if done:
+                    .returning(Job.kind, Job.payload)
+                ).first()
+                if row is not None:
                     # Documents it claimed and did not finish (a crash in
                     # between, or an error outside ``process``).
-                    self._reset_documents(session, job_id, DocumentStatusEnum.FAILED,
-                                          f"Job {job_id} stopped before this document "
-                                          "was processed.")
-        return bool(done)
+                    self._reset_documents(session, job_id, f"Job {job_id} stopped before "
+                                          "this document was processed.", final=True)
+                    if status != JobStatusEnum.SUCCEEDED:
+                        verb = "was cancelled" if status == JobStatusEnum.CANCELLED \
+                            else "failed"
+                        self._fail_unprocessed(session, row.kind, row.payload,
+                                               f"Job {job_id} {verb} before this document "
+                                               "was processed.")
+        return row is not None
 
     def release(self, job_id: int, worker_id: str) -> bool:
         """Put a running job back in the queue (the worker is shutting
@@ -184,15 +197,17 @@ class JobModel(BaseDataModel):
                             attempts=func.greatest(Job.attempts - 1, 0))
                 ).rowcount
                 if done:
-                    self._reset_documents(session, job_id, DocumentStatusEnum.PENDING)
+                    self._reset_documents(session, job_id, f"Job {job_id} stopped (the "
+                                          "worker shut down) while processing this "
+                                          "document.", final=False)
         return bool(done)
 
     def recover_stale(self, stale_seconds: float,
                       max_attempts: int) -> List[Tuple[int, str, Optional[dict]]]:
         """Running jobs whose heartbeat is older than ``stale_seconds`` (their
         process died): queued again, or failed after ``max_attempts`` runs.
-        The documents they left ``processing`` go back to ``pending`` (or
-        ``failed``). Returns (job_id, new status, payload) for each."""
+        The documents they left ``processing`` get their status back (see
+        ``_reset_documents``). Returns (job_id, new status, payload) for each."""
         recovered = []
         with self.db_client() as session:
             with session.begin():
@@ -212,12 +227,18 @@ class JobModel(BaseDataModel):
                             job.error = (f"Interrupted {job.attempts} time(s) (the server "
                                          "restarted or the worker stopped responding); "
                                          "not retried (JOB_MAX_ATTEMPTS).")
-                        self._reset_documents(session, job.job_id, DocumentStatusEnum.FAILED,
+                        self._reset_documents(session, job.job_id,
                                               f"Job {job.job_id} was interrupted while "
-                                              "processing this document.")
+                                              "processing this document.", final=True)
+                        verb = "was cancelled" if job.cancel_requested else "was interrupted"
+                        self._fail_unprocessed(session, job.kind, job.payload,
+                                               f"Job {job.job_id} {verb} before this "
+                                               "document was processed.")
                     else:
                         job.status = JobStatusEnum.QUEUED.value
-                        self._reset_documents(session, job.job_id, DocumentStatusEnum.PENDING)
+                        self._reset_documents(session, job.job_id,
+                                              f"Job {job.job_id} was interrupted while "
+                                              "processing this document.", final=False)
                     recovered.append((job.job_id, job.status, job.payload))
         return recovered
 
@@ -242,11 +263,50 @@ class JobModel(BaseDataModel):
         return names | {work_dir for _, work_dir in rows if work_dir}
 
     @staticmethod
-    def _reset_documents(session, job_id: int, status: DocumentStatusEnum,
-                         error: Optional[str] = None) -> None:
+    def _reset_documents(session, job_id: int, error: str, final: bool) -> None:
+        """The documents a job left ``processing`` (it stopped or died on
+        them). One that was indexed and whose index was not replaced yet
+        (``collection_id`` still set) stays indexed: when the job is
+        ``final`` (it will not run again) with the failure noted. Otherwise
+        it is ``failed`` with ``error``, or, when the job is queued again
+        and it was only stored before, ``pending``. A job queued again lets
+        go of them (``job_id``), so it processes them again."""
+        indexed = DocumentStatusEnum.INDEXED.value
+        intact = and_(Document.previous_status == indexed, Document.collection_id.isnot(None))
+        if final:
+            status = case((intact, indexed), else_=DocumentStatusEnum.FAILED.value)
+            message = case((intact, literal(f"Re-processing failed: {error}")), else_=error)
+            values = {"status": status, "error": message}
+        else:
+            was_pending = func.coalesce(Document.previous_status,
+                                        DocumentStatusEnum.PENDING.value) == \
+                DocumentStatusEnum.PENDING.value
+            status = case((intact, indexed), (was_pending, DocumentStatusEnum.PENDING.value),
+                          else_=DocumentStatusEnum.FAILED.value)
+            message = case((intact, Document.error), (was_pending, None), else_=error)
+            values = {"status": status, "error": message, "job_id": None}
         session.execute(
             update(Document)
             .where(Document.job_id == job_id,
                    Document.status == DocumentStatusEnum.PROCESSING.value)
-            .values(status=status.value, error=error)
+            .values(**values)
+        )
+
+    @staticmethod
+    def _fail_unprocessed(session, kind: str, payload: Optional[Dict[str, Any]],
+                          error: str) -> None:
+        """An upload / text job that ends without having processed all its
+        documents: those still ``pending`` (created by its request, never
+        processed) are ``failed`` with ``error``, not left waiting."""
+        if kind not in RECEIVED_KINDS or not payload:
+            return
+        ids = [entry["document_id"] for entry in payload.get("items", [])
+               if entry.get("document_id") is not None]
+        if not ids:
+            return
+        session.execute(
+            update(Document)
+            .where(Document.document_id.in_(ids),
+                   Document.status == DocumentStatusEnum.PENDING.value)
+            .values(status=DocumentStatusEnum.FAILED.value, error=error)
         )

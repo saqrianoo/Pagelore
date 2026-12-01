@@ -5,9 +5,10 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from starlette.concurrency import run_in_threadpool
 
-from controllers import JobController, ProjectController
+from controllers import JobController
+from models import JobModel, ProjectModel
 from .auth import Authorize
-from .dependencies import get_job_controller, get_project_controller
+from .dependencies import get_job_controller, get_job_model, get_project_model
 from .schemas.jobs import JobKind, JobListResponse, JobResponse, JobStatus
 
 jobs_router = APIRouter(
@@ -17,7 +18,9 @@ jobs_router = APIRouter(
 )
 
 Jobs = Annotated[JobController, Depends(get_job_controller)]
-Projects = Annotated[ProjectController, Depends(get_project_controller)]
+# Reading jobs (polled often) needs only the tables, not the controllers.
+JobTable = Annotated[JobModel, Depends(get_job_model)]
+ProjectTable = Annotated[ProjectModel, Depends(get_project_model)]
 ProjectId = Annotated[int, Path(ge=1)]
 JobId = Annotated[int, Path(ge=1)]
 
@@ -31,17 +34,17 @@ def _not_found(project_id: int, job_id: int) -> HTTPException:
 
 @jobs_router.get("/{project_id}/jobs", response_model=JobListResponse,
                  responses={404: {"description": "Project not found."}})
-async def list_jobs(project_id: ProjectId, jobs: Jobs, projects: Projects,
+async def list_jobs(project_id: ProjectId, jobs: JobTable, projects: ProjectTable,
                     status_: Annotated[Optional[JobStatus], Query(alias="status")] = None,
                     kind: Optional[JobKind] = None,
                     page: Annotated[int, Query(ge=1)] = 1,
                     page_size: Annotated[int, Query(ge=1, le=200)] = 50):
     """The project's jobs, newest first. Finished jobs are kept for
     JOB_RETENTION_DAYS."""
-    if await run_in_threadpool(projects.project_model.get_project, project_id) is None:
+    if await run_in_threadpool(projects.get_project, project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"Project {project_id} not found.")
-    items, total = await run_in_threadpool(jobs.job_model.list_jobs, project_id, status_, kind,
+    items, total = await run_in_threadpool(jobs.list_jobs, project_id, status_, kind,
                                            page, page_size)
     return {"jobs": [job.to_dict(with_result=False) for job in items], "total": total,
             "page": page, "page_size": page_size}
@@ -49,10 +52,10 @@ async def list_jobs(project_id: ProjectId, jobs: Jobs, projects: Projects,
 
 @jobs_router.get("/{project_id}/jobs/{job_id}", response_model=JobResponse,
                  responses=JOB_NOT_FOUND)
-async def get_job(project_id: ProjectId, job_id: JobId, jobs: Jobs):
+async def get_job(project_id: ProjectId, job_id: JobId, jobs: JobTable):
     """A job: its status, progress while it runs, and its result or error
     when it ends."""
-    job = await run_in_threadpool(jobs.job_model.get_job, project_id, job_id)
+    job = await run_in_threadpool(jobs.get_job, project_id, job_id)
     if job is None:
         raise _not_found(project_id, job_id)
     return job.to_dict()
