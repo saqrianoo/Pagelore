@@ -16,31 +16,27 @@ import shutil
 import time
 import uuid
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .DataController import ReceivedFile, UploadStatus
 from .IngestController import IngestController, IngestReport
 from .BaseController import BaseController
-from .ProcessController import (DocumentBusyError, DocumentNotFoundError, ProcessingError,
-                                ReindexConflictError)
-from .ProjectController import ProjectNotFoundError
+from .ProcessController import DocumentBusyError, JobLostError
+from .UserErrors import USER_ERRORS
 from models import JobModel
 from models.db_schemes import Document, Job, Project
 from models.enums import DocumentStatusEnum, JobKindEnum, JobStatusEnum
-from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
 from stores.llm.LLMInterface import LLMError
-from stores.loaders.LoaderInterface import LoaderError
-from stores.sources.SourceErrors import SourceError
 from stores.sources.web import CrawlOptions
-
-# Errors whose message is meant for API users (no internals or secrets).
-USER_ERRORS = (SourceError, ChunkingError, LoaderError, ProcessingError, ProjectNotFoundError,
-               DocumentNotFoundError, DocumentBusyError, ReindexConflictError)
 
 # Staging folders no unfinished job names are deleted after this long.
 ORPHAN_SECONDS = 3600
+
+# An import reports how far it got (which also notices a cancel request) at
+# most this often.
+IMPORT_REPORT_SECONDS = 1.0
 
 
 class JobStopped(Exception):
@@ -73,6 +69,30 @@ class JobRun:
     should_stop: Callable[[], bool]
     # Stores the job's progress (a dict).
     report: Callable[[Dict[str, Any]], None]
+    # This run's own folder under ``job-<id>`` (a run that lost the job may
+    # still be working in its folder).
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    # A document it processed failed, or kept its index with the failure
+    # noted (the worker requeues a job broken by its shutdown).
+    broken: bool = False
+
+    def importing(self) -> Callable[[], bool]:
+        """``should_stop`` for an import, checked before each page, object
+        or document: also reports how far it got (which notices a cancel
+        request), at most every ``IMPORT_REPORT_SECONDS``."""
+        imported = 0
+        reported: Optional[float] = None
+
+        def stop() -> bool:
+            nonlocal imported, reported
+            now = time.monotonic()
+            if reported is None or now - reported >= IMPORT_REPORT_SECONDS:
+                reported = now
+                self.report({"stage": "importing", "imported": imported})
+            imported += 1
+            return self.should_stop()
+
+        return stop
 
 
 class Progress:
@@ -91,6 +111,9 @@ class Progress:
             self.data["failed"] += 1
 
     def document(self, document: Document) -> None:
+        """A document this run processed."""
+        if document.status != DocumentStatusEnum.INDEXED.value or document.error:
+            self.run.broken = True
         self.count(document)
         self.report()
 
@@ -141,9 +164,10 @@ class JobController(BaseController):
     def staging_path(self, name: str) -> str:
         return os.path.join(self.jobs_dir, os.path.basename(name))
 
-    def _run_dir(self, job_id: int) -> str:
-        """A job's folder for what it downloads (emptied at every run)."""
-        path = self.staging_path(f"job-{job_id}")
+    def _run_dir(self, run: JobRun) -> str:
+        """The folder this run downloads into: ``job-<id>/<run_id>``
+        (deleted when the run ends; ``job-<id>`` when the job finishes)."""
+        path = os.path.join(self.staging_path(f"job-{run.job_id}"), run.run_id)
         shutil.rmtree(path, ignore_errors=True)
         os.makedirs(path)
         return path
@@ -234,7 +258,8 @@ class JobController(BaseController):
         try:
             return runner(run)
         finally:
-            shutil.rmtree(self.staging_path(f"job-{run.job_id}"), ignore_errors=True)
+            shutil.rmtree(os.path.join(self.staging_path(f"job-{run.job_id}"), run.run_id),
+                          ignore_errors=True)
 
     def error_message(self, job_id: int, error: Exception) -> str:
         """What the job's ``error`` says: user errors as they are, provider
@@ -289,10 +314,7 @@ class JobController(BaseController):
             # Indexed by an earlier run (met again by a web / S3 import).
             item.status = UploadStatus.INDEXED
         to_process = self.ingest.select_for_processing(received) if process else []
-        progress = Progress(run, total=len(to_process) + len(done))
-        for item in done:
-            progress.count(item.document)
-        progress.report()
+        progress = self._progress(run, [item.document for item in done], len(to_process))
 
         def result() -> Dict[str, Any]:
             data = {"counts": dict(Counter(item.status for item in received)),
@@ -302,10 +324,22 @@ class JobController(BaseController):
             data["warnings"] = list(warnings) + (report.warnings if report else [])
             return data
 
+        if report is not None and report.stopped:  # cancelled (or stopping) mid-import
+            raise JobStopped(result())
         if to_process and not self.ingest.process_received(
                 project, received, chunking, run.should_stop, progress.document):
             raise JobStopped(result())
         return result()
+
+    @staticmethod
+    def _progress(run: JobRun, done: List[Document], todo: int) -> Progress:
+        """The progress of a run: ``done`` (by an earlier run) counted, and
+        ``todo`` documents to go; reported."""
+        progress = Progress(run, total=len(done) + todo)
+        for document in done:
+            progress.count(document)
+        progress.report()
+        return progress
 
     # Web pages, S3, sync: imported by the job (again, when it runs again).
 
@@ -315,8 +349,8 @@ class JobController(BaseController):
         run.report({"stage": "importing"})
         report = self.ingest.ingest_urls(run.project_id, payload["urls"],
                                          CrawlOptions(**payload.get("crawl", {})),
-                                         self._run_dir(run.job_id), payload.get("metadata"),
-                                         payload["on_conflict"])
+                                         self._run_dir(run), payload.get("metadata"),
+                                         payload["on_conflict"], should_stop=run.importing())
         return self._process(run, project, report.results, payload.get("chunking"), report,
                              payload.get("process", True), payload.get("warnings", []))
 
@@ -325,10 +359,11 @@ class JobController(BaseController):
         project = self.processor.get_project(run.project_id)
         run.report({"stage": "importing"})
         report = self.ingest.ingest_s3(run.project_id, payload["bucket"],
-                                       self._run_dir(run.job_id), payload.get("prefix", ""),
+                                       self._run_dir(run), payload.get("prefix", ""),
                                        payload.get("keys"), payload.get("include", []),
                                        payload.get("exclude", []), payload.get("max_objects"),
-                                       payload.get("metadata"), payload["on_conflict"])
+                                       payload.get("metadata"), payload["on_conflict"],
+                                       should_stop=run.importing())
         return self._process(run, project, report.results, payload.get("chunking"), report,
                              payload.get("process", True))
 
@@ -336,9 +371,9 @@ class JobController(BaseController):
         payload = run.payload
         project = self.processor.get_project(run.project_id)
         run.report({"stage": "importing"})
-        report = self.ingest.sync(project, self._run_dir(run.job_id),
-                                  payload.get("document_ids"),
-                                  payload.get("delete_missing", False))
+        report = self.ingest.sync(project, self._run_dir(run), payload.get("document_ids"),
+                                  payload.get("delete_missing", False),
+                                  should_stop=run.importing())
         return self._process(run, project, report.results, None, report)
 
     # Re-processing documents the project has.
@@ -346,19 +381,18 @@ class JobController(BaseController):
     def _run_reindex(self, run: JobRun) -> Dict[str, Any]:
         payload = run.payload
         project = self.processor.get_project(run.project_id)
-        documents = [d for d in self.document_model.get_documents(payload["document_ids"])
-                     if d.project_id == run.project_id]
+        found = {d.document_id: d for d in self.document_model.get_documents(
+            payload["document_ids"]) if d.project_id == run.project_id}
+        documents = [found[i] for i in payload["document_ids"] if i in found]  # in order
         done = [d for d in documents if done_by(run, d)]
         todo = [d for d in documents if not done_by(run, d)]
-        progress = Progress(run, total=len(documents))
-        for document in done:
-            progress.count(document)
-        progress.report()
+        progress = self._progress(run, done, len(todo))
         results = self.processor.run_reindex(project, todo, payload.get("chunking"),
                                              payload.get("reload", False),
                                              payload.get("force", False),
                                              run.should_stop, progress.document)
-        finished = done + results
+        latest = {d.document_id: d for d in done + results}
+        finished = [latest[d.document_id] for d in documents if d.document_id in latest]
         result = {"counts": dict(Counter(d.status for d in finished)),
                   "results": [_document_summary(d) for d in finished]}
         if len(results) < len(todo):
@@ -374,12 +408,14 @@ class JobController(BaseController):
             # before recording anything on the document).
             self.processor.chunking_config(project, payload.get("chunking"))
             run.report({"stage": "processing", "total": 1, "done": 0})
+            if run.should_stop():
+                raise JobStopped({"document": _document_summary(document)})
             try:
                 document = self.processor.process(project, document, None,
                                                   payload.get("chunking"),
                                                   payload.get("reload", False),
                                                   payload.get("force", False))
-            except DocumentBusyError:
+            except (DocumentBusyError, JobLostError):
                 raise
             except Exception:
                 # Recorded on the document by ``process``.

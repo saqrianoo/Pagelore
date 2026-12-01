@@ -67,7 +67,10 @@ job is `failed` only when it could not run at all (for example, the bucket
 was gone), or when a `process` job's document failed. In both cases `error`
 says why.
 
-Each document records the job that processed it (`job_id`).
+Each document records the job that last processed it (`job_id`). With
+`background: true`, `POST .../documents/{doc}/process` returns the document
+as it is now, with `job_id` set to the job queued to process it, like the
+other background requests.
 
 ## List and cancel
 
@@ -79,10 +82,23 @@ curl 'localhost:8000/api/v1/projects/1/jobs?status=running'
 curl -X POST localhost:8000/api/v1/projects/1/jobs/42/cancel
 ```
 
-A queued job is cancelled at once, and its uploaded files are deleted (its
-documents stay `pending`). A running job finishes the document it is on,
-then stops. It becomes `cancelled`, with a partial `result`; documents
-already indexed stay indexed. Cancelling a finished job changes nothing.
+A queued job is cancelled at once, and its uploaded files are deleted. A
+running job finishes the document it is on, then stops; a web, S3 or sync
+job still importing stops before its next page, object or document. It
+becomes `cancelled`, with a partial `result`; documents already indexed stay
+indexed. A cancel that arrives once a job has nothing left to do (for
+example, an import with `process: false` that has stored everything) does
+not change its outcome: it is `succeeded`. Cancelling a finished job
+changes nothing.
+
+A job that is cancelled (or fails) before processing all its documents
+marks the ones it never processed `failed`, with an `error` saying so; they
+do not stay `pending`. For an upload or text job, these are the documents
+its request created; for a web, S3 or sync job, the ones it stored (or
+found again) and was going to process. Upload or import them again, or
+process them with `POST .../documents/{doc}/process`. (One gap: a web, S3
+or sync job interrupted `JOB_MAX_ATTEMPTS` times leaves what it stored
+`pending`, since it never reported what that was.)
 
 Listing and getting jobs needs a `read` key. Cancelling needs `write`. A key
 limited to some projects only sees their jobs
@@ -104,14 +120,43 @@ flowchart LR
   twice, even with several API processes on one database.
 - While a job runs, its worker refreshes the job's heartbeat. If the
   process dies, the heartbeat stops. After `JOB_STALE_SECONDS` another
-  worker puts the job back in the queue. Documents it left in `processing`
-  go back to `pending`, and documents it already finished are not redone.
+  worker puts the job back in the queue. When it resumes, documents it
+  indexed are not redone; documents it failed on are tried again.
+- A document the job was on when it was interrupted:
+  - was `indexed` and its index was not replaced yet: stays `indexed`
+    (and searchable);
+  - had never been processed: goes back to `pending`;
+  - otherwise: `failed`, with an `error` saying the job was interrupted,
+    and `chunk_count` 0. Search does not return the chunks it had partly
+    written (it reads only indexed documents), but they are kept until the
+    job runs again, so the chunk contexts the LLM wrote (`llm_context`)
+    are reused instead of paid for again.
+
+  The resumed job processes it again in all three cases.
 - A job interrupted `JOB_MAX_ATTEMPTS` times is marked `failed` instead of
-  run again.
+  run again. A document it was on then stays `indexed` (with
+  `Re-processing failed: ...` in its `error`) if its index was not replaced,
+  and is `failed` otherwise, with the chunks it had written deleted.
+- If a worker was only slow (its heartbeat late, not dead), and its job was
+  queued again, it stops before writing anything more to the job's
+  documents; the job's new run does the work. Each write to a document's
+  index (its chunks, vectors and status) holds the job's row
+  (`FOR KEY SHARE`), so a job is never queued again in the middle of one:
+  the write ends first. The embeddings are computed before the old index is
+  replaced, so an embedding failure on re-processing keeps the document
+  `indexed`, with `Re-processing failed: ...` in its `error`. Deleting a
+  project waits for a write in progress.
 - On a normal shutdown, each running job finishes its current document and
-  goes back to the queue. That run does not count as an attempt.
+  goes back to the queue. That run does not count as an attempt. If a
+  document is still running when the shutdown stops waiting (8 seconds),
+  it fails as the app disconnects (or, when re-processed, keeps its index
+  with the failure noted), and the job goes back to the queue all the same
+  to process it again; it does not end `succeeded` or `failed`. A job cancelled just
+  before the shutdown is `cancelled` when a worker next picks it up, without
+  running again.
 - Uploaded files wait in `src/assets/jobs/` (not `/tmp`), so they survive a
-  restart. In Docker Compose, this folder is on the `fastapi_data` volume. They are deleted when the job ends. Web, S3 and sync jobs
+  restart. In Docker Compose, this folder is on the `fastapi_data` volume.
+  They are deleted when the job ends. Web, S3 and sync jobs
   download again when they resume; pages and objects already stored are
   `unchanged`.
 - Finished jobs are deleted after `JOB_RETENTION_DAYS`.

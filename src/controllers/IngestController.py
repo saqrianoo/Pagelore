@@ -50,6 +50,8 @@ class IngestReport:
     # Crawl / listing counters (pages fetched, blocked by robots.txt, ...).
     stats: Dict[str, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    # The import stopped early (``should_stop``).
+    stopped: bool = False
 
     def counts(self) -> Dict[str, int]:
         return dict(Counter(item.status for item in self.results))
@@ -279,9 +281,12 @@ class IngestController(BaseController):
 
     def ingest_urls(self, project_id: int, urls: Sequence[str], options: CrawlOptions,
                           work_dir: str, metadata: Optional[dict] = None,
-                          on_conflict: str = OnConflictEnum.NEW_VERSION.value) -> IngestReport:
+                          on_conflict: str = OnConflictEnum.NEW_VERSION.value,
+                          should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
         """Fetch the URLs (and, with ``options``, crawl from them); each
-        page or file becomes a document keyed by its URL."""
+        page or file becomes a document keyed by its URL. Background jobs
+        pass ``should_stop`` (checked before each page: True stops the
+        import there)."""
         seeds = self.check_urls(urls)
         report = IngestReport()
         with self.web_fetcher() as fetcher:
@@ -289,6 +294,9 @@ class IngestController(BaseController):
                                  delay_seconds=self.settings.URL_CRAWL_DELAY_MS / 1000,
                                  known=lambda url: self._known_page(project_id, url))
             for page in crawler.crawl(seeds, options):
+                if should_stop is not None and should_stop():
+                    report.stopped = True
+                    break
                 report.results.append(self._register_page(project_id, page, metadata,
                                                           on_conflict))
         report.stats = crawler.stats
@@ -330,10 +338,12 @@ class IngestController(BaseController):
                         exclude: Sequence[str] = (), max_objects: Optional[int] = None,
                         metadata: Optional[dict] = None,
                         on_conflict: str = OnConflictEnum.NEW_VERSION.value,
-                        reader: Optional[S3Reader] = None) -> IngestReport:
+                        reader: Optional[S3Reader] = None,
+                        should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
         """Import the objects under ``prefix`` (or exactly ``keys``) that
         match the globs; each becomes a document keyed ``s3://bucket/key``.
-        Objects whose ETag did not change are not downloaded again."""
+        Objects whose ETag did not change are not downloaded again.
+        ``should_stop`` is checked before each object (as for web pages)."""
         reader = reader or self.s3_reader()
         limit = min(max_objects or self.settings.S3_MAX_OBJECTS, self.settings.S3_MAX_OBJECTS)
         objects, truncated = reader.list_objects(bucket, prefix, keys, include, exclude, limit)
@@ -342,6 +352,9 @@ class IngestController(BaseController):
             report.warnings.append(f"More than {limit} objects match; only the first {limit} "
                                    "were imported (max_objects, S3_MAX_OBJECTS).")
         for index, obj in enumerate(objects):
+            if should_stop is not None and should_stop():
+                report.stopped = True
+                break
             path = os.path.join(work_dir, f"s3-{index}{disk_suffix(obj.key)}")
             report.results.append(self._import_object(project_id, reader, obj, path, metadata,
                                                       on_conflict))
@@ -362,18 +375,24 @@ class IngestController(BaseController):
 
     def sync(self, project: Project, work_dir: str,
                    document_ids: Optional[Sequence[int]] = None,
-                   delete_missing: bool = False) -> IngestReport:
+                   delete_missing: bool = False,
+                   should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
         """Re-read every web and S3 document (the latest version of each):
         unchanged ones stay; changed ones get a new version, processed with
         the chunking options of the one it replaces; gone ones (HTTP 404 /
         410, no such key) are reported, or deleted with ``delete_missing``.
-        Uploaded and text documents have no source to re-read."""
+        Uploaded and text documents have no source to re-read.
+        ``should_stop`` is checked before each document (as for web pages)."""
         targets = self.sync_targets(project.project_id, document_ids)
-        report = IngestReport(stats={"checked": len(targets)})
+        report = IngestReport(stats={"checked": 0})
         fetcher: Optional[WebFetcher] = None
         reader: Optional[S3Reader] = None
         try:
             for index, (external_id, documents) in enumerate(targets.items()):
+                if should_stop is not None and should_stop():
+                    report.stopped = True
+                    break
+                report.stats["checked"] += 1
                 document = documents[0]
                 path = os.path.join(work_dir, f"sync-{index}{disk_suffix(document.file_name)}")
                 if document.source == DocumentSourceEnum.URL.value:

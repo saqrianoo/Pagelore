@@ -1,12 +1,14 @@
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List, Optional, \
+    Set, Tuple
 
 from sqlalchemy import and_, case, delete, func, literal, select, tuple_, update
 from sqlalchemy.orm import defer
 
 from .BaseDataModel import BaseDataModel
-from .db_schemes import Document, Job
+from .db_schemes import DataChunk, Document, Job, ParentChunk
 from .enums import DocumentStatusEnum, JobKindEnum, JobStatusEnum
 
 # The job the current thread is running (set by the worker), so a document
@@ -14,11 +16,19 @@ from .enums import DocumentStatusEnum, JobKindEnum, JobStatusEnum
 # finds the documents it left ``processing``.
 current_job_id: ContextVar[Optional[int]] = ContextVar("current_job_id", default=None)
 
-FINISHED = [JobStatusEnum.SUCCEEDED.value, JobStatusEnum.FAILED.value,
-            JobStatusEnum.CANCELLED.value]
+# Holds the current thread's job while processing writes a document's index
+# (set by the worker; see ``JobModel.hold``): yields whether the worker
+# still has the job. A job requeued while its worker was still running (a
+# late heartbeat) is another worker's, and its first worker writes nothing.
+current_job_hold: ContextVar[Optional[Callable[[], ContextManager[bool]]]] = \
+    ContextVar("current_job_hold", default=None)
+
+FINISHED = [status.value for status in JobStatusEnum if status.finished]
 
 # Jobs whose payload lists documents created before the job ran.
 RECEIVED_KINDS = (JobKindEnum.UPLOAD.value, JobKindEnum.TEXT.value)
+# Jobs that store documents themselves (their result lists them).
+IMPORT_KINDS = (JobKindEnum.URL.value, JobKindEnum.S3.value, JobKindEnum.SYNC.value)
 
 
 class JobModel(BaseDataModel):
@@ -83,7 +93,7 @@ class JobModel(BaseDataModel):
             with session.begin():
                 job = session.execute(
                     select(Job).where(Job.project_id == project_id, Job.job_id == job_id)
-                    .with_for_update()
+                    .with_for_update(key_share=True)  # not blocked by ``hold``
                 ).scalar_one_or_none()
                 if job is None:
                     return None
@@ -91,7 +101,7 @@ class JobModel(BaseDataModel):
                     job.status = JobStatusEnum.CANCELLED.value
                     job.finished_at = func.now()
                     job.cancel_requested = True
-                    self._fail_unprocessed(session, job.kind, job.payload,
+                    self._fail_unprocessed(session, job.kind, job.payload, None,
                                            f"Job {job.job_id} was cancelled before this "
                                            "document was processed.")
                 elif job.status == JobStatusEnum.RUNNING.value:
@@ -179,10 +189,26 @@ class JobModel(BaseDataModel):
                     if status != JobStatusEnum.SUCCEEDED:
                         verb = "was cancelled" if status == JobStatusEnum.CANCELLED \
                             else "failed"
-                        self._fail_unprocessed(session, row.kind, row.payload,
+                        self._fail_unprocessed(session, row.kind, row.payload, result,
                                                f"Job {job_id} {verb} before this document "
                                                "was processed.")
         return row is not None
+
+    @contextmanager
+    def hold(self, job_id: int, worker_id: str) -> Iterator[bool]:
+        """Yields whether the job is running under ``worker_id`` (not given
+        to another worker), and keeps it so until the block ends: its row
+        is locked ``FOR KEY SHARE``, which ``recover_stale`` skips (``FOR
+        UPDATE SKIP LOCKED``), while the heartbeat, progress and cancel
+        requests (``FOR NO KEY UPDATE``) go on. Deleting the job (with its
+        project) waits for the block."""
+        with self.db_client() as session:
+            with session.begin():
+                yield session.execute(
+                    select(Job.job_id).where(Job.job_id == job_id, Job.worker_id == worker_id,
+                                             Job.status == JobStatusEnum.RUNNING.value)
+                    .with_for_update(read=True, key_share=True)
+                ).first() is not None
 
     def release(self, job_id: int, worker_id: str) -> bool:
         """Put a running job back in the queue (the worker is shutting
@@ -231,7 +257,7 @@ class JobModel(BaseDataModel):
                                               f"Job {job.job_id} was interrupted while "
                                               "processing this document.", final=True)
                         verb = "was cancelled" if job.cancel_requested else "was interrupted"
-                        self._fail_unprocessed(session, job.kind, job.payload,
+                        self._fail_unprocessed(session, job.kind, job.payload, job.result,
                                                f"Job {job.job_id} {verb} before this "
                                                "document was processed.")
                     else:
@@ -269,14 +295,20 @@ class JobModel(BaseDataModel):
         (``collection_id`` still set) stays indexed: when the job is
         ``final`` (it will not run again) with the failure noted. Otherwise
         it is ``failed`` with ``error``, or, when the job is queued again
-        and it was only stored before, ``pending``. A job queued again lets
-        go of them (``job_id``), so it processes them again."""
+        and it was only stored before, ``pending``, with no chunks
+        (``chunk_count`` 0). A job queued again lets go of them
+        (``job_id``), so it processes them again, and keeps the chunk rows
+        they had partly written: their LLM contexts are reused, and search
+        reads only the chunks of indexed documents. When the job is
+        ``final`` they are deleted (the vectors go when the document is
+        processed again or deleted)."""
         indexed = DocumentStatusEnum.INDEXED.value
         intact = and_(Document.previous_status == indexed, Document.collection_id.isnot(None))
         if final:
             status = case((intact, indexed), else_=DocumentStatusEnum.FAILED.value)
             message = case((intact, literal(f"Re-processing failed: {error}")), else_=error)
-            values = {"status": status, "error": message}
+            values = {"status": status, "error": message,
+                      "chunk_count": case((intact, Document.chunk_count), else_=0)}
         else:
             was_pending = func.coalesce(Document.previous_status,
                                         DocumentStatusEnum.PENDING.value) == \
@@ -284,23 +316,37 @@ class JobModel(BaseDataModel):
             status = case((intact, indexed), (was_pending, DocumentStatusEnum.PENDING.value),
                           else_=DocumentStatusEnum.FAILED.value)
             message = case((intact, Document.error), (was_pending, None), else_=error)
-            values = {"status": status, "error": message, "job_id": None}
-        session.execute(
+            values = {"status": status, "error": message, "job_id": None,
+                      "chunk_count": case((intact, Document.chunk_count), else_=0)}
+        rows = session.execute(
             update(Document)
             .where(Document.job_id == job_id,
                    Document.status == DocumentStatusEnum.PROCESSING.value)
             .values(**values)
-        )
+            .returning(Document.document_id, Document.status)
+        ).all()
+        dropped = [document_id for document_id, status in rows if status != indexed]
+        if final and dropped:
+            session.execute(delete(DataChunk).where(DataChunk.document_id.in_(dropped)))
+            session.execute(delete(ParentChunk).where(ParentChunk.document_id.in_(dropped)))
 
     @staticmethod
     def _fail_unprocessed(session, kind: str, payload: Optional[Dict[str, Any]],
-                          error: str) -> None:
-        """An upload / text job that ends without having processed all its
-        documents: those still ``pending`` (created by its request, never
-        processed) are ``failed`` with ``error``, not left waiting."""
-        if kind not in RECEIVED_KINDS or not payload:
+                          result: Optional[Dict[str, Any]], error: str) -> None:
+        """A job that ends without having processed all its documents: those
+        still ``pending`` are ``failed`` with ``error``, not left waiting.
+        An upload / text job's documents are in its payload (created by its
+        request); a web / S3 / sync job's in its ``result`` (stored by the
+        job; none when it only stores, ``process`` false)."""
+        if not payload:
             return
-        ids = [entry["document_id"] for entry in payload.get("items", [])
+        if kind in RECEIVED_KINDS:
+            entries = payload.get("items", [])
+        elif kind in IMPORT_KINDS and payload.get("process", True):
+            entries = (result or {}).get("results") or []
+        else:
+            return
+        ids = [entry["document_id"] for entry in entries
                if entry.get("document_id") is not None]
         if not ids:
             return

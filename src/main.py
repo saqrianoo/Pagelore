@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 import uvicorn
 from utils.config import get_settings
 from utils.openapi import openapi_with_file_pickers
@@ -62,6 +63,14 @@ def make_job_worker(app: FastAPI, settings=None) -> JobWorker:
     return JobWorker(job_model=JobModel.create_instance(db_client=app.state.db_client),
                      make_controller=lambda: build_job_controller(app.state),
                      settings=settings or get_settings())
+
+
+async def stop_job_worker(app: FastAPI) -> None:
+    """Stop the app's job worker (if any) at shutdown. ``stop`` waits for
+    running jobs (seconds), so it runs in a thread, not on the event loop."""
+    worker = getattr(app.state, "job_worker", None)
+    if worker is not None:
+        await run_in_threadpool(worker.stop)
 
 
 @asynccontextmanager
@@ -155,15 +164,19 @@ async def lifespan(app: FastAPI):
         if settings.JOB_WORKERS > 0:
             worker = make_job_worker(app, settings)
             worker.start()
-            stack.callback(worker.stop)
+            stack.callback(worker.stop)  # (if startup fails after this)
             app.state.job_worker = worker
         else:
             logger.info("Background jobs: JOB_WORKERS=0, so jobs queued here wait for another "
                         "process to run them.")
 
-        yield
-        # Shutdown: the ExitStack stops the job worker, then disconnects
-        # everything.
+        try:
+            yield
+        finally:
+            # Shutdown: stop the job worker (off the event loop) while the
+            # clients are still connected; then the ExitStack disconnects
+            # everything (its worker.stop finds it already stopped).
+            await stop_job_worker(app)
     logger.info("Stopped the job worker; disconnected from the vector DB, embedding provider, "
                 "reranker, LLM and metadata DB")
 

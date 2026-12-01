@@ -1,16 +1,16 @@
 import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
 from .DataController import DataController
 from .ProjectController import ProjectNotFoundError
-from .VectorDBController import (EmbeddingModelMismatchError, UnregisteredCollectionError,
-                                 VectorDBController)
-from models import ChunkModel, DocumentModel, ProjectModel
+from .VectorDBController import VectorDBController
+from models import ChunkModel, DocumentModel, ProjectModel, current_job_hold, current_job_id
 from models.DocumentModel import is_current
 from models.db_schemes import Document, Project
 from models.enums import DocumentStatusEnum
@@ -24,7 +24,7 @@ from stores.llm.LLMInterface import LLMError, LLMInterface
 from stores.llm.chunk_context import ChunkContextWriter
 from stores.loaders.LoaderEnums import ExtractorEnums
 from stores.loaders.LoaderFactory import LoaderFactory
-from stores.loaders.LoaderInterface import LoadedDocument, LoaderError, Section
+from stores.loaders.LoaderInterface import LoadedDocument, Section
 
 
 class DocumentNotFoundError(LookupError):
@@ -40,6 +40,16 @@ class DocumentBusyError(Exception):
 
 class ProcessingError(Exception):
     """Processing failed for a reason the user can act on (the message says why)."""
+
+
+class JobLostError(Exception):
+    """The background job processing the document is no longer this
+    worker's: given to another worker (its heartbeat was late), or deleted
+    with its project. The worker stops without writing."""
+
+    def __init__(self, job_id: Optional[int]):
+        super().__init__(f"Job {job_id} was given to another worker or deleted; this one "
+                         "stopped.")
 
 
 class ReindexConflictError(Exception):
@@ -98,9 +108,11 @@ def previous_chunking(document: Document) -> Optional[dict]:
     return stored or None
 
 
-# Errors whose message is shown to the user as is; anything else is logged.
-USER_ERRORS = (LoaderError, ChunkingError, ProcessingError, ValueError,
-               EmbeddingModelMismatchError, UnregisteredCollectionError)
+def is_user_error(error: Exception) -> bool:
+    """Its message is recorded on the document as is (``UserErrors``, and
+    ValueError: bad options); anything else is logged and summarized."""
+    from .UserErrors import USER_ERRORS  # it imports this module
+    return isinstance(error, USER_ERRORS + (ValueError,))
 
 # Chunk metadata that is not copied into the vector payload (can be large).
 PAYLOAD_SKIPPED_METADATA = ("json_paths",)
@@ -149,16 +161,18 @@ class ProcessController(BaseController):
     2. chunk: split the sections with the chosen strategy (and, with
        ``parent_chunk_size``, group the chunks into parents for small-to-big
        retrieval);
-    3. store: replace the document's chunk (and parent) rows (``chunk_id``
+    3. embed: compute each chunk's vector. With ``llm_context``, the
+       configured LLM first writes a context for each chunk (contextual
+       retrieval), stored and indexed with it;
+    4. store: replace the document's chunk (and parent) rows (``chunk_id``
        = vector id);
-    With ``llm_context``, the configured LLM first writes a context for
-    each chunk (contextual retrieval), stored and indexed with it.
-    4. embed + index: push each chunk's vector to the project's collection
-       with ``chunk_id``, ``project_id``, ``document_id``, file name, chunk
-       index and its location (pages, headings, rows, times) for citations.
+    5. index: push each chunk's vector to the project's collection with
+       ``chunk_id``, ``project_id``, ``document_id``, file name, chunk index
+       and its location (pages, headings, rows, times) for citations.
 
-    A failure removes what was written for the document and marks it
-    ``failed`` with the reason. Synchronous internally; the async methods
+    A failure before step 4 keeps a re-processed document's index (the
+    failure is noted); from step 4 on, it removes what was written for the
+    document and marks it ``failed`` with the reason. Synchronous internally; the async methods
     run it in the threadpool.
     """
 
@@ -245,26 +259,19 @@ class ProcessController(BaseController):
             loaded = self._load(document, file_path, reload, config.extractor)
             chunks, strategy = self._chunk(loaded, config)
             count = self._index(project, document, loaded, chunks, config, progress)
+        except JobLostError:
+            raise  # the document is another worker's now
         except Exception as error:
-            message = self._failure_message(error, document)
-            if previous_status == DocumentStatusEnum.INDEXED.value and not progress["written"]:
-                # Nothing was replaced yet: keep the working index, note the failure.
-                self.document_model.update_document(
-                    document.document_id, status=DocumentStatusEnum.INDEXED.value,
-                    error=f"Re-processing failed: {message}")
-            else:
-                self._cleanup(project, document)
-                self.document_model.update_document(
-                    document.document_id, status=DocumentStatusEnum.FAILED.value,
-                    error=message, chunk_count=0, collection_id=None)
+            self._record_failure(project, document, previous_status, progress, error)
             raise
 
-        document = self.document_model.update_document(
-            document.document_id,
-            status=DocumentStatusEnum.INDEXED.value, error=None, chunk_count=count,
-            chunking={**config.to_dict(), "resolved_strategy": strategy},
-            collection_id=progress["collection_id"],
-        )
+        with self._job_write():
+            document = self.document_model.update_document(
+                document.document_id,
+                status=DocumentStatusEnum.INDEXED.value, error=None, chunk_count=count,
+                chunking={**config.to_dict(), "resolved_strategy": strategy},
+                collection_id=progress["collection_id"],
+            )
         self.logger.info(f"Indexed document {document.document_id} ('{document.file_name}'): "
                          f"{count} {strategy} chunks in {time.monotonic() - started:.1f}s")
         self.retire_older_versions(project, document)
@@ -298,10 +305,54 @@ class ProcessController(BaseController):
             return self.process(project, document, file_path, chunking, reload, force)
         except DocumentBusyError as error:
             self.logger.warning(str(error))
+        except JobLostError:
+            raise  # the job stops: nothing is recorded
         except Exception:
             pass  # recorded on the document by ``process``
         return self.document_model.get_document(project.project_id, document.document_id) \
             or document
+
+    @staticmethod
+    @contextmanager
+    def _job_write() -> Iterator[None]:
+        """Around each write to a document's index or status: in a
+        background job, the job stays this worker's until the write is over
+        (``JobModel.hold``), or JobLostError is raised before it starts (the
+        job was given to another worker, or deleted with its project)."""
+        hold = current_job_hold.get()
+        if hold is None:
+            yield
+            return
+        with hold() as owned:
+            if not owned:
+                raise JobLostError(current_job_id.get())
+            yield
+
+    def _record_failure(self, project: Project, document: Document,
+                              previous_status: Optional[str], progress: dict,
+                              error: Exception) -> None:
+        """Note why processing failed on the document (``process`` raises
+        ``error`` after). A failure to note it is logged, not raised, so
+        ``error`` is not hidden; JobLostError is raised."""
+        message = self._failure_message(error, document)
+        try:
+            with self._job_write():
+                if previous_status == DocumentStatusEnum.INDEXED.value and \
+                        not progress["written"]:
+                    # Nothing was replaced yet: keep the working index, note the failure.
+                    self.document_model.update_document(
+                        document.document_id, status=DocumentStatusEnum.INDEXED.value,
+                        error=f"Re-processing failed: {message}")
+                else:
+                    self._cleanup(project, document)
+                    self.document_model.update_document(
+                        document.document_id, status=DocumentStatusEnum.FAILED.value,
+                        error=message, chunk_count=0, collection_id=None)
+        except JobLostError:
+            raise
+        except Exception as recording:
+            self.logger.error(f"Document {document.document_id}: could not record that "
+                              f"processing failed ({message}): {recording}")
 
     def _failure_message(self, error: Exception, document: Document) -> str:
         if isinstance(error, EmbeddingError):
@@ -312,7 +363,7 @@ class ProcessController(BaseController):
                               f"failed: {error}")
             return "The LLM failed while writing the chunk contexts (llm_context); see the " \
                    "server logs."
-        if isinstance(error, USER_ERRORS):
+        if is_user_error(error):
             return str(error)
         self.logger.exception(f"Document {document.document_id}: processing failed: {error}")
         return f"Processing failed ({type(error).__name__}); see the server logs."
@@ -379,15 +430,6 @@ class ProcessController(BaseController):
         # Also before: the LLM contexts (a failure keeps the previous index).
         contexts = self._chunk_contexts(document, loaded, chunks) if config.llm_context \
             else [None] * len(chunks)
-
-        # Re-processing: drop the previous chunks and vectors first. The
-        # document stops counting as indexed into the collection before they
-        # go, so a job interrupted from here on does not keep it ``indexed``.
-        progress["written"] = True
-        if document.collection_id is not None:
-            self.document_model.update_document(document.document_id, collection_id=None)
-        self._cleanup(project, document)
-
         parents = self._parents(loaded, chunks, config)
         parent_of = assign_parents(parents)
         rows = [{
@@ -398,29 +440,7 @@ class ProcessController(BaseController):
             "parent_index": parent_of.get(chunk.chunk_index),
             "chunk_context": context,
         } for chunk, context in zip(chunks, contexts)]
-        chunk_ids, parent_ids = self.chunk_model.insert_chunks_with_parents(
-            project_id=project.project_id, document_id=document.document_id, chunks=rows,
-            parents=[{"parent_index": p.parent_index, "parent_text": p.text,
-                      "parent_metadata": p.metadata} for p in parents],
-            text_search_language=project.text_search_language)
-        parent_id_of = {p.parent_index: pid for p, pid in zip(parents, parent_ids)}
-
-        records = []
-        for chunk_id, row in zip(chunk_ids, rows):
-            location = {k: v for k, v in row["chunk_metadata"].items()
-                        if k not in PAYLOAD_SKIPPED_METADATA}
-            record = {
-                **location,
-                "chunk_id": chunk_id,
-                "project_id": project.project_id,
-                "document_id": document.document_id,
-                "file_name": document.file_name,
-                "chunk_index": row["chunk_index"],
-            }
-            if row["parent_index"] in parent_id_of:
-                record["parent_id"] = parent_id_of[row["parent_index"]]
-            records.append(record)
-        embedding_texts = None
+        embedding_texts = [chunk.text for chunk in chunks]
         if config.contextual_header:
             embedding_texts = [contextual_text(chunk, document.file_name, loaded.metadata,
                                                context)
@@ -428,12 +448,45 @@ class ProcessController(BaseController):
         elif config.llm_context:
             embedding_texts = [f"{context}\n\n{chunk.text}" if context else chunk.text
                                for chunk, context in zip(chunks, contexts)]
+        # Also before: the vectors (an embedding failure keeps the previous index).
+        vectors = self.vectordb_controller.embed_texts(collection_name, embedding_texts)
 
-        inserted = self.vectordb_controller._insert_records(
-            collection_name, records, texts=[chunk.text for chunk in chunks], vectors=None,
-            record_ids=chunk_ids, batch_size=VECTOR_BATCH_SIZE,
-            embedding_texts=embedding_texts,
-        )
+        # The writes, while the job (if any) stays this worker's. Re-processing
+        # drops the previous chunks and vectors first. The document stops
+        # counting as indexed into the collection before they go, so a job
+        # interrupted from here on does not keep it ``indexed``.
+        with self._job_write():
+            progress["written"] = True
+            if document.collection_id is not None:
+                self.document_model.update_document(document.document_id, collection_id=None)
+            self._cleanup(project, document)
+            chunk_ids, parent_ids = self.chunk_model.insert_chunks_with_parents(
+                project_id=project.project_id, document_id=document.document_id, chunks=rows,
+                parents=[{"parent_index": p.parent_index, "parent_text": p.text,
+                          "parent_metadata": p.metadata} for p in parents],
+                text_search_language=project.text_search_language)
+            parent_id_of = {p.parent_index: pid for p, pid in zip(parents, parent_ids)}
+
+            records = []
+            for chunk_id, row, chunk in zip(chunk_ids, rows, chunks):
+                location = {k: v for k, v in row["chunk_metadata"].items()
+                            if k not in PAYLOAD_SKIPPED_METADATA}
+                record = {
+                    **location,
+                    "chunk_id": chunk_id,
+                    "project_id": project.project_id,
+                    "document_id": document.document_id,
+                    "file_name": document.file_name,
+                    "chunk_index": row["chunk_index"],
+                    "text": chunk.text,
+                }
+                if row["parent_index"] in parent_id_of:
+                    record["parent_id"] = parent_id_of[row["parent_index"]]
+                records.append(record)
+            inserted = self.vectordb_controller._insert_records(
+                collection_name, records, texts=None, vectors=vectors, record_ids=chunk_ids,
+                batch_size=VECTOR_BATCH_SIZE,
+            )
         if not inserted:
             raise ProcessingError("The vector DB rejected the chunks; see the server logs.")
         return len(chunk_ids)

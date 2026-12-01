@@ -160,7 +160,9 @@ class DocumentResponse(BaseModel):
     version: int = 1
     chunk_count: int
     job_id: Optional[int] = Field(None, description="The background job that last processed "
-                                                    "it (null: processed by a request).")
+                                                    "it (null: processed by a request); "
+                                                    "with background=true, the job queued "
+                                                    "to process it.")
     chunking: Optional[Dict[str, Any]] = Field(None, description="The options used, with "
                                                                  "resolved_strategy.")
     stale: Optional[bool] = Field(

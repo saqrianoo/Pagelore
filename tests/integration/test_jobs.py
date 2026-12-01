@@ -2,6 +2,7 @@
 the worker (``run_once`` / ``run_pending``, no threads), resumed after a
 crash, cancelled, never run twice, cleaned up."""
 import os
+import sys
 import time
 
 import pytest
@@ -81,8 +82,17 @@ def run_and_die(api, job_id):
 def stop_before_processing(api, monkeypatch, job_id):
     """Run the job's import, then stop it as if the process died before it
     processed anything (the job stays ``running`` with an old heartbeat)."""
+    from controllers import JobController
     worker = api.worker()
-    monkeypatch.setattr(worker, "_should_stop", lambda run: True)
+    imported = []
+    original = JobController._process
+
+    def after_the_import(self, *args, **kwargs):
+        imported.append(True)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(JobController, "_process", after_the_import)
+    monkeypatch.setattr(worker, "_should_stop", lambda run: bool(imported))
     monkeypatch.setattr(worker.job_model, "release", lambda job_id, worker_id: False)
     assert worker.run_once() == job_id
     assert api.job(api.pid, job_id)["status"] == "running"
@@ -137,7 +147,8 @@ def test_text_reindex_and_process_jobs(api, pid):
                                                   "chunk_overlap": 0},
                                      "background": True})
     assert response.status_code == 200, response.text
-    assert response.json()["job_id"]
+    # job_id: the job queued to process it (as other background requests).
+    assert response.json()["job_id"] not in (None, text_job)
     job = api.run_job(pid, response.json()["job_id"])
     assert (job["kind"], job["status"]) == ("process", "succeeded"), job
     assert job["result"]["document"]["status"] == "indexed"
@@ -425,6 +436,10 @@ def test_a_reindex_interrupted_while_replacing_the_index_redoes_it(api, pid, mon
     assert api.worker().recover() == [(job_id, "queued")]
     stored = document(api, pid, document_id)
     assert stored["status"] == "failed" and "interrupted" in stored["error"], stored
+    assert stored["chunk_count"] == 0
+    # Its chunk rows stay for the run again (their LLM contexts are reused),
+    # but search does not find them.
+    assert api.retrieve(pid, query="number", mode="keyword", top_k=5)["results"] == []
     assert api.reindex(pid)["targets"] == 1  # not current: a re-index picks it up
 
     job = api.run_job(pid, job_id)
@@ -556,3 +571,302 @@ def test_an_upload_job_reads_its_documents_at_once(api, pid, monkeypatch):
     job = api.run_job(pid, job_id)
     assert job["result"]["counts"] == {"indexed": 4}
     assert calls == []
+
+
+# ------------------------- shutdown, cancel and lost jobs (review 2) -------------------------
+
+def break_at_shutdown(worker, monkeypatch):
+    """The clients close under the document being indexed (``stop`` gave up)."""
+    original = ProcessController._index
+
+    def closing_clients(self, *args, **kwargs):
+        if not worker._stopping.is_set():
+            worker._stopping.set()
+            raise RuntimeError("the embedding client is closed")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProcessController, "_index", closing_clients)
+
+
+def test_a_one_file_upload_broken_by_the_shutdown_is_queued_again(api, pid, monkeypatch):
+    job_id, _ = queue_upload(api, pid, 1)
+    worker = api.worker()
+    break_at_shutdown(worker, monkeypatch)
+    worker.run_once()
+    job = api.job(pid, job_id)
+    assert (job["status"], job["attempts"]) == ("queued", 0), job
+
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "succeeded" and job["result"]["counts"] == {"indexed": 1}, job
+    assert statuses(api, pid) == ["indexed"]
+
+
+def test_a_process_job_broken_by_the_shutdown_is_queued_again(api, pid, monkeypatch):
+    document_id, chunks = indexed_note(api, pid)
+    response = api.client.post(f"{V1}/projects/{pid}/documents/{document_id}/process",
+                               json={"background": True, "force": True})
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    worker = api.worker()
+    break_at_shutdown(worker, monkeypatch)
+    worker.run_once()
+    assert api.job(pid, job_id)["status"] == "queued"
+
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "succeeded", job
+    stored = document(api, pid, document_id)
+    assert (stored["status"], stored["error"]) == ("indexed", None), stored
+
+
+def test_cancel_stops_a_url_import(api, pid, monkeypatch):
+    from fakes import FakeWeb
+    from controllers import IngestController
+    web = FakeWeb({f"{SITE}/a": ("text/plain", "Alpha page text. " * 20),
+                   f"{SITE}/b": ("text/plain", "Beta page text. " * 20)})
+    api.env.app.state.web_transport = web.transport()
+    response = api.client.post(f"{V1}/projects/{pid}/documents/url",
+                               json={"urls": [f"{SITE}/a", f"{SITE}/b"], "background": True})
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    original = IngestController._register_page
+
+    def cancel_on_first(self, *args, **kwargs):
+        if not getattr(cancel_on_first, "done", False):
+            cancel_on_first.done = True
+            response = api.client.post(f"{V1}/projects/{pid}/jobs/{job_id}/cancel")
+            assert response.json()["cancel_requested"] is True
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(IngestController, "_register_page", cancel_on_first)
+    monkeypatch.setattr(sys.modules["controllers.JobController"], "IMPORT_REPORT_SECONDS", 0)
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "cancelled", job
+    # The second page was not imported; the first will not be processed.
+    [stored] = api.documents(pid)["documents"]
+    assert stored["status"] == "failed" and "cancelled" in stored["error"], stored
+
+
+def test_a_job_released_with_a_cancel_request_does_not_run(api, pid, monkeypatch):
+    document_id, chunks = indexed_note(api, pid)
+    response = api.client.post(f"{V1}/projects/{pid}/documents/{document_id}/process",
+                               json={"background": True, "force": True})
+    job_id = response.json()["job_id"]
+    # Cancelled while running, then released by a shutdown before it noticed.
+    execute(api, "update jobs set cancel_requested = true where job_id = :j", j=job_id)
+    calls = []
+    monkeypatch.setattr(ProcessController, "process",
+                        lambda self, *args, **kwargs: calls.append(args))
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "cancelled" and calls == [], job
+    stored = document(api, pid, document_id)
+    assert (stored["status"], stored["chunk_count"], stored["error"]) == \
+        ("indexed", chunks, None)
+
+
+def test_a_worker_whose_job_was_requeued_under_it_stops_writing(api, pid, monkeypatch):
+    """A late heartbeat: the job is requeued while its first worker is still
+    on a document. That worker must not write the document's chunks."""
+    job_id, (document_id,) = queue_upload(api, pid, 1)
+    original = ProcessController._chunk
+
+    def requeued_meanwhile(self, *args, **kwargs):
+        if not getattr(requeued_meanwhile, "done", False):
+            requeued_meanwhile.done = True
+            execute(api, "update jobs set heartbeat_at = now() - interval '1 hour' "
+                         "where job_id = :j", j=job_id)
+            assert api.worker().recover() == [(job_id, "queued")]
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProcessController, "_chunk", requeued_meanwhile)
+    api.worker().run_once()
+    assert api.job(pid, job_id)["status"] == "queued"
+    assert statuses(api, pid) == ["pending"] and api.chunk_count(pid) == 0
+
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "succeeded" and job["result"]["counts"] == {"indexed": 1}, job
+    chunks = document(api, pid, document_id)["chunk_count"]
+    assert chunks > 0 and api.chunk_count(pid) == chunks
+    assert api.vector_count(api.index(pid)["collection_name"]) == chunks
+
+
+def test_each_run_of_a_job_has_its_own_folder(api, pid):
+    from routes.dependencies import build_job_controller
+    from controllers import JobRun
+    controller = build_job_controller(api.env.app.state)
+
+    def run():
+        return JobRun(job_id=7, project_id=pid, kind="url", payload={}, attempts=1,
+                      should_stop=lambda: False, report=lambda progress: None)
+
+    first, second = run(), run()
+    first_dir = controller._run_dir(first)
+    (open(os.path.join(first_dir, "page.html"), "w")).close()
+    second_dir = controller._run_dir(second)
+    assert first_dir != second_dir and os.path.exists(os.path.join(first_dir, "page.html"))
+    controller.discard_files(7, None)
+    assert not os.path.exists(first_dir) and not os.path.exists(second_dir)
+
+
+def test_a_reindex_job_keeps_the_order_it_was_given(api, pid):
+    first, _ = indexed_note(api, pid)
+    second = api.upload_one(pid, raw=notes(1, tag="b")[0])["document_id"]
+    from routes.dependencies import build_job_controller
+    job = build_job_controller(api.env.app.state).enqueue(
+        pid, JobKindEnum.REINDEX, {"document_ids": [second, first]})
+    job = api.run_job(pid, job.job_id)
+    assert [r["document_id"] for r in job["result"]["results"]] == [second, first], job
+
+
+def test_a_reindex_broken_by_the_shutdown_is_queued_again(api, pid, monkeypatch):
+    """The re-processing fails (clients closed) before replacing the index:
+    the document stays indexed with the failure noted, and the job goes
+    back to the queue to process it again."""
+    document_id, chunks = indexed_note(api, pid)
+    job_id = api.reindex(pid, all=True, background=True)["job_id"]
+    worker = api.worker()
+    break_at_shutdown(worker, monkeypatch)
+    worker.run_once()
+    assert api.job(pid, job_id)["status"] == "queued"
+
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "succeeded" and job["result"]["counts"] == {"indexed": 1}, job
+    stored = document(api, pid, document_id)
+    assert (stored["status"], stored["error"]) == ("indexed", None), stored
+
+
+def test_a_job_is_not_requeued_while_its_worker_writes(api, pid, monkeypatch):
+    """Its heartbeat goes stale while it writes the vectors: the job is not
+    given to another worker until the write is over."""
+    job_id, (document_id,) = queue_upload(api, pid, 1)
+    vectordb = type(api.env.app.state.vectordb_client)
+    original = vectordb.insert_many
+    recovered = []
+
+    def late_heartbeat(self, *args, **kwargs):
+        if not recovered:
+            execute(api, "update jobs set heartbeat_at = now() - interval '1 hour' "
+                         "where job_id = :j", j=job_id)
+            recovered.append(api.worker().recover())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(vectordb, "insert_many", late_heartbeat)
+    job = api.run_job(pid, job_id)
+    assert recovered == [[]]
+    assert job["status"] == "succeeded" and job["result"]["counts"] == {"indexed": 1}, job
+    chunks = document(api, pid, document_id)["chunk_count"]
+    assert api.vector_count(api.index(pid)["collection_name"]) == chunks == \
+        api.chunk_count(pid)
+
+
+def test_a_failure_that_cannot_be_recorded_raises_the_original_error(api, pid, monkeypatch):
+    from contextlib import contextmanager
+    from models import current_job_hold
+    from routes.dependencies import build_job_controller
+    document_id, _ = indexed_note(api, pid)
+    processor = build_job_controller(api.env.app.state).processor
+    project = processor.get_project(pid)
+    stored = processor.get_document(pid, document_id)
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("the original error")
+
+    @contextmanager
+    def unreachable():
+        raise ConnectionError("the database is gone")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ProcessController, "_chunk", broken)
+    token = current_job_hold.set(unreachable)
+    try:
+        with pytest.raises(RuntimeError, match="the original error"):
+            processor.process(project, stored, force=True)
+    finally:
+        current_job_hold.reset(token)
+
+
+def test_a_requeued_job_keeps_the_chunk_contexts_it_paid_for(api, pid, monkeypatch):
+    """Interrupted after writing the chunks and vectors: the document is not
+    searchable meanwhile, and the run again reuses the LLM contexts."""
+    from fakes import make_fake_llm
+    llm = make_fake_llm(["A context."])
+    monkeypatch.setattr(api.env.app.state, "llm_client", llm, raising=False)
+    document_id, _ = indexed_note(api, pid)
+    response = api.client.post(f"{V1}/projects/{pid}/documents/{document_id}/process",
+                               json={"background": True, "chunking": {"llm_context": True}})
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    vectordb = type(api.env.app.state.vectordb_client)
+    original = vectordb.insert_many
+
+    def written_then_died(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        raise Died()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vectordb, "insert_many", written_then_died)
+        run_and_die(api, job_id)
+    paid = len(llm.requests)
+    assert paid > 0
+
+    assert api.worker().recover() == [(job_id, "queued")]
+    stored = document(api, pid, document_id)
+    assert (stored["status"], stored["chunk_count"]) == ("failed", 0), stored
+    for mode in ("keyword", "vector"):
+        assert api.retrieve(pid, query="number", mode=mode, top_k=5)["results"] == [], mode
+
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "succeeded", job
+    assert len(llm.requests) == paid  # the contexts were reused
+    stored = document(api, pid, document_id)
+    assert stored["status"] == "indexed" and api.chunk_count(pid) == stored["chunk_count"]
+
+
+def test_a_job_that_will_not_run_again_drops_the_chunks_it_wrote(api, pid, monkeypatch):
+    document_id, _ = indexed_note(api, pid)
+    job_id = api.reindex(pid, all=True, background=True)["job_id"]
+    with monkeypatch.context() as patch:
+        die_in(patch, type(api.env.app.state.vectordb_client), "insert_many")
+        run_and_die(api, job_id)
+
+    assert api.worker(JOB_MAX_ATTEMPTS=1).recover() == [(job_id, "failed")]
+    stored = document(api, pid, document_id)
+    assert (stored["status"], stored["chunk_count"]) == ("failed", 0), stored
+    assert api.chunk_count(pid) == 0
+
+
+def test_a_cancel_after_the_import_does_not_undo_a_finished_job(api, pid, monkeypatch):
+    from fakes import FakeWeb
+    from controllers import IngestController
+    web = FakeWeb({f"{SITE}/a": ("text/plain", "Alpha page text. " * 20)})
+    api.env.app.state.web_transport = web.transport()
+    response = api.client.post(f"{V1}/projects/{pid}/documents/url",
+                               json={"urls": [f"{SITE}/a"], "background": True,
+                                     "process": False})
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    original = IngestController.ingest_urls
+
+    def then_cancel(self, *args, **kwargs):
+        report = original(self, *args, **kwargs)
+        api.client.post(f"{V1}/projects/{pid}/jobs/{job_id}/cancel")
+        return report
+
+    monkeypatch.setattr(IngestController, "ingest_urls", then_cancel)
+    job = api.run_job(pid, job_id)
+    assert job["status"] == "succeeded" and job["result"]["counts"] == {"created": 1}, job
+    assert statuses(api, pid) == ["pending"]  # stored only, as asked
+
+
+def test_a_sync_stopped_early_counts_what_it_checked(api, pid):
+    from fakes import FakeWeb
+    from routes.dependencies import build_job_controller
+    web = FakeWeb({f"{SITE}/a": ("text/plain", "Alpha page text. " * 20)})
+    api.env.app.state.web_transport = web.transport()
+    response = api.client.post(f"{V1}/projects/{pid}/documents/url",
+                               json={"urls": [f"{SITE}/a"]})
+    assert response.status_code == 200, response.text
+    controller = build_job_controller(api.env.app.state)
+    project = controller.processor.get_project(pid)
+    report = controller.ingest.sync(project, controller.new_staging_dir("test"),
+                                    should_stop=lambda: True)
+    assert report.stopped and report.stats["checked"] == 0

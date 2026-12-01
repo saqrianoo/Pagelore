@@ -9,9 +9,13 @@
 - ``stop`` lets each running job finish its current document, then puts
   the job back in the queue (that run does not count as an attempt). A
   document still running when ``stop`` gives up fails as the app closes its
-  clients under it; the job, back in the queue (or requeued once its
-  heartbeat is stale), processes it again: a job skips only the documents
-  it indexed.
+  clients under it; the job then goes back in the queue too (or is requeued
+  once its heartbeat is stale) rather than ending ``succeeded`` / ``failed``,
+  and processes it again: a job skips only the documents it indexed.
+- A worker whose job was requeued under it (its heartbeat came too late)
+  writes nothing more: each write to a document's index holds the job
+  (``current_job_hold``, ``JobModel.hold``), which then cannot be requeued
+  until the write is over; a worker that no longer has it stops.
 
 Tests use ``run_once`` / ``run_pending`` instead of threads.
 """
@@ -21,14 +25,19 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional
 
 from .JobController import JobController, JobFailed, JobRun, JobStopped
-from models import JobModel, current_job_id
+from .ProcessController import JobLostError
+from models import JobModel, current_job_hold, current_job_id
 from models.enums import JobStatusEnum
 
 MAINTENANCE_SECONDS = 3600
+
+LOST = "it was given to another worker (its heartbeat was late) or deleted with its " \
+       "project; this worker stopped."
 
 
 @dataclass
@@ -191,6 +200,27 @@ class JobWorker:
     def _should_stop(self, run: _Run) -> bool:
         return run.cancel or run.lost or self._stopping.is_set()
 
+    @contextmanager
+    def _hold(self, run: _Run) -> Iterator[bool]:
+        """Whether the job is still ours (not requeued and given to another
+        worker, nor deleted), and stays so while the block runs."""
+        with self.job_model.hold(run.job_id, run.worker_id) as owned:
+            if not owned:
+                run.lost = True
+            yield owned
+
+    def _release_at_shutdown(self, run: _Run) -> bool:
+        """A job that failed on a document while this worker was shutting
+        down (``stop`` gave up and the clients closed under it: the
+        document failed, or kept its index with the failure noted) goes
+        back to the queue, to process that document again."""
+        if not self._stopping.is_set() or run.cancel or run.lost:
+            return False
+        if not self.job_model.release(run.job_id, run.worker_id):
+            return False
+        self.logger.info(f"Job {run.job_id} broken by the shutdown; queued again.")
+        return True
+
     def _report(self, run: _Run, progress: dict) -> None:
         cancel = self.job_model.set_progress(run.job_id, run.worker_id, progress)
         if cancel is None:
@@ -207,34 +237,43 @@ class JobWorker:
         with self._lock:
             self._runs[job.job_id] = run
         token = current_job_id.set(job.job_id)
+        hold_token = current_job_hold.set(lambda: self._hold(run))
         started = time.monotonic()
         self.logger.info(f"Job {job.job_id} ({job.kind}, project {job.project_id}) started "
                          f"(attempt {job.attempts})")
         controller: Optional[JobController] = None
         finished = False
+        job_run = JobRun(job_id=job.job_id, project_id=job.project_id, kind=job.kind,
+                         payload=job.payload or {}, attempts=job.attempts,
+                         should_stop=lambda: self._should_stop(run),
+                         report=lambda progress: self._report(run, progress))
         try:
             controller = self.make_controller()
-            result = controller.run(JobRun(
-                job_id=job.job_id, project_id=job.project_id, kind=job.kind,
-                payload=job.payload or {}, attempts=job.attempts,
-                should_stop=lambda: self._should_stop(run),
-                report=lambda progress: self._report(run, progress)))
-            finished = self._finish(run, JobStatusEnum.SUCCEEDED, result=result)
+            if run.cancel:  # cancelled while running, then released by a shutdown
+                raise JobStopped()
+            result = controller.run(job_run)
+            if not (job_run.broken and self._release_at_shutdown(run)):
+                finished = self._finish(run, JobStatusEnum.SUCCEEDED, result=result)
         except JobStopped as stopped:
             if run.lost:
-                self.logger.warning(f"Job {job.job_id}: another worker took it over.")
+                self.logger.warning(f"Job {job.job_id}: {LOST}")
             elif run.cancel:
                 finished = self._finish(run, JobStatusEnum.CANCELLED, result=stopped.result)
             elif self.job_model.release(job.job_id, worker_id):
                 self.logger.info(f"Job {job.job_id} stopped by the shutdown; queued again.")
         except Exception as error:
-            message = controller.error_message(job.job_id, error) if controller else \
-                f"The job could not start ({type(error).__name__}); see the server logs."
-            if controller is None:
-                self.logger.exception(f"Job {job.job_id} could not start: {error}")
-            result = error.result if isinstance(error, JobFailed) else None
-            finished = self._finish(run, JobStatusEnum.FAILED, result=result, error=message)
+            if run.lost or isinstance(error, JobLostError):
+                self.logger.warning(f"Job {job.job_id}: {LOST}")
+            elif controller is None or not self._release_at_shutdown(run):
+                message = controller.error_message(job.job_id, error) if controller else \
+                    f"The job could not start ({type(error).__name__}); see the server logs."
+                if controller is None:
+                    self.logger.exception(f"Job {job.job_id} could not start: {error}")
+                result = error.result if isinstance(error, JobFailed) else None
+                finished = self._finish(run, JobStatusEnum.FAILED, result=result,
+                                        error=message)
         finally:
+            current_job_hold.reset(hold_token)
             current_job_id.reset(token)
             with self._lock:
                 self._runs.pop(job.job_id, None)
@@ -247,6 +286,5 @@ class JobWorker:
         done = self.job_model.finish(run.job_id, run.worker_id, status, result=result,
                                      error=error)
         if not done:
-            self.logger.warning(f"Job {run.job_id}: another worker took it over; its "
-                                "outcome was not stored.")
+            self.logger.warning(f"Job {run.job_id}: {LOST} Its outcome was not stored.")
         return done
