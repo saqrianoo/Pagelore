@@ -10,12 +10,17 @@ import numpy as np
 from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
+from .LLMController import LLMNotConfiguredError
 from .ProcessController import IndexState, ProcessController, loaded_from_document
 from .ProjectController import ProjectNotFoundError
 from .RerankController import RerankerNotConfiguredError
 from .VectorDBController import CollectionNotFoundError
 from models.db_schemes import DataChunk, ParentChunk, Project
 from stores.chunking.ChunkerInterface import DocumentText
+from stores.llm.LLMInterface import LLMError, LLMInterface
+from stores.llm.query_transform import (KEYWORD_ONLY_KINDS, VECTOR_ONLY_KINDS,
+                                        QueryTransformer, QueryTransformOptions,
+                                        TransformedQuery, TransformResult)
 from stores.rerankers.RerankerInterface import RerankerInterface
 
 # Most records asked from the vector DB per collection and query.
@@ -106,6 +111,9 @@ class Candidate:
     # parent's matching chunks with their scores, best (this one) first.
     parent: Optional[ParentChunk] = None
     matches: List[Tuple[DataChunk, float]] = field(default_factory=list)
+    # Several queries (query transformations): ``(query index, 1-based rank,
+    # score)`` in each query's list that returned the chunk.
+    query_ranks: List[Tuple[int, int, float]] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -147,6 +155,9 @@ class RetrievalOptions:
     rerank_candidates: Optional[int] = None
     # Drop reranked results scoring below this (on the reranker's scale).
     rerank_threshold: Optional[float] = None
+    # Search LLM-written queries too (rewrite, multi_query, hyde, ...) and
+    # fuse their result lists.
+    query_transform: Optional[QueryTransformOptions] = None
 
     def __post_init__(self):
         for name, allowed in (("mode", MODES), ("fusion", FUSIONS),
@@ -160,6 +171,13 @@ class RetrievalOptions:
                 not self.top_k <= self.rerank_candidates <= MAX_RERANK_CANDIDATES:
             raise ValueError(f"rerank_candidates must be between top_k and "
                              f"{MAX_RERANK_CANDIDATES}.")
+        kinds = self.query_transform.kinds if self.query_transform is not None else ()
+        if self.mode == "keyword" and any(kind in VECTOR_ONLY_KINDS for kind in kinds):
+            raise ValueError("The hyde query transform searches the vector index; use the "
+                             "vector or hybrid mode.")
+        if self.mode == "vector" and any(kind in KEYWORD_ONLY_KINDS for kind in kinds):
+            raise ValueError("The expand query transform searches the keyword index; use the "
+                             "keyword or hybrid mode.")
 
     @property
     def rerank_count(self) -> int:
@@ -430,6 +448,50 @@ def collapse_to_parents(candidates: Sequence[Candidate],
     return collapsed, merged
 
 
+def fuse_queries(lists: Sequence[Sequence[Candidate]], k: int = DEFAULT_RRF_K) -> List[Candidate]:
+    """One ranking from the ranked lists of several queries (best first in
+    each), by reciprocal rank fusion with equal weights: a chunk found by
+    several queries, or ranked high by one, comes first. Each candidate
+    keeps its rank and score in every list (``query_ranks``)."""
+    fused = fuse_rrf([[c.chunk.chunk_id for c in ranked] for ranked in lists],
+                     [1.0] * len(lists), k)
+    first: Dict[int, Candidate] = {}
+    ranks: Dict[int, List[Tuple[int, int, float]]] = defaultdict(list)
+    for index, ranked in enumerate(lists):
+        for rank, candidate in enumerate(ranked, start=1):
+            chunk_id = candidate.chunk.chunk_id
+            ranks[chunk_id].append((index, rank, candidate.score))
+            if chunk_id not in first or (first[chunk_id].vector is None and
+                                         candidate.vector is not None):
+                first[chunk_id] = candidate
+    candidates = [Candidate(first[chunk_id].chunk, score, vector=first[chunk_id].vector,
+                            query_ranks=ranks[chunk_id])
+                  for chunk_id, score in fused.items()]
+    # Ties: the better best rank, then the earlier query.
+    candidates.sort(key=lambda c: (-c.score, min(rank for _, rank, _ in c.query_ranks),
+                                   min(index for index, _, _ in c.query_ranks),
+                                   c.chunk.chunk_id))
+    return candidates
+
+
+@dataclass
+class Search:
+    """One query to search: the original or a transformed one."""
+
+    index: int
+    query: TransformedQuery
+    # Set when it is searched in the vector index.
+    vector: Optional[List[float]] = None
+    keyword: bool = False
+    vector_hits: List[Tuple[int, float, Optional[List[float]]]] = field(default_factory=list)
+    keyword_hits: List[Tuple[int, float]] = field(default_factory=list)
+
+    @property
+    def indexes(self) -> List[str]:
+        return [name for name, used in (("vector", self.vector is not None),
+                                         ("keyword", self.keyword)) if used]
+
+
 # ------------------------- controller -------------------------
 
 class RetrievalController(BaseController):
@@ -445,11 +507,13 @@ class RetrievalController(BaseController):
 
     def __init__(self, process_controller: ProcessController,
                        reranker_client: Optional[RerankerInterface] = None,
-                       rerank_by_default: bool = False):
+                       rerank_by_default: bool = False,
+                       llm_client: Optional[LLMInterface] = None):
         super().__init__()
         self.process_controller = process_controller
         self.reranker_client = reranker_client
         self.rerank_by_default = rerank_by_default
+        self.llm_client = llm_client
         self.project_model = process_controller.project_model
         self.document_model = process_controller.document_model
         self.chunk_model = process_controller.chunk_model
@@ -466,6 +530,11 @@ class RetrievalController(BaseController):
             raise ValueError("The keyword mode takes a text query, not a vector.")
         if options.mode == "vector" and (query is None) == (vector is None):
             raise ValueError("Give exactly one of query or vector.")
+        if options.query_transform is not None:
+            if not query:
+                raise ValueError("Query transformations need a text query.")
+            if self.llm_client is None:
+                raise LLMNotConfiguredError()
         return await run_in_threadpool(self.retrieve_sync, project_ids, query, vector, options)
 
     # ------------------------- sync implementation -------------------------
@@ -566,7 +635,7 @@ class RetrievalController(BaseController):
                 raise CollectionNotFoundError(collection_name)
             hits.extend(found)
         hits.sort(key=lambda hit: hit["score"], reverse=True)
-        stats["vector_candidates"] = len(hits)
+        stats["vector_candidates"] = stats.get("vector_candidates", 0) + len(hits)
 
         results = []
         for hit in hits:
@@ -580,9 +649,11 @@ class RetrievalController(BaseController):
 
     def _keyword_hits(self, projects: List[Project], query: str, limit: int,
                             allowed: Optional[set], options: RetrievalOptions,
-                            stats: dict, warnings: List[str]) -> List[Tuple[int, float]]:
+                            stats: dict, match: Optional[str] = None
+                            ) -> Tuple[List[Tuple[int, float]], Dict[str, List[str]]]:
         """``[(chunk_id, bm25 score)]`` from the Postgres full-text index,
-        best first: one search per text search language."""
+        best first: one search per text search language; and the words
+        searched for, per language."""
         by_language: Dict[str, List[int]] = defaultdict(list)
         for project in projects:
             by_language[project.text_search_language].append(project.project_id)
@@ -590,18 +661,57 @@ class RetrievalController(BaseController):
         hits, terms = [], {}
         for language, language_projects in by_language.items():
             found, terms[language] = self.chunk_model.keyword_search(
-                language_projects, query, language, limit=limit, match=options.keyword_match,
+                language_projects, query, language, limit=limit,
+                match=match or options.keyword_match,
                 document_ids=sorted(allowed) if allowed is not None else None,
                 page_from=filters.page_from, page_to=filters.page_to)
             hits.extend(found)
         hits.sort(key=lambda hit: hit[1], reverse=True)
         hits = hits[:limit]
-        stats["keyword_candidates"] = len(hits)
-        stats["keyword_terms"] = sorted({t for words in terms.values() for t in words})
-        if not stats["keyword_terms"]:
-            warnings.append("The query has no words the keyword index can match (only stop "
-                            f"words in {', '.join(sorted(terms))}).")
-        return hits
+        stats["keyword_candidates"] = stats.get("keyword_candidates", 0) + len(hits)
+        stats["keyword_terms"] = sorted(set(stats.get("keyword_terms") or ()) |
+                                        {t for words in terms.values() for t in words})
+        return hits, terms
+
+    def _transform(self, query: str, options: RetrievalOptions) -> TransformResult:
+        """The queries to search, written by the LLM."""
+        if self.llm_client is None:
+            raise LLMNotConfiguredError()
+        started = time.perf_counter()
+        try:
+            return QueryTransformer(self.llm_client).transform(query, options.query_transform,
+                                                               options.mode)
+        except LLMError as error:
+            if not options.query_transform.fallback:
+                raise
+            self.logger.warning(f"Query transformation failed; searching the original "
+                                f"query: {error}")
+            return QueryTransformer.original_only(
+                query, str(error), round((time.perf_counter() - started) * 1000, 1))
+
+    def _searches(self, queries: List[TransformedQuery], vector: Optional[List[float]],
+                  options: RetrievalOptions) -> List[Search]:
+        """The searches to run, with their query vectors: queries are
+        embedded as queries, hypothetical passages (hyde) as documents. A
+        given ``vector`` is the original query's."""
+        searches = [Search(index, query, keyword=options.uses_keywords and not query.vector_only)
+                    for index, query in enumerate(queries)]
+        if not options.uses_vectors:
+            return searches
+        embedder = self.vectordb_controller.embedding_client
+        to_embed = [s for s in searches if not s.query.keyword_only and not
+                    (s.query.kind == "original" and vector is not None)]
+        for search in searches:
+            if search.query.kind == "original" and vector is not None:
+                search.vector = self._query_vector(None, vector)
+        queries = [s for s in to_embed if not s.query.vector_only]
+        passages = [s for s in to_embed if s.query.vector_only]
+        for embed, group in ((embedder.embed_queries, queries),
+                             (embedder.embed_documents, passages)):
+            if group:
+                for search, query_vector in zip(group, embed([s.query.text for s in group])):
+                    search.vector = list(query_vector)
+        return searches
 
     def retrieve_sync(self, project_ids: Sequence[int], query: Optional[str],
                             vector: Optional[List[float]], options: RetrievalOptions) -> dict:
@@ -614,12 +724,16 @@ class RetrievalController(BaseController):
                                  "below_threshold": 0, "duplicate": 0}
 
         reranked_by = None
+        transform: Optional[TransformResult] = None
+        searches: List[Search] = []
 
         def response(results, documents):
             stats["took_ms"] = round((time.perf_counter() - started) * 1000, 1)
             return {"query": query, "mode": options.mode, "project_ids": project_ids,
-                    "reranker": reranked_by, "results": results, "documents": documents,
-                    "stats": stats, "warnings": warnings}
+                    "reranker": reranked_by,
+                    "query_transform": self._transform_info(options, transform, searches),
+                    "results": results, "documents": documents, "stats": stats,
+                    "warnings": warnings}
 
         allowed = None
         if filters.filters_documents:
@@ -638,30 +752,49 @@ class RetrievalController(BaseController):
                 return response([], [])
 
         reranker = self._reranker(options, query, warnings)
+        if options.query_transform is not None:
+            if not query:
+                raise ValueError("Query transformations need a text query.")
+            transform = self._transform(query, options)
+            warnings.extend(transform.warnings)
+            queries = transform.queries
+        else:
+            queries = [TransformedQuery("original", query or "")]
         diversify = options.diversity > 0
         # Small-to-big: chunks of one parent become one result, so more
         # candidates are needed for top_k results.
         use_parents = options.return_parents and self.chunk_model.has_parents(project_ids)
         post_filtered = diversify or options.max_per_document is not None or \
             filters.filters_pages or options.mode == "hybrid" or use_parents or \
-            (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
+            len(queries) > 1 or (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
         limit = self._candidate_count(options, post_filtered, reranked=reranker is not None)
 
-        query_vector = None
-        vector_hits: List[Tuple[int, float, Optional[List[float]]]] = []
-        keyword_hits: List[Tuple[int, float]] = []
-        if options.uses_vectors:
-            query_vector = self._query_vector(query, vector)
-            vector_hits = self._vector_hits(
-                projects, query_vector, limit, allowed,
-                with_vectors=diversify and options.mode == "vector", stats=stats)
-        if options.uses_keywords:
-            keyword_hits = self._keyword_hits(projects, query, limit, allowed, options,
-                                              stats, warnings)
-        stats["candidates"] = len(vector_hits) + len(keyword_hits)
+        searches = self._searches(queries, vector, options)
+        multi = len(searches) > 1
+        terms: Dict[str, set] = defaultdict(set)
+        for search in searches:
+            if search.vector is not None:
+                search.vector_hits = self._vector_hits(
+                    projects, search.vector, limit, allowed,
+                    with_vectors=diversify and options.mode == "vector", stats=stats)
+            if search.keyword:
+                # Expansion terms are alternatives: any of them may match.
+                match = "any" if search.query.keyword_only else None
+                search.keyword_hits, found_terms = self._keyword_hits(
+                    projects, search.query.text, limit, allowed, options, stats, match)
+                for language, words in found_terms.items():
+                    terms[language].update(words)
+            stats["candidates"] += len(search.vector_hits) + len(search.keyword_hits)
+        if terms and not any(terms.values()):
+            warnings.append("The query has no words the keyword index can match (only stop "
+                            f"words in {', '.join(sorted(terms))}).")
+        if multi:
+            stats["searches"] = len(searches)
 
         chunks = {c.chunk_id: c for c in self.chunk_model.get_chunks(
-            list(dict.fromkeys([h[0] for h in vector_hits] + [h[0] for h in keyword_hits])),
+            list(dict.fromkeys(hit[0] for search in searches
+                               for hits in (search.vector_hits, search.keyword_hits)
+                               for hit in hits)),
             project_ids=project_ids, indexed_only=True)}
 
         def usable(chunk_id: int, seen: set) -> Optional[DataChunk]:
@@ -677,23 +810,28 @@ class RetrievalController(BaseController):
                 return None
             return chunk
 
-        seen_vector, seen_keyword = set(), set()
-        vector_list = [(cid, score, vec) for cid, score, vec in vector_hits
-                       if usable(cid, seen_vector) is not None]
-        keyword_list = [(cid, score) for cid, score in keyword_hits
-                        if usable(cid, seen_keyword) is not None]
+        def ranked_list(search: Search) -> List[Candidate]:
+            """The search's candidates, best first, above ``score_threshold``."""
+            seen_vector, seen_keyword = set(), set()
+            vector_list = [(cid, score, vec) for cid, score, vec in search.vector_hits
+                           if usable(cid, seen_vector) is not None]
+            keyword_list = [(cid, score) for cid, score in search.keyword_hits
+                            if usable(cid, seen_keyword) is not None]
+            if options.mode == "vector":
+                ranked = [Candidate(chunks[cid], score, vector=vec)
+                          for cid, score, vec in vector_list]
+            elif options.mode == "keyword":
+                ranked = [Candidate(chunks[cid], score) for cid, score in keyword_list]
+            else:
+                ranked = self._fuse(chunks, vector_list, keyword_list, options)
+            if options.score_threshold is not None:
+                kept = [c for c in ranked if c.score >= options.score_threshold]
+                stats["below_threshold"] += len(ranked) - len(kept)
+                ranked = kept
+            return ranked
 
-        if options.mode == "vector":
-            ranked = [Candidate(chunks[cid], score, vector=vec) for cid, score, vec in vector_list]
-        elif options.mode == "keyword":
-            ranked = [Candidate(chunks[cid], score) for cid, score in keyword_list]
-        else:
-            ranked = self._fuse(chunks, vector_list, keyword_list, options)
-
-        if options.score_threshold is not None:
-            kept = [c for c in ranked if c.score >= options.score_threshold]
-            stats["below_threshold"] = len(ranked) - len(kept)
-            ranked = kept
+        lists = [ranked_list(search) for search in searches]
+        ranked = fuse_queries(lists, options.rrf_k) if multi else lists[0]
         if use_parents:
             ranked, stats["parent_merged"] = collapse_to_parents(
                 ranked, self.chunk_model.get_parents(
@@ -711,12 +849,14 @@ class RetrievalController(BaseController):
             candidates.append(candidate)
 
         if reranker is not None and candidates:
-            candidates = self._rerank(reranker, query, candidates, options, stats)
+            rerank_query = transform.primary if transform is not None else query
+            candidates = self._rerank(reranker, rerank_query, candidates, options, stats)
             reranked_by = {"provider": reranker.provider_name, "model": reranker.model_name}
 
         groups = [c.chunk.document_id for c in candidates]
-        if diversify and candidates and reranked_by is not None:
-            # Relevance from the reranker; similarity from the stored vectors
+        if diversify and candidates and (reranked_by is not None or multi):
+            # Relevance from the reranker or the fused rank (several queries:
+            # no single query vector); similarity from the stored vectors
             # when the vector DB returned them, else from the words.
             if options.mode == "vector" and all(c.vector is not None for c in candidates):
                 similarity_to = cosine_similarity_to([c.vector for c in candidates])
@@ -728,7 +868,8 @@ class RetrievalController(BaseController):
             selected = [candidates[i] for i in order]
         elif diversify and candidates and options.mode == "vector":
             if all(c.vector is not None for c in candidates):
-                order = mmr_select(query_vector, [c.vector for c in candidates], options.top_k,
+                order = mmr_select(searches[0].vector, [c.vector for c in candidates],
+                                   options.top_k,
                                    lambda_mult=1.0 - options.diversity, groups=groups,
                                    max_per_group=options.max_per_document)
                 selected = [candidates[i] for i in order]
@@ -778,7 +919,10 @@ class RetrievalController(BaseController):
             if candidate.retrieval_rank is not None:
                 result.update(retrieval_score=candidate.retrieval_score,
                               retrieval_rank=candidate.retrieval_rank)
-            if options.mode == "hybrid":
+            if multi:
+                result["query_ranks"] = [{"query": index, "rank": rank, "score": score}
+                                         for index, rank, score in candidate.query_ranks]
+            elif options.mode == "hybrid":
                 result.update(vector_score=candidate.vector_score,
                               vector_rank=candidate.vector_rank,
                               keyword_score=candidate.keyword_score,
@@ -810,6 +954,25 @@ class RetrievalController(BaseController):
                 summary["best_score"] = max(summary["best_score"], candidate.score)
 
         return response(results, list(summaries.values()))
+
+    @staticmethod
+    def _transform_info(options: RetrievalOptions, transform: Optional[TransformResult],
+                        searches: List[Search]) -> Optional[dict]:
+        if transform is None:
+            return None
+        return {
+            "kinds": list(options.query_transform.kinds),
+            "primary_query": transform.primary,
+            "queries": [{"index": s.index, "kind": s.query.kind, "text": s.query.text,
+                         "indexes": s.indexes} for s in searches],
+            "provider": transform.provider,
+            "model": transform.model,
+            "input_tokens": transform.input_tokens,
+            "output_tokens": transform.output_tokens,
+            "attempts": transform.attempts,
+            "took_ms": transform.took_ms,
+            "error": transform.error,
+        }
 
     @staticmethod
     def _rerank(reranker: RerankerInterface, query: str, candidates: List[Candidate],

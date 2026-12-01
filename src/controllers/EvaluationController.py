@@ -398,9 +398,12 @@ class EvaluationController(BaseController):
         warnings: List[str] = []
         golds = self._gold_items(project_id, questions, warnings)
         uses_vectors = any(options.uses_vectors for _, _, options in configs)
+        if any(options.query_transform is not None for _, _, options in configs) and \
+                self.retrieval.llm_client is None:
+            raise LLMNotConfiguredError()
 
-        runs = [{"scores": [], "latencies": [], "details": [], "warnings": set()}
-                for _ in configs]
+        runs = [{"scores": [], "latencies": [], "details": [], "warnings": set(),
+                 "llm_tokens": {"input": 0, "output": 0}} for _ in configs]
         for number, (question, gold) in enumerate(zip(questions, golds), start=1):
             query = question["query"]
             vector = self.retrieval._query_vector(query, None) if uses_vectors else None
@@ -410,6 +413,10 @@ class EvaluationController(BaseController):
                     [project_id], query, vector if options.uses_vectors else None, options)
                 run["latencies"].append((time.perf_counter() - begun) * 1000)
                 run["warnings"].update(response.get("warnings") or ())
+                transform = response.get("query_transform")
+                if transform is not None:
+                    run["llm_tokens"]["input"] += transform["input_tokens"]
+                    run["llm_tokens"]["output"] += transform["output_tokens"]
                 results = response["results"]
                 score = score_ranking(gold, [retrieved_from_result(r) for r in results],
                                       top_k, min_overlap)
@@ -429,7 +436,7 @@ class EvaluationController(BaseController):
                     })
 
         reports = []
-        for (name, raw_options, _), run in zip(configs, runs):
+        for (name, raw_options, options), run in zip(configs, runs):
             scores, latencies = run["scores"], run["latencies"]
             count = len(scores) or 1
             report = {
@@ -447,6 +454,8 @@ class EvaluationController(BaseController):
                 },
                 "warnings": sorted(run["warnings"]),
             }
+            if options.query_transform is not None:
+                report["llm_tokens"] = run["llm_tokens"]
             if details != "none":
                 report["details"] = run["details"]
             reports.append(report)

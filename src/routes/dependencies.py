@@ -127,6 +127,7 @@ def get_retrieval_controller(request: Request) -> RetrievalController:
         process_controller=get_process_controller(request),
         reranker_client=get_reranker_client(request),
         rerank_by_default=getattr(request.app.state, "rerank_by_default", False),
+        llm_client=get_llm_client(request),
     )
 
 

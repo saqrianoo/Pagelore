@@ -227,6 +227,15 @@ list (by default `4 x top_k`, at least 20, at most 100) and the reranker
 puts it in order. Thirteen providers, local or hosted.
 → `rerank`, [Reranking](../retrieval/reranking.md)
 
+### Query transformations
+
+The LLM rewrites the question before searching, in one call: a standalone
+**rewrite** of a chat follow-up, **multi-query** phrasings, **HyDE**
+hypothetical answers (searched by vector), **decomposition** into
+sub-questions, a **step-back** question, and keyword **expansion** (searched
+by keyword). Each query is searched and the lists are fused with RRF.
+→ `query_transform`, [Query transformations](../retrieval/query-transformations.md)
+
 ### Maximal marginal relevance (MMR)
 
 Top results are often near-copies of each other. MMR picks results one by

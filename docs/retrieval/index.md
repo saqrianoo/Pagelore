@@ -52,6 +52,7 @@ off unless asked for (except `dedupe` and `return_parents`, which are on).
 | `alpha`, `fusion`, `rrf_k` | `0.5`, `rrf`, `60` | Hybrid fusion; see [Hybrid search](hybrid.md) |
 | `keyword_match` | `any` | `any` or `all` (web search syntax); see [Hybrid search](hybrid.md) |
 | `rerank`, `rerank_candidates`, `rerank_threshold` | | See [Reranking](reranking.md) |
+| `query_transform` | none | Have the LLM write better queries (rewrite, multi-query, HyDE, ...), search them all and fuse the results; see [Query transformations](query-transformations.md) |
 
 When `candidates` is not set, Pagelore fetches `2 x top_k` (at least
 `top_k + 10`), or `4 x top_k` (at least 40) when results are filtered
@@ -122,6 +123,7 @@ vector DB and the keyword index search only those.
 | `parent_id`, `parent_index`, `matches` | With parents: the parent, and every matching chunk in it |
 | `vector_score` / `vector_rank`, `keyword_score` / `keyword_rank` | Hybrid: the result's place in each list |
 | `retrieval_score` / `retrieval_rank` | Reranked: the score and rank before reranking |
+| `query_ranks` | With a [query transformation](query-transformations.md) that searched several queries: each query's rank and score for the result |
 
 - `documents` lists the matched documents with their hit count, best
   score, metadata, source, `external_id` and `version`.
@@ -135,9 +137,9 @@ vector DB and the keyword index search only those.
 | Status | When |
 |---|---|
 | 404 | The project does not exist |
-| 409 | The project's index does not match the configured vector DB or model (fix with [reindex](../ingestion/reindexing.md)), or `rerank: true` with no reranker |
+| 409 | The project's index does not match the configured vector DB or model (fix with [reindex](../ingestion/reindexing.md)), `rerank: true` with no reranker, or `query_transform` with no LLM |
 | 422 | Invalid options, for example the keyword mode without `query` |
-| 502 | The embedding provider or reranker failed |
+| 502 | The embedding provider, reranker or LLM failed |
 
 ## Using the results
 

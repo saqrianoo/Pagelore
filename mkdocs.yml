@@ -117,6 +117,7 @@ nav:
       - Hybrid search: retrieval/hybrid.md
       - Small-to-big: retrieval/small-to-big.md
       - Reranking: retrieval/reranking.md
+      - Query transformations: retrieval/query-transformations.md
   - LLM and evaluation:
       - LLM (optional): llm.md
       - Evaluation: evaluation/index.md

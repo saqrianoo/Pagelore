@@ -141,6 +141,9 @@ class EvaluateRequest(BaseModel):
                 where = ".".join(str(part) for part in first.get("loc", ()))
                 raise ValueError(f"Config '{config.name}': "
                                  f"{where + ': ' if where else ''}{first['msg']}") from None
+            if request.query_transform is not None and request.query_transform.history:
+                raise ValueError(f"Config '{config.name}': query_transform.history can not be "
+                                 "set in an evaluation (each question is asked on its own).")
             resolved.append((config.name, config.options, request.to_options()))
         self._resolved = resolved
         return self
@@ -185,6 +188,9 @@ class ConfigReport(BaseModel):
     name: str
     options: Dict[str, Any]
     metrics: EvaluationMetrics
+    llm_tokens: Optional[Dict[str, int]] = Field(
+        None, description="With query_transform: the LLM tokens all questions used "
+                          "({\"input\": ..., \"output\": ...}).")
     warnings: List[str] = Field(default_factory=list)
     details: Optional[List[QuestionDetail]] = None
 

@@ -61,7 +61,8 @@ def make_embedder():
 
 SAMPLE_TEXTS = {
     "notes.txt": "Pagelore notes.\n\nFirst paragraph about retrieval augmented generation. "
-                 "It has two sentences.\n\nSecond paragraph: chunking matters for search quality.\n",
+                 "It has two sentences.\n\n"
+                 "Second paragraph: chunking matters for search quality.\n",
     "guide.md": "# Guide\n\nIntro text.\n\n## Install\n\nRun `uv sync` to install.\n\n"
                 "## Usage\n\n### Upload\n\nPOST a file to the documents endpoint.\n\n"
                 "### Search\n\nAsk a question and retrieve the best chunks.\n",
@@ -161,7 +162,8 @@ def app_env(pg_engine, tmp_path, monkeypatch):
     app = main.app
     saved = {key: getattr(app.state, key, None)
              for key in ("db_client", "vectordb_client", "embedding_client", "reranker_client",
-                         "rerank_by_default", "web_transport", "s3_client", "job_worker")}
+                         "rerank_by_default", "web_transport", "s3_client", "job_worker",
+                         "llm_client")}
     app.state.db_client = sessionmaker(pg_engine, expire_on_commit=False)
     app.state.vectordb_client = vectordb
     app.state.embedding_client = embedder
@@ -170,6 +172,7 @@ def app_env(pg_engine, tmp_path, monkeypatch):
     app.state.web_transport = None  # tests that fetch pages set an httpx.MockTransport
     app.state.s3_client = None      # tests that read S3 set a FakeS3
     app.state.job_worker = None     # tests run jobs with api.run_jobs()
+    app.state.llm_client = None     # tests that use an LLM set a fake one
 
     env = SimpleNamespace(app=app, client=TestClient(app), engine=pg_engine, vectordb=vectordb,
                           embedder=embedder, files_dir=files_dir, jobs_dir=jobs_dir,

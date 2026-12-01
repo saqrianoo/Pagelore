@@ -4,10 +4,12 @@ Pagelore can use an LLM for **its own internal work**:
 
 - writing a short context for each chunk at ingestion
   ([`llm_context`](ingestion/chunking.md#contextual-retrieval-llm_context));
-- writing [evaluation questions](evaluation/index.md) from your documents.
+- writing [evaluation questions](evaluation/index.md) from your documents;
+- writing better search queries at retrieval time
+  ([query transformations](retrieval/query-transformations.md)).
 
 It **never** uses the LLM to answer questions. That stays with your app.
-Without an LLM, those two features are off and everything else works the
+Without an LLM, those features are off and everything else works the
 same.
 
 ## Set it up
