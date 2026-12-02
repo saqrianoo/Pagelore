@@ -25,6 +25,7 @@ from .BaseController import BaseController
 from .ProcessController import DocumentBusyError, JobLostError
 from .UserErrors import USER_ERRORS
 from models import JobModel
+from models.access import Access
 from models.db_schemes import Document, Job, Project
 from models.enums import DocumentStatusEnum, JobKindEnum, JobStatusEnum
 from stores.embeddings.EmbeddingInterface import EmbeddingError
@@ -37,6 +38,13 @@ ORPHAN_SECONDS = 3600
 # An import reports how far it got (which also notices a cancel request) at
 # most this often.
 IMPORT_REPORT_SECONDS = 1.0
+
+
+def _payload_access(payload: Dict[str, Any]) -> Optional[Access]:
+    """A URL / S3 job's access (None: keep each document's previous access,
+    as for jobs queued before access lists existed)."""
+    value = payload.get("access")
+    return Access.from_dict(value) if value is not None else None
 
 
 class JobStopped(Exception):
@@ -350,7 +358,8 @@ class JobController(BaseController):
         report = self.ingest.ingest_urls(run.project_id, payload["urls"],
                                          CrawlOptions(**payload.get("crawl", {})),
                                          self._run_dir(run), payload.get("metadata"),
-                                         payload["on_conflict"], should_stop=run.importing())
+                                         payload["on_conflict"], should_stop=run.importing(),
+                                         access=_payload_access(payload))
         return self._process(run, project, report.results, payload.get("chunking"), report,
                              payload.get("process", True), payload.get("warnings", []))
 
@@ -363,7 +372,8 @@ class JobController(BaseController):
                                        payload.get("keys"), payload.get("include", []),
                                        payload.get("exclude", []), payload.get("max_objects"),
                                        payload.get("metadata"), payload["on_conflict"],
-                                       should_stop=run.importing())
+                                       should_stop=run.importing(),
+                                       access=_payload_access(payload))
         return self._process(run, project, report.results, payload.get("chunking"), report,
                              payload.get("process", True))
 

@@ -125,6 +125,7 @@ nav:
   - Configuration:
       - configuration/index.md
       - Authentication: configuration/authentication.md
+      - Document permissions: configuration/permissions.md
       - Embedding providers: configuration/embeddings.md
       - Vector databases: configuration/vector-databases.md
       - Optional extras: configuration/extras.md

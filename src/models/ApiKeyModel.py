@@ -27,7 +27,8 @@ class ApiKeyModel(BaseDataModel):
 
     def create_key(self, name: str, key_prefix: str, key_hash: str, scope: ApiKeyScopeEnum,
                    project_ids: Optional[List[int]] = None,
-                   expires_at: Optional[datetime] = None) -> ApiKey:
+                   expires_at: Optional[datetime] = None,
+                   user_id: Optional[str] = None) -> ApiKey:
         with self.db_client() as session:
             with session.begin():
                 record = ApiKey(
@@ -37,6 +38,7 @@ class ApiKeyModel(BaseDataModel):
                     scope=ApiKeyScopeEnum(scope).value,
                     project_ids=sorted(set(project_ids)) if project_ids else None,
                     expires_at=expires_at,
+                    user_id=user_id,
                 )
                 session.add(record)
             session.refresh(record)

@@ -13,6 +13,7 @@ from stores.llm.query_transform import (DEFAULT_HYPOTHETICAL_DOCUMENTS,
                                         KEYWORD_ONLY_KINDS, MAX_HISTORY_MESSAGES,
                                         MAX_HYPOTHETICAL_DOCUMENTS, MAX_SUB_QUESTIONS,
                                         MAX_VARIANTS, VECTOR_ONLY_KINDS, QueryTransformOptions)
+from .access import RequestIdentity
 from .vectordb import Text, Vector, _exactly_one
 
 IdList = List[int]
@@ -185,6 +186,10 @@ class RetrieveRequest(BaseModel):
         None, description="Drop reranked results scoring below this, on the reranker's "
                           "scale (0-1 for most rerank APIs).")
     filters: Optional[RetrievalFiltersModel] = None
+    user: Optional[RequestIdentity] = Field(
+        None, description="Search as this user (and / or groups): only documents they may see "
+                          "are searched. Omitted: every document (or, with a key bound to a "
+                          "user, that user's).")
     neighbors: int = Field(
         0, ge=0, le=10, description="Add each result's surrounding text: this many chunks "
                                     "before and after it, merged into `context`.")

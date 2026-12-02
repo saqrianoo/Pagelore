@@ -10,3 +10,4 @@ from .rerank import rerank_router
 from .llm import llm_router
 from .evaluation import evaluation_router
 from .jobs import jobs_router
+from .access import access_router

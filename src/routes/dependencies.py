@@ -3,11 +3,12 @@ from typing import Optional
 from fastapi import Request
 from starlette.datastructures import State
 
-from controllers import (AuthController, DataController, EmbeddingController, EvaluationController,
-                         IngestController, JobController, LLMController, ProcessController,
-                         ProjectController, RerankController, RetrievalController,
-                         VectorDBController)
-from models import ApiKeyModel, ChunkModel, CollectionModel, DocumentModel, JobModel, ProjectModel
+from controllers import (AccessController, AuthController, DataController, EmbeddingController,
+                         EvaluationController, IngestController, JobController, LLMController,
+                         ProcessController, ProjectController, RerankController,
+                         RetrievalController, VectorDBController)
+from models import (AccessGroupModel, ApiKeyModel, ChunkModel, CollectionModel, DocumentModel,
+                    JobModel, ProjectModel)
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.llm.LLMInterface import LLMInterface
 from stores.rerankers.RerankerInterface import RerankerInterface
@@ -157,3 +158,8 @@ def get_auth_controller(request: Request) -> AuthController:
     db_client = get_db_client(request)
     return AuthController(api_key_model=ApiKeyModel.create_instance(db_client=db_client),
                           project_model=ProjectModel.create_instance(db_client=db_client))
+
+
+def get_access_controller(request: Request) -> AccessController:
+    return AccessController(
+        group_model=AccessGroupModel.create_instance(db_client=get_db_client(request)))

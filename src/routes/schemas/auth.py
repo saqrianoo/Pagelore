@@ -20,6 +20,11 @@ class CreateApiKeyRequest(BaseModel):
                     "project. A limited key can't create projects.")
     expires_in_days: Optional[int] = Field(None, ge=1, le=3650,
                                            description="Empty = never expires.")
+    user_id: Optional[str] = Field(
+        None, min_length=1, max_length=256,
+        description="Bind the key to a user (read keys only): every request made with it "
+                    "sees only the documents this user, or the user's stored groups, may "
+                    "see. For keys handed to end-user apps.")
 
     @model_validator(mode="after")
     def _check(self):
@@ -36,6 +41,8 @@ class ApiKeyResponse(BaseModel):
     prefix: str = Field(description="The start of the key, to recognize it.")
     scope: ApiKeyScopeEnum
     project_ids: Optional[List[int]] = Field(description="null = every project.")
+    user_id: Optional[str] = Field(None, description="The user the key is bound to (null: "
+                                                     "unbound).")
     created_at: datetime
     expires_at: Optional[datetime]
     last_used_at: Optional[datetime] = Field(description="Updated at most once a minute.")
@@ -61,3 +68,5 @@ class WhoAmIResponse(BaseModel):
     project_ids: Optional[List[int]] = Field(description="null = every project.")
     key_id: Optional[int] = None
     name: Optional[str] = None
+    user_id: Optional[str] = Field(None, description="The user the key is bound to: requests "
+                                                     "see only what this user may see.")

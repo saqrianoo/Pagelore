@@ -4,6 +4,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from stores.chunking.ChunkerInterface import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE
+from .access import DocumentAccessOut
 from .vectordb import COLLECTION_NAME_PATTERN
 
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
@@ -170,6 +171,8 @@ class DocumentResponse(BaseModel):
                           "vector DB or embedding model changed, or the collection was "
                           "recreated): search does not find it until re-indexed. Null when "
                           "not indexed or unknown.")
+    access: Optional[DocumentAccessOut] = Field(
+        None, description="Who may see it (null for callers restricted to a user / groups).")
     created_at: datetime
     updated_at: datetime
     sections: Optional[List[Dict[str, Any]]] = Field(

@@ -7,14 +7,14 @@ from starlette.concurrency import run_in_threadpool
 
 from controllers import JobController
 from models import JobModel, ProjectModel
-from .auth import Authorize
+from .auth import Authorize, deny_user_keys
 from .dependencies import get_job_controller, get_job_model, get_project_model
 from .schemas.jobs import JobKind, JobListResponse, JobResponse, JobStatus
 
 jobs_router = APIRouter(
     prefix="/api/v1/projects",
     tags=["api_v1", "jobs"],
-    dependencies=[Depends(Authorize())],
+    dependencies=[Depends(Authorize()), Depends(deny_user_keys)],
 )
 
 Jobs = Annotated[JobController, Depends(get_job_controller)]

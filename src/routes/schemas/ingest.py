@@ -1,11 +1,12 @@
 """Requests for documents from text, web pages and S3, sync, and document
-updates (metadata, external_id)."""
+updates (metadata, external_id, access)."""
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, StringConstraints,
                       field_validator, model_validator)
 
 from models.metadata_filter import validate_metadata
+from .access import ACCESS_DESCRIPTION, DocumentAccess
 from .data import ChunkingOptions
 
 OnConflict = Literal["new_version", "skip", "keep_both"]
@@ -25,6 +26,7 @@ Metadata = Annotated[Dict[str, Any], AfterValidator(validate_metadata)]
 class _IngestOptions(BaseModel):
     metadata: Optional[Metadata] = Field(None, description=METADATA_DESCRIPTION)
     on_conflict: OnConflict = Field("new_version", description=ON_CONFLICT_DESCRIPTION)
+    access: Optional[DocumentAccess] = Field(None, description=ACCESS_DESCRIPTION)
     chunking: Optional[ChunkingOptions] = None
     process: bool = Field(True, description="Extract, chunk and index (false: only store).")
     background: bool = Field(False, description="Return at once and do the work afterwards; "
@@ -49,6 +51,8 @@ class TextItem(BaseModel):
                           "file name (each different text gets its own name by default).")
     metadata: Optional[Metadata] = Field(
         None, description="Merged over the request's metadata.")
+    access: Optional[DocumentAccess] = Field(
+        None, description="Who may see this document (instead of the request's access).")
 
     @model_validator(mode="after")
     def _one_body(self):
@@ -136,6 +140,9 @@ class UpdateDocumentRequest(BaseModel):
     external_id: Optional[ExternalId] = Field(
         None, description="A new key (not used by another document of the project); the "
                           "document becomes version 1 of it.")
+    access: Optional[DocumentAccess] = Field(
+        None, description="Who may see the document (every version of it); replaces its "
+                          "access.")
 
     @field_validator("metadata")
     @classmethod
@@ -149,6 +156,6 @@ class UpdateDocumentRequest(BaseModel):
 
     @model_validator(mode="after")
     def _something(self):
-        if self.metadata is None and self.external_id is None:
-            raise ValueError("Give metadata and/or external_id.")
+        if self.metadata is None and self.external_id is None and self.access is None:
+            raise ValueError("Give metadata, external_id and / or access.")
         return self

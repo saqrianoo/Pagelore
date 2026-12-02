@@ -54,7 +54,7 @@ class Auth:
 def test_auth_off_allows_everything(api):
     me = api.client.get(f"{V1}/auth/me").json()
     assert me == {"auth_enabled": False, "kind": "anonymous", "scope": "admin",
-                  "project_ids": None, "key_id": None, "name": None}
+                  "project_ids": None, "key_id": None, "name": None, "user_id": None}
     assert api.client.get(f"{V1}/auth/keys").status_code == 200
     api.create_project("open")
 
@@ -88,7 +88,8 @@ def test_create_list_get_and_delete_keys(auth):
 
     me = auth.client.get(f"{V1}/auth/me", headers={"X-API-Key": key}).json()
     assert me == {"auth_enabled": True, "kind": "api_key", "scope": "write",
-                  "project_ids": None, "key_id": created["id"], "name": "ci"}
+                  "project_ids": None, "key_id": created["id"], "name": "ci",
+                  "user_id": None}
     got = auth.client.get(f"{V1}/auth/keys/{created['id']}", headers=auth.admin).json()
     assert got["last_used_at"] is not None
 

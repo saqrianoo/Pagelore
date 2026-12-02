@@ -1,8 +1,18 @@
 from .pagelore_base import SQLAlchemyBase
 from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Index, Integer, String, Text,
                         UniqueConstraint, func, text)
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import relationship
+
+
+def access_dict(acl) -> dict:
+    """An access list as the API shows it: ``{"public": true}`` for NULL,
+    else the users and groups it names."""
+    if acl is None:
+        return {"public": True, "users": [], "groups": []}
+    users = sorted(entry[len("user:"):] for entry in acl if entry.startswith("user:"))
+    groups = sorted(entry[len("group:"):] for entry in acl if entry.startswith("group:"))
+    return {"public": False, "users": users, "groups": groups}
 
 
 class Document(SQLAlchemyBase):
@@ -70,6 +80,9 @@ class Document(SQLAlchemyBase):
     # interrupted by a restart puts it back: an indexed document whose index
     # was not replaced yet (``collection_id`` still set) stays indexed.
     previous_status = Column(String(16), nullable=True)
+    # Who may see it: ``user:<id>`` and ``group:<name>`` entries (models.access).
+    # NULL = public (every caller); an empty list = only unrestricted callers.
+    acl = Column(ARRAY(Text), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
@@ -83,6 +96,8 @@ class Document(SQLAlchemyBase):
         # Versions of a document; md5 keeps long URLs under the btree row limit.
         Index("ix_documents_project_id_external_id", project_id, func.md5(external_id)),
         Index("ix_documents_user_metadata", user_metadata, postgresql_using="gin"),
+        # ``acl && :principals`` (what a restricted caller may see).
+        Index("ix_documents_acl", acl, postgresql_using="gin"),
     )
 
     def to_dict(self, with_sections: bool = False) -> dict:
@@ -109,6 +124,7 @@ class Document(SQLAlchemyBase):
             "chunk_count": self.chunk_count,
             "chunking": self.chunking,
             "job_id": self.job_id,
+            "access": access_dict(self.acl),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }

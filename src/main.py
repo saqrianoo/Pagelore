@@ -7,9 +7,9 @@ from utils.openapi import openapi_with_file_pickers
 from controllers import AuthController, JobWorker
 from models import ApiKeyModel, JobModel, ProjectModel
 from contextlib import ExitStack, asynccontextmanager
-from routes import (auth_router, base_router, data_router, embeddings_router, evaluation_router,
-                    ingest_router, jobs_router, llm_router, projects_router, rerank_router,
-                    retrieval_router, vectordb_router)
+from routes import (access_router, auth_router, base_router, data_router, embeddings_router,
+                    evaluation_router, ingest_router, jobs_router, llm_router, projects_router,
+                    rerank_router, retrieval_router, vectordb_router)
 from routes.dependencies import build_job_controller
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from stores.llm.LLMProviderFactory import LLMProviderFactory
@@ -193,6 +193,7 @@ app.add_middleware(
 
 app.include_router(base_router)
 app.include_router(auth_router)
+app.include_router(access_router)
 app.include_router(vectordb_router)
 app.include_router(embeddings_router)
 app.include_router(projects_router)

@@ -7,6 +7,7 @@ from stores.chunking.splitting import ChunkingError
 from stores.loaders.LoaderInterface import LoaderError
 from stores.sources.SourceErrors import SourceError
 
+from .AccessController import AccessDeniedError, GroupNotFoundError
 from .AuthController import ApiKeyNotFoundError
 from .DataController import FileTooLargeError
 from .LLMController import LLMNotConfiguredError
@@ -24,6 +25,6 @@ USER_ERRORS = (
     DocumentNotFoundError, DocumentBusyError, ProcessingError, ReindexConflictError,
     CollectionNotFoundError, UnregisteredCollectionError, EmbeddingModelMismatchError,
     IndexNotReadyError, ApiKeyNotFoundError, RerankerNotConfiguredError,
-    LLMNotConfiguredError, FileTooLargeError,
+    LLMNotConfiguredError, FileTooLargeError, AccessDeniedError, GroupNotFoundError,
     SourceError, LoaderError, ChunkingError,
 )
