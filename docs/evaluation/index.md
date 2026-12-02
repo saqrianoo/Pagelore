@@ -143,7 +143,11 @@ are rejected with the config's name.
 
 - Each query is embedded **once** and shared by all configs, so
   `latency_ms_*` measures retrieval, not embedding.
-- Evaluation itself needs **no LLM**.
+- Evaluation itself needs **no LLM**. A config with a
+  [`query_transform`](../retrieval/query-transformations.md#evaluate-it)
+  does: it makes one LLM call per question, its latency includes that
+  call, and it reports the tokens used in `llm_tokens`
+  (`{"input", "output"}`). `history` is not accepted there.
 - `best` is the config with the highest nDCG, then MRR, then the fastest.
 
 ### Metrics

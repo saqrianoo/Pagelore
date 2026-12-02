@@ -8,6 +8,11 @@ from controllers.RetrievalController import (DEFAULT_RRF_K, MAX_CANDIDATES,
                                              MAX_RERANK_CANDIDATES, RetrievalFilters,
                                              RetrievalOptions)
 from models.metadata_filter import validate_metadata_filter
+from stores.llm.query_transform import (DEFAULT_HYPOTHETICAL_DOCUMENTS,
+                                        DEFAULT_MAX_SUB_QUESTIONS, DEFAULT_VARIANTS,
+                                        KEYWORD_ONLY_KINDS, MAX_HISTORY_MESSAGES,
+                                        MAX_HYPOTHETICAL_DOCUMENTS, MAX_SUB_QUESTIONS,
+                                        MAX_VARIANTS, VECTOR_ONLY_KINDS, QueryTransformOptions)
 from .vectordb import Text, Vector, _exactly_one
 
 IdList = List[int]
@@ -64,7 +69,8 @@ class RetrievalFiltersModel(BaseModel):
 
     @model_validator(mode="after")
     def _check_ranges(self):
-        if self.page_from is not None and self.page_to is not None and self.page_from > self.page_to:
+        if self.page_from is not None and self.page_to is not None and \
+                self.page_from > self.page_to:
             raise ValueError("page_from must not be greater than page_to.")
         if self.created_after is not None and self.created_before is not None and \
                 self.created_after >= self.created_before:
@@ -73,6 +79,69 @@ class RetrievalFiltersModel(BaseModel):
 
     def to_filters(self) -> RetrievalFilters:
         return RetrievalFilters(**self.model_dump())
+
+
+QueryTransformKind = Literal["rewrite", "multi_query", "hyde", "decompose", "step_back",
+                             "expand"]
+
+
+class HistoryMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
+                                              max_length=20_000)]
+
+
+class QueryTransformModel(BaseModel):
+    """Search LLM-written queries along with (or instead of) the query: one
+    LLM call writes them all, each is searched, and the result lists are
+    fused with reciprocal rank fusion. Needs LLM_PROVIDER."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kinds: List[QueryTransformKind] = Field(
+        min_length=1, max_length=6,
+        description="rewrite: one standalone, search-ready query (resolves references to "
+                    "the conversation `history`); it replaces the query unless "
+                    "include_original. multi_query: `variants` other phrasings. hyde: "
+                    "`hypothetical_documents` passages that could answer the query, searched "
+                    "in the vector index only (vector / hybrid mode). decompose: up to "
+                    "`max_sub_questions` simple sub-questions of a multi-part question. "
+                    "step_back: a more general background question. expand: the key terms "
+                    "with synonyms and related terms, searched in the keyword index only "
+                    "(keyword / hybrid mode).")
+    history: List[HistoryMessage] = Field(
+        default_factory=list, max_length=MAX_HISTORY_MESSAGES,
+        description="The conversation the query follows, oldest message first, so a "
+                    "follow-up like \"and its price?\" can be searched (with rewrite).")
+    variants: int = Field(DEFAULT_VARIANTS, ge=1, le=MAX_VARIANTS,
+                          description="multi_query: how many other phrasings.")
+    hypothetical_documents: int = Field(
+        DEFAULT_HYPOTHETICAL_DOCUMENTS, ge=1, le=MAX_HYPOTHETICAL_DOCUMENTS,
+        description="hyde: how many hypothetical passages.")
+    max_sub_questions: int = Field(DEFAULT_MAX_SUB_QUESTIONS, ge=1, le=MAX_SUB_QUESTIONS,
+                                   description="decompose: the most sub-questions.")
+    include_original: Optional[bool] = Field(
+        None, description="Also search the query as given. Default: yes, unless rewrite is "
+                          "used (the rewrite replaces it).")
+    fallback: bool = Field(
+        False, description="If the LLM fails, search the query as given and add a warning, "
+                           "instead of failing the request (502).")
+
+    @field_validator("kinds")
+    @classmethod
+    def _unique_kinds(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("kinds must not repeat.")
+        return value
+
+    def to_options(self) -> QueryTransformOptions:
+        return QueryTransformOptions(
+            kinds=list(self.kinds), history=[m.model_dump() for m in self.history],
+            variants=self.variants, hypothetical_documents=self.hypothetical_documents,
+            max_sub_questions=self.max_sub_questions, include_original=self.include_original,
+            fallback=self.fallback)
 
 
 class RetrieveRequest(BaseModel):
@@ -134,6 +203,9 @@ class RetrieveRequest(BaseModel):
         description="Records fetched from each list (vector DB / keyword index) before "
                     "filtering, de-duplicating and diversifying (default: chosen from top_k "
                     "and the options).")
+    query_transform: Optional[QueryTransformModel] = Field(
+        None, description="Rewrite the query with the configured LLM before searching "
+                          "(rewrite, multi_query, hyde, decompose, step_back, expand).")
 
     @model_validator(mode="after")
     def _check(self):
@@ -152,6 +224,16 @@ class RetrieveRequest(BaseModel):
         if self.rerank is False and (self.rerank_candidates is not None or
                                      self.rerank_threshold is not None):
             raise ValueError("rerank_candidates and rerank_threshold need reranking.")
+        if self.query_transform is not None:
+            kinds = self.query_transform.kinds
+            if self.query is None:
+                raise ValueError("Query transformations need a text query.")
+            if self.mode == "keyword" and any(kind in VECTOR_ONLY_KINDS for kind in kinds):
+                raise ValueError("The hyde query transform searches the vector index; use the "
+                                 "vector or hybrid mode.")
+            if self.mode == "vector" and any(kind in KEYWORD_ONLY_KINDS for kind in kinds):
+                raise ValueError("The expand query transform searches the keyword index; use "
+                                 "the keyword or hybrid mode.")
         return self
 
     def to_options(self) -> RetrievalOptions:
@@ -173,6 +255,8 @@ class RetrieveRequest(BaseModel):
             rerank_candidates=self.rerank_candidates,
             rerank_threshold=self.rerank_threshold,
             filters=self.filters.to_filters() if self.filters else RetrievalFilters(),
+            query_transform=self.query_transform.to_options()
+            if self.query_transform is not None else None,
         )
 
 
@@ -191,6 +275,12 @@ class ParentMatch(BaseModel):
     score: float = Field(description="The chunk's retrieval score (before reranking).")
     text: str
     metadata: Dict[str, Any]
+
+
+class QueryRank(BaseModel):
+    query: int = Field(description="The query's index in query_transform.queries.")
+    rank: int
+    score: float = Field(description="The score in that query's list (the mode's score).")
 
 
 class RetrievalResult(BaseModel):
@@ -218,7 +308,8 @@ class RetrievalResult(BaseModel):
     context_chunks: Optional[List[int]] = Field(
         None, description="With `neighbors`: [first, last] chunk_index of `context`.")
     vector_score: Optional[float] = Field(
-        None, description="Hybrid: the score in the vector list (absent if it was not in that list).")
+        None,
+        description="Hybrid: the score in the vector list (absent if it was not in that list).")
     vector_rank: Optional[int] = Field(None, description="Hybrid: the rank in the vector list.")
     keyword_score: Optional[float] = Field(
         None, description="Hybrid: the BM25 score (absent if no query word matched).")
@@ -227,6 +318,10 @@ class RetrievalResult(BaseModel):
         None, description="Reranked: the score before reranking (vector, BM25 or fused).")
     retrieval_rank: Optional[int] = Field(
         None, description="Reranked: the rank before reranking.")
+    query_ranks: Optional[List[QueryRank]] = Field(
+        None, description="Several queries (query_transform): the rank and score in each "
+                          "query's list that returned this chunk; `score` is then their "
+                          "reciprocal rank fusion.")
 
 
 class RetrievedDocument(BaseModel):
@@ -267,6 +362,9 @@ class RetrievalStats(BaseModel):
     reranked: Optional[int] = Field(None, description="Candidates the reranker scored.")
     rerank_ms: Optional[float] = None
     below_rerank_threshold: Optional[int] = None
+    searches: Optional[int] = Field(
+        None, description="Several queries (query_transform): how many were searched. The "
+                          "counts above add up all of them.")
     took_ms: float
 
 
@@ -275,12 +373,38 @@ class RerankerInfo(BaseModel):
     model: str
 
 
+class TransformedQueryInfo(BaseModel):
+    index: int
+    kind: str = Field(description="original, rewrite, multi_query, hyde, decompose, "
+                                  "step_back or expand.")
+    text: str
+    indexes: List[str] = Field(description="Where it was searched: vector and / or keyword.")
+
+
+class QueryTransformInfo(BaseModel):
+    kinds: List[str]
+    primary_query: str = Field(description="The query the results are reranked against: the "
+                                           "rewrite, if any, else the query.")
+    queries: List[TransformedQueryInfo] = Field(description="What was searched.")
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    attempts: int = Field(0, description="LLM calls made (a reply that is not valid JSON is "
+                                         "asked again once).")
+    took_ms: float
+    error: Optional[str] = Field(None, description="With fallback: why the LLM failed (only "
+                                                   "the query as given was searched).")
+
+
 class RetrieveResponse(BaseModel):
     query: Optional[str] = None
     mode: str
     project_ids: List[int]
     reranker: Optional[RerankerInfo] = Field(None, description="Present when the results "
                                                                "were reranked.")
+    query_transform: Optional[QueryTransformInfo] = Field(
+        None, description="Present when the query was transformed.")
     results: List[RetrievalResult]
     documents: List[RetrievedDocument]
     stats: RetrievalStats
