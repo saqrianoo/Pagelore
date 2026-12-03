@@ -11,6 +11,7 @@ from .BaseController import BaseController
 from .ProjectController import ProjectNotFoundError
 from models import ApiKeyModel, ProjectModel
 from models.db_schemes import ApiKey
+from models.access import check_user_id
 from models.enums import ApiKeyScopeEnum
 
 # Keys look like ``pl_`` + 43 URL-safe characters (256 random bits).
@@ -55,6 +56,8 @@ class Principal:
     kind: str = "api_key"
     key_id: Optional[int] = None
     name: Optional[str] = None
+    # A key bound to a user sees only the documents that user may see.
+    user_id: Optional[str] = None
 
     def allows(self, scope: ApiKeyScopeEnum) -> bool:
         return self.scope.allows(scope)
@@ -83,10 +86,11 @@ class AuthController(BaseController):
 
     async def create_key(self, name: str, scope: ApiKeyScopeEnum,
                          project_ids: Optional[List[int]] = None,
-                         expires_in_days: Optional[int] = None) -> Tuple[ApiKey, str]:
+                         expires_in_days: Optional[int] = None,
+                         user_id: Optional[str] = None) -> Tuple[ApiKey, str]:
         """The new key's record and the key itself (shown only now)."""
         return await run_in_threadpool(self._create_key, name, scope, project_ids,
-                                       expires_in_days)
+                                       expires_in_days, user_id)
 
     async def list_keys(self, page: int, page_size: int) -> Tuple[List[ApiKey], int]:
         return await run_in_threadpool(self.api_key_model.list_keys, page, page_size)
@@ -100,8 +104,15 @@ class AuthController(BaseController):
     # ------------------------- sync implementation -------------------------
 
     def _create_key(self, name: str, scope: ApiKeyScopeEnum, project_ids: Optional[List[int]],
-                    expires_in_days: Optional[int]) -> Tuple[ApiKey, str]:
+                    expires_in_days: Optional[int],
+                    user_id: Optional[str] = None) -> Tuple[ApiKey, str]:
         scope = ApiKeyScopeEnum(scope)
+        if user_id is not None:
+            user_id = check_user_id(user_id)
+            if scope is not ApiKeyScopeEnum.READ:
+                raise ValueError("Only read keys can be bound to a user: a bound key is what "
+                                 "an end-user app searches with, and writing (or changing "
+                                 "access) is for unbound keys.")
         if project_ids:
             if scope is ApiKeyScopeEnum.ADMIN:
                 raise ValueError("An admin key can't be limited to projects: admin keys "
@@ -113,7 +124,8 @@ class AuthController(BaseController):
         key = generate_key()
         record = self.api_key_model.create_key(
             name=name, key_prefix=key[:SHOWN_PREFIX_LENGTH], key_hash=hash_key(key),
-            scope=scope, project_ids=project_ids or None, expires_at=expires_at)
+            scope=scope, project_ids=project_ids or None, expires_at=expires_at,
+            user_id=user_id)
         return record, key
 
     def _get_key(self, key_id: int) -> ApiKey:
@@ -137,7 +149,7 @@ class AuthController(BaseController):
         return Principal(
             scope=ApiKeyScopeEnum(record.scope),
             project_ids=frozenset(record.project_ids) if record.project_ids else None,
-            kind="api_key", key_id=record.id, name=record.name)
+            kind="api_key", key_id=record.id, name=record.name, user_id=record.user_id)
 
     def check_setup(self, admin_key: Optional[str]) -> str:
         """At startup, with AUTH_ENABLED: make sure an admin can get in.

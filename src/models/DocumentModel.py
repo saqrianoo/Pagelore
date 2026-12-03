@@ -9,6 +9,7 @@ from sqlalchemy.orm import defer
 
 from .BaseDataModel import BaseDataModel
 from .JobModel import current_job_id
+from .access import Access
 from .db_schemes import Document
 from .enums import DocumentSourceEnum, DocumentStatusEnum, OnConflictEnum
 from .metadata_filter import metadata_filter_condition, validate_metadata
@@ -23,13 +24,15 @@ UPDATABLE_FIELDS = ("status", "error", "loader", "document_metadata", "sections"
 class DocumentSource:
     """Where a new document comes from and how it relates to the ones the
     project has: ``external_id`` is the key versions share (None: the file
-    name), ``metadata`` None keeps the previous version's."""
+    name), ``metadata`` and ``access`` None keep the previous version's (a
+    first version without access is public)."""
 
     source: str = DocumentSourceEnum.UPLOAD.value
     source_uri: Optional[str] = None
     source_info: Optional[Dict[str, Any]] = None
     external_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
+    access: Optional[Access] = None
     on_conflict: str = OnConflictEnum.NEW_VERSION.value
 
 
@@ -66,6 +69,16 @@ def _lock_key(project_id: int, external_id: str) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+def visible_to(principals: Optional[Sequence[str]]):
+    """SQL for: a caller with these access-list entries may see the
+    document (None: unrestricted, every document)."""
+    if principals is None:
+        return None
+    if not principals:
+        return Document.acl.is_(None)
+    return or_(Document.acl.is_(None), Document.acl.overlap(list(principals)))
+
+
 def _stale_condition(current_collection_id: Optional[int]):
     """SQL for: indexed, but not into the collection in use now."""
     indexed = Document.status == DocumentStatusEnum.INDEXED.value
@@ -100,7 +113,7 @@ class DocumentModel(BaseDataModel):
         A document whose external_id exists becomes the next version
         (``new_version``; ``replaces`` lists the older ones, deleted once it
         is indexed) or another document of the same version (``keep_both``).
-        Without metadata it takes the latest version's."""
+        Without metadata (access) it takes the latest version's."""
         source = source or DocumentSource()
         external_id = self.strip_nul(source.external_id or file_name)
         existing = self.get_document_by_hash(project_id, file_hash)
@@ -133,6 +146,11 @@ class DocumentModel(BaseDataModel):
                     metadata = source.metadata
                     if metadata is None:
                         metadata = dict(latest.user_metadata or {}) if latest is not None else {}
+                    if source.access is not None:
+                        acl = source.access.to_acl()
+                    else:
+                        acl = list(latest.acl) if latest is not None and latest.acl is not None \
+                            else None
 
                     document = Document(
                         project_id=project_id,
@@ -148,6 +166,7 @@ class DocumentModel(BaseDataModel):
                         source_info=self.strip_nul(source.source_info),
                         external_id=external_id,
                         version=version,
+                        acl=self.strip_nul(acl),
                     )
                     session.add(document)
                 session.refresh(document)
@@ -178,13 +197,18 @@ class DocumentModel(BaseDataModel):
                              status: Optional[str] = None, stale: Optional[bool] = None,
                              current_collection_id: Optional[int] = None,
                              source: Optional[str] = None, external_id: Optional[str] = None,
-                             metadata: Optional[dict] = None) -> Tuple[List[Document], int]:
+                             metadata: Optional[dict] = None,
+                             principals: Optional[Sequence[str]] = None
+                             ) -> Tuple[List[Document], int]:
         """One page of a project's documents, newest first, and the total
         count. ``sections`` is not loaded (it can be large). ``stale``
         filters on being indexed into another collection than
         ``current_collection_id`` (True) or not (False); ``metadata`` is a
-        validated metadata filter."""
+        validated metadata filter; ``principals`` (a restricted caller's)
+        keeps the documents it may see."""
         where = [Document.project_id == project_id]
+        if principals is not None:
+            where.append(visible_to(principals))
         if status is not None:
             where.append(Document.status == status)
         if source is not None:
@@ -246,11 +270,15 @@ class DocumentModel(BaseDataModel):
                                 created_before: Optional[datetime] = None,
                                 metadata: Optional[dict] = None,
                                 sources: Optional[Sequence[str]] = None,
-                                external_ids: Optional[Sequence[str]] = None) -> List[int]:
+                                external_ids: Optional[Sequence[str]] = None,
+                                principals: Optional[Sequence[str]] = None) -> List[int]:
         """Ids of the projects' documents that match every given condition
         (``file_extensions`` without the dot, lower case; ``metadata`` a
-        validated metadata filter)."""
+        validated metadata filter; ``principals`` a restricted caller's
+        access-list entries)."""
         where = [Document.project_id.in_(list(project_ids))]
+        if principals is not None:
+            where.append(visible_to(principals))
         if document_ids is not None:
             where.append(Document.document_id.in_(list(document_ids)))
         if exclude_document_ids:
@@ -272,6 +300,50 @@ class DocumentModel(BaseDataModel):
             return list(session.execute(
                 select(Document.document_id).where(*where).order_by(Document.document_id)
             ).scalars().all())
+
+    def has_hidden_documents(self, project_ids: Sequence[int],
+                                   principals: Sequence[str]) -> bool:
+        """Whether the projects have a document a caller with these entries
+        may not see (when not, retrieval needs no access filter)."""
+        with self.db_client() as session:
+            return session.execute(
+                select(Document.document_id)
+                .where(Document.project_id.in_(list(project_ids)),
+                       not_(visible_to(principals)))
+                .limit(1)
+            ).first() is not None
+
+    def set_access(self, project_id: int, access: Access, document_ids: Sequence[int] = (),
+                   external_ids: Sequence[str] = ()) -> List[int]:
+        """Set the access list of documents, by id or external_id; every
+        version of each (an older version is still searched until the new
+        one is indexed). Returns the ids changed."""
+        keys = list(external_ids)
+        with self.db_client() as session:
+            with session.begin():
+                if document_ids:
+                    keys += [k for k in session.execute(
+                        select(Document.external_id)
+                        .where(Document.project_id == project_id,
+                               Document.document_id.in_(list(document_ids)),
+                               Document.external_id.is_not(None))
+                    ).scalars().all()]
+                conditions = []
+                if document_ids:
+                    conditions.append(Document.document_id.in_(list(document_ids)))
+                conditions += [_external_id_is(k) for k in dict.fromkeys(keys)]
+                if not conditions:
+                    return []
+                documents = session.execute(
+                    select(Document).options(defer(Document.sections))
+                    .where(Document.project_id == project_id, or_(*conditions))
+                    .order_by(Document.document_id)
+                    .with_for_update()
+                ).scalars().all()
+                acl = self.strip_nul(access.to_acl())
+                for document in documents:
+                    document.acl = acl
+        return [d.document_id for d in documents]
 
     def get_documents(self, document_ids: Sequence[int]) -> List[Document]:
         """Documents by id, without ``sections``, in id order."""

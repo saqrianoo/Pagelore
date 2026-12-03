@@ -15,6 +15,7 @@ from .ProcessController import IndexState, ProcessController, loaded_from_docume
 from .ProjectController import ProjectNotFoundError
 from .RerankController import RerankerNotConfiguredError
 from .VectorDBController import CollectionNotFoundError
+from models.access import Viewer
 from models.db_schemes import DataChunk, ParentChunk, Project
 from stores.chunking.ChunkerInterface import DocumentText
 from stores.llm.LLMInterface import LLMError, LLMInterface
@@ -522,7 +523,10 @@ class RetrievalController(BaseController):
 
     async def retrieve(self, project_ids: Sequence[int], query: Optional[str] = None,
                              vector: Optional[List[float]] = None,
-                             options: Optional[RetrievalOptions] = None) -> dict:
+                             options: Optional[RetrievalOptions] = None,
+                             viewer: Optional[Viewer] = None) -> dict:
+        """``viewer`` (a restricted caller) searches only the documents it
+        may see; None searches every document."""
         options = options or RetrievalOptions()
         if options.uses_keywords and not query:
             raise ValueError(f"The {options.mode} mode needs a text query.")
@@ -535,7 +539,8 @@ class RetrievalController(BaseController):
                 raise ValueError("Query transformations need a text query.")
             if self.llm_client is None:
                 raise LLMNotConfiguredError()
-        return await run_in_threadpool(self.retrieve_sync, project_ids, query, vector, options)
+        return await run_in_threadpool(self.retrieve_sync, project_ids, query, vector, options,
+                                       viewer)
 
     # ------------------------- sync implementation -------------------------
 
@@ -714,7 +719,8 @@ class RetrievalController(BaseController):
         return searches
 
     def retrieve_sync(self, project_ids: Sequence[int], query: Optional[str],
-                            vector: Optional[List[float]], options: RetrievalOptions) -> dict:
+                            vector: Optional[List[float]], options: RetrievalOptions,
+                            viewer: Optional[Viewer] = None) -> dict:
         started = time.perf_counter()
         projects = self._projects(project_ids)
         project_ids = [p.project_id for p in projects]
@@ -735,8 +741,15 @@ class RetrievalController(BaseController):
                     "results": results, "documents": documents, "stats": stats,
                     "warnings": warnings}
 
+        # A restricted caller: only when some document is hidden from it does
+        # the search need a document filter (the common all-public case
+        # costs one indexed query).
+        principals = None
+        if viewer is not None and self.document_model.has_hidden_documents(
+                project_ids, viewer.principals):
+            principals = viewer.principals
         allowed = None
-        if filters.filters_documents:
+        if filters.filters_documents or principals is not None:
             allowed = set(self.document_model.find_document_ids(
                 project_ids,
                 document_ids=filters.document_ids,
@@ -747,6 +760,7 @@ class RetrievalController(BaseController):
                 metadata=filters.metadata,
                 sources=filters.sources,
                 external_ids=filters.external_ids,
+                principals=principals,
             ))
             if not allowed:
                 return response([], [])

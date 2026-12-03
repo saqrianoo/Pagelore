@@ -115,6 +115,14 @@ def get_principal(request: Request) -> Principal:
 CurrentPrincipal = Annotated[Principal, Depends(get_principal)]
 
 
+def deny_user_keys(principal: CurrentPrincipal) -> None:
+    """403 for keys bound to a user, on routes that can't hide the
+    documents that user may not see (e.g. jobs, whose results name files)."""
+    if principal.user_id is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="This key is bound to a user; it can't use this endpoint.")
+
+
 # ------------------------- endpoints -------------------------
 
 auth_router = APIRouter(
@@ -139,6 +147,7 @@ async def who_am_i(principal: CurrentPrincipal):
         "project_ids": sorted(principal.project_ids) if principal.project_ids else None,
         "key_id": principal.key_id,
         "name": principal.name,
+        "user_id": principal.user_id,
     }
 
 
@@ -156,7 +165,7 @@ async def create_key(request: CreateApiKeyRequest, controller: Controller):
     with ingestion_http_errors("Create API key"):
         record, key = await controller.create_key(
             name=request.name.strip(), scope=request.scope, project_ids=request.project_ids,
-            expires_in_days=request.expires_in_days)
+            expires_in_days=request.expires_in_days, user_id=request.user_id)
     return {**_key_dict(record), "key": key}
 
 

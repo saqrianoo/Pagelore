@@ -88,6 +88,7 @@ create a new one. The `prefix` helps you tell keys apart in lists.
 | `scope` | `read` | `read`, `write` or `admin` (see below) |
 | `project_ids` | every project | Limit the key to these projects. Not allowed for admin keys |
 | `expires_in_days` | never | 1 to 3650 days |
+| `user_id` | none | Bind a `read` key to one user, so it only sees that user's documents (see below) |
 
 ## Scopes
 
@@ -114,6 +115,16 @@ A key with `project_ids` can only use those projects:
 
 Use this to give each tenant or app a key that sees only its own documents.
 
+## Keys bound to a user
+
+A `read` key created with `user_id` acts as that user: retrieval and the
+document endpoints show only the documents whose
+[access list](permissions.md) lets the user in, with the user's stored
+groups. A request that sends another user, or any groups, gets 403, and
+the job endpoints aren't available to it. Use it for a key that sits in an
+end user's app. A back end that serves many users can instead keep one key
+and send `user` with each request.
+
 ## Manage keys
 
 All of these need an admin key.
@@ -135,7 +146,7 @@ it.
 | Status | When |
 |---|---|
 | 401 | No key, an unknown or revoked key, or an expired one. The response has `WWW-Authenticate: Bearer` |
-| 403 | The key's scope is too low for the endpoint, or it can't use that project |
+| 403 | The key's scope is too low for the endpoint, it can't use that project, or it is bound to a user and sent another identity |
 
 ## Good practice
 

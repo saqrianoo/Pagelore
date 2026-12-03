@@ -8,17 +8,19 @@ from fastapi import (APIRouter, Depends, File, Form, HTTPException, Path, Query,
                      Response, UploadFile, status)
 from starlette.concurrency import run_in_threadpool
 
-from controllers import (IndexState, IngestController, JobController, ProcessController,
-                         ProjectController)
+from controllers import (AccessController, IndexState, IngestController, JobController,
+                         ProcessController, ProjectController)
+from controllers.ProcessController import DocumentNotFoundError
 from models.DocumentModel import DocumentSource, is_current
+from models.access import MAX_REQUEST_GROUPS, Access, Viewer
 from models.db_schemes import Document
 from models.enums import DocumentSourceEnum, DocumentStatusEnum, JobKindEnum
 from models.metadata_filter import parse_metadata_json, validate_metadata_filter
 from stores.loaders.LoaderFactory import is_archive
 from .auth import Authorize, CurrentPrincipal
 from .data import chunking_form
-from .dependencies import (get_ingest_controller, get_job_controller, get_process_controller,
-                           get_project_controller)
+from .dependencies import (get_access_controller, get_ingest_controller, get_job_controller,
+                           get_process_controller, get_project_controller)
 from .errors import ingestion_http_errors
 from .ingest import finish_ingest, make_work_dir
 from .schemas.data import (
@@ -39,6 +41,7 @@ from .schemas.data import (
     UpdateProjectRequest,
     UploadResponse,
 )
+from .schemas.access import ACCESS_DESCRIPTION, SetAccessRequest, SetAccessResponse
 from .schemas.ingest import ON_CONFLICT_DESCRIPTION, OnConflict, UpdateDocumentRequest
 
 logger = logging.getLogger("uvicorn.error")
@@ -53,13 +56,23 @@ Projects = Annotated[ProjectController, Depends(get_project_controller)]
 Processor = Annotated[ProcessController, Depends(get_process_controller)]
 Ingest = Annotated[IngestController, Depends(get_ingest_controller)]
 Jobs = Annotated[JobController, Depends(get_job_controller)]
+Permissions = Annotated[AccessController, Depends(get_access_controller)]
 ProjectId = Annotated[int, Path(ge=1)]
 DocumentId = Annotated[int, Path(ge=1)]
 Page = Annotated[int, Query(ge=1)]
 PageSize = Annotated[int, Query(ge=1, le=200)]
+AsUser = Annotated[Optional[str], Query(
+    alias="user", min_length=1, max_length=256,
+    description="Read as this user: only documents they may see (their stored groups "
+                "count). A key bound to a user always reads as that user.")]
+AsGroups = Annotated[Optional[List[str]], Query(
+    alias="groups", max_length=MAX_REQUEST_GROUPS,
+    description="Read as members of these groups (repeat the parameter), with or without "
+                "user.")]
 
 PROJECT_NOT_FOUND = {404: {"description": "Project not found."}}
 DOCUMENT_NOT_FOUND = {404: {"description": "Project or document not found."}}
+READ_AS = {403: {"description": "A key bound to a user sent another user or groups."}}
 
 
 # ------------------------- projects -------------------------
@@ -201,19 +214,41 @@ async def reindex_project(project_id: ProjectId, request: ReindexRequest,
 # ------------------------- documents -------------------------
 
 def _document_dict(document: Document, state: Optional[IndexState],
-                   with_sections: bool = False) -> dict:
+                   with_sections: bool = False, viewer: Optional[Viewer] = None) -> dict:
     """A document with ``stale`` (unknown, so null, when the vector DB can
-    not be reached)."""
+    not be reached). Restricted callers don't see who else may read it."""
     data = document.to_dict(with_sections=with_sections)
+    if viewer is not None:
+        data["access"] = None
     if document.status == DocumentStatusEnum.INDEXED.value and state is not None:
         data["stale"] = not is_current(document, state.collection_id)
     return data
 
 
+async def _visible_document(processor: ProcessController, project_id: int, document_id: int,
+                            viewer: Optional[Viewer]) -> Document:
+    """The document, or DocumentNotFoundError when the viewer may not see
+    it (so restricted callers can't tell hidden documents from missing
+    ones)."""
+    document = await run_in_threadpool(processor.get_document, project_id, document_id)
+    if viewer is not None and not viewer.can_see(document.acl):
+        raise DocumentNotFoundError(document_id)
+    return document
+
+
+def _parse_access(value: Optional[str]) -> Optional[Access]:
+    if value is None or not value.strip():
+        return None
+    try:
+        return Access.from_dict(json.loads(value))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"access is not valid JSON: {error}")
+
+
 @projects_router.post("/{project_id}/documents", response_model=UploadResponse,
                       responses={**PROJECT_NOT_FOUND,
-                                 400: {"description": "Bad metadata, or external_id with "
-                                                      "several files."},
+                                 400: {"description": "Bad metadata or access, or "
+                                                      "external_id with several files."},
                                  422: {"description": "Invalid chunking options."}})
 async def upload_documents(
     project_id: ProjectId,
@@ -233,6 +268,8 @@ async def upload_documents(
     external_id: Annotated[Optional[str], Form(
         max_length=2048, description="Your id for the file (one file, not an archive). "
                                      "Omitted: the file name.")] = None,
+    access: Annotated[Optional[str], Form(description=ACCESS_DESCRIPTION + " As JSON.")] =
+        None,
     on_conflict: Annotated[OnConflict, Form(description=ON_CONFLICT_DESCRIPTION)] =
         "new_version",
 ):
@@ -256,7 +293,8 @@ async def upload_documents(
                                 detail="external_id needs exactly one file (not an archive).")
         source = DocumentSource(source=DocumentSourceEnum.UPLOAD.value,
                                 external_id=external_id or None,
-                                metadata=parse_metadata_json(metadata), on_conflict=on_conflict)
+                                metadata=parse_metadata_json(metadata), on_conflict=on_conflict,
+                                access=_parse_access(access))
         options = chunking.to_options()
         ingest.processor.chunking_config(project, options)  # reject bad options before storing
 
@@ -281,9 +319,10 @@ async def upload_documents(
 
 
 @projects_router.get("/{project_id}/documents", response_model=DocumentListResponse,
-                     responses=PROJECT_NOT_FOUND)
+                     responses={**PROJECT_NOT_FOUND, **READ_AS})
 async def list_documents(
-    project_id: ProjectId, processor: Processor, page: Page = 1, page_size: PageSize = 50,
+    project_id: ProjectId, processor: Processor, permissions: Permissions,
+    principal: CurrentPrincipal, page: Page = 1, page_size: PageSize = 50,
     status_filter: Annotated[Optional[str], Query(
         alias="status", pattern="^(pending|processing|indexed|failed)$")] = None,
     stale: Annotated[Optional[bool], Query(
@@ -294,9 +333,13 @@ async def list_documents(
     metadata: Annotated[Optional[str], Query(
         description="A metadata filter as JSON, e.g. {\"team\": \"legal\"} or "
                     "{\"year\": {\"$gte\": 2024}}.")] = None,
+    as_user: AsUser = None,
+    as_groups: AsGroups = None,
 ):
-    """A project's documents, newest first (every version of each)."""
+    """A project's documents, newest first (every version of each).
+    ``user`` / ``groups`` list only the documents they may see."""
     with ingestion_http_errors("List documents"):
+        viewer = await permissions.viewer(principal, as_user, as_groups)
         metadata_filter = None
         if metadata is not None and metadata.strip():
             try:
@@ -311,34 +354,68 @@ async def list_documents(
                                        "unknown; retry without the stale filter.")
         items, total = await run_in_threadpool(
             processor.document_model.list_documents, project_id, page, page_size, status_filter,
-            stale, state.collection_id if state else None, source, external_id, metadata_filter)
-    return {"documents": [_document_dict(d, state) for d in items], "total": total,
+            stale, state.collection_id if state else None, source, external_id, metadata_filter,
+            viewer.principals if viewer else None)
+    return {"documents": [_document_dict(d, state, viewer=viewer) for d in items],
+            "total": total,
             "page": page, "page_size": page_size}
 
 
+@projects_router.put("/{project_id}/documents/access", response_model=SetAccessResponse,
+                     responses={**PROJECT_NOT_FOUND,
+                                400: {"description": "A bad user id or group name."}})
+async def set_documents_access(project_id: ProjectId, request: SetAccessRequest,
+                               processor: Processor):
+    """Set who may see documents, by ``document_id`` or ``external_id``
+    (every version of each), up to 1000 per request: what a permission sync
+    sends. Retrieval sees the change at once; nothing is re-indexed."""
+    with ingestion_http_errors("Set document access"):
+        await run_in_threadpool(processor.get_project, project_id)
+
+        def apply():
+            results = []
+            for item in request.documents:
+                updated = processor.document_model.set_access(
+                    project_id, item.access.to_access(),
+                    document_ids=[item.document_id] if item.document_id else (),
+                    external_ids=[item.external_id] if item.external_id else ())
+                results.append({"document_id": item.document_id,
+                                "external_id": item.external_id, "updated": updated})
+            return results
+        results = await run_in_threadpool(apply)
+    return {"project_id": project_id, "results": results,
+            "updated": len({i for r in results for i in r["updated"]}),
+            "not_found": sum(1 for r in results if not r["updated"])}
+
+
 @projects_router.get("/{project_id}/documents/{document_id}", response_model=DocumentResponse,
-                     responses=DOCUMENT_NOT_FOUND)
+                     responses={**DOCUMENT_NOT_FOUND, **READ_AS})
 async def get_document(project_id: ProjectId, document_id: DocumentId, processor: Processor,
-                       with_sections: bool = False):
+                       permissions: Permissions, principal: CurrentPrincipal,
+                       with_sections: bool = False, as_user: AsUser = None,
+                       as_groups: AsGroups = None):
     """A document; ``with_sections`` adds its extracted text, section by
-    section with each one's page / title / times."""
+    section with each one's page / title / times. 404 when ``user`` /
+    ``groups`` may not see it."""
     with ingestion_http_errors("Get document"):
+        viewer = await permissions.viewer(principal, as_user, as_groups)
         project = await run_in_threadpool(processor.get_project, project_id)
-        document = await run_in_threadpool(processor.get_document, project_id, document_id)
+        document = await _visible_document(processor, project_id, document_id, viewer)
         state = await run_in_threadpool(processor.try_index_state, project)
-    return _document_dict(document, state, with_sections=with_sections)
+    return _document_dict(document, state, with_sections=with_sections, viewer=viewer)
 
 
 @projects_router.patch("/{project_id}/documents/{document_id}", response_model=DocumentResponse,
                        responses={**DOCUMENT_NOT_FOUND,
-                                  400: {"description": "Bad metadata, or the external_id is "
-                                                       "used by another document."}})
+                                  400: {"description": "Bad metadata or access, or the "
+                                                       "external_id is used by another "
+                                                       "document."}})
 async def update_document(project_id: ProjectId, document_id: DocumentId,
                           request: UpdateDocumentRequest, processor: Processor):
     """Change a document's metadata (merged, or replaced with
-    ``replace_metadata``; a null value removes a key) and / or its
-    ``external_id``. Retrieval filters see the change at once; nothing is
-    re-indexed."""
+    ``replace_metadata``; a null value removes a key), its ``external_id``
+    and / or its ``access`` (every version of it). Retrieval sees the change
+    at once; nothing is re-indexed."""
     with ingestion_http_errors("Update document"):
         project = await run_in_threadpool(processor.get_project, project_id)
         document = await run_in_threadpool(processor.get_document, project_id, document_id)
@@ -349,6 +426,10 @@ async def update_document(project_id: ProjectId, document_id: DocumentId,
             document = await run_in_threadpool(processor.document_model.update_metadata,
                                                document_id, request.metadata,
                                                request.replace_metadata) or document
+        if request.access is not None:
+            await run_in_threadpool(processor.document_model.set_access, project_id,
+                                    request.access.to_access(), [document_id])
+            document = await run_in_threadpool(processor.get_document, project_id, document_id)
         state = await run_in_threadpool(processor.try_index_state, project)
     return _document_dict(document, state)
 
@@ -411,12 +492,16 @@ async def preview_document(project_id: ProjectId, document_id: DocumentId,
 
 
 @projects_router.get("/{project_id}/documents/{document_id}/chunks",
-                     response_model=ChunkListResponse, responses=DOCUMENT_NOT_FOUND)
+                     response_model=ChunkListResponse,
+                     responses={**DOCUMENT_NOT_FOUND, **READ_AS})
 async def list_chunks(project_id: ProjectId, document_id: DocumentId, processor: Processor,
-                      page: Page = 1, page_size: PageSize = 50):
+                      permissions: Permissions, principal: CurrentPrincipal,
+                      page: Page = 1, page_size: PageSize = 50, as_user: AsUser = None,
+                      as_groups: AsGroups = None):
     """A document's chunks in reading order, each with where it came from."""
     with ingestion_http_errors("List chunks"):
-        await run_in_threadpool(processor.get_document, project_id, document_id)
+        viewer = await permissions.viewer(principal, as_user, as_groups)
+        await _visible_document(processor, project_id, document_id, viewer)
         items, total = await run_in_threadpool(
             processor.chunk_model.list_chunks, document_id, page, page_size)
     return {"chunks": [c.to_dict() for c in items], "total": total,
@@ -424,13 +509,17 @@ async def list_chunks(project_id: ProjectId, document_id: DocumentId, processor:
 
 
 @projects_router.get("/{project_id}/documents/{document_id}/parents",
-                     response_model=ParentChunkListResponse, responses=DOCUMENT_NOT_FOUND)
+                     response_model=ParentChunkListResponse,
+                     responses={**DOCUMENT_NOT_FOUND, **READ_AS})
 async def list_parents(project_id: ProjectId, document_id: DocumentId, processor: Processor,
-                       page: Page = 1, page_size: PageSize = 50):
+                       permissions: Permissions, principal: CurrentPrincipal,
+                       page: Page = 1, page_size: PageSize = 50, as_user: AsUser = None,
+                       as_groups: AsGroups = None):
     """A document's parent chunks in reading order (when it was chunked with
     ``parent_chunk_size``): what small-to-big searches return."""
     with ingestion_http_errors("List parent chunks"):
-        await run_in_threadpool(processor.get_document, project_id, document_id)
+        viewer = await permissions.viewer(principal, as_user, as_groups)
+        await _visible_document(processor, project_id, document_id, viewer)
         items, total = await run_in_threadpool(
             processor.chunk_model.list_parents, document_id, page, page_size)
     return {"parents": [p.to_dict() for p in items], "total": total,

@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from controllers import IngestController, IngestReport, JobController, ReceivedFile
 from controllers.IngestController import TextItem
 from models.db_schemes import Project
+from models.access import Access
 from models.enums import JobKindEnum
 from models.metadata_filter import validate_metadata
 from stores.sources.web import CrawlOptions
@@ -19,6 +20,7 @@ from .auth import Authorize
 from .dependencies import get_ingest_controller, get_job_controller
 from .errors import ingestion_http_errors
 from .schemas.data import UploadResponse
+from .schemas.access import DocumentAccess
 from .schemas.ingest import S3IngestRequest, SyncRequest, TextIngestRequest, UrlIngestRequest
 
 ingest_router = APIRouter(
@@ -39,6 +41,20 @@ INGEST_RESPONSES = {
     422: {"description": "Invalid chunking options."},
     502: {"description": "The source failed (HTTP error, S3 error)."},
 }
+
+
+def to_access(*parts: Optional[DocumentAccess]) -> Optional[Access]:
+    """The first access given (an item's over its request's), or None (a
+    new version keeps the previous version's)."""
+    for part in parts:
+        if part is not None:
+            return part.to_access()
+    return None
+
+
+def access_payload(access: Optional[Access]) -> Optional[dict]:
+    """How a background job's payload keeps the access (JSON)."""
+    return access.to_dict() if access is not None else None
 
 
 def merge_metadata(*parts: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -124,7 +140,8 @@ async def ingest_text(project_id: ProjectId, request: TextIngestRequest, ingest:
                 content=ingest.json_text(item.json_value) if is_json else item.text,
                 format="json" if is_json else item.format,
                 file_name=item.file_name, external_id=item.external_id,
-                metadata=merge_metadata(request.metadata, item.metadata)))
+                metadata=merge_metadata(request.metadata, item.metadata),
+                access=to_access(item.access, request.access)))
         work_dir = make_work_dir(jobs, request.background, "text")
         try:
             received = await run_in_threadpool(ingest.ingest_text, project_id, items, work_dir,
@@ -173,6 +190,7 @@ async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest, ingest: 
         if request.background:
             job = await run_in_threadpool(jobs.enqueue, project_id, JobKindEnum.URL, {
                 "urls": seeds, "crawl": asdict(crawl), "metadata": request.metadata,
+                "access": access_payload(to_access(request.access)),
                 "on_conflict": request.on_conflict, "process": request.process,
                 "chunking": options, "warnings": warnings})
             return {**_response(project_id, [], "background", job_id=job.job_id),
@@ -180,7 +198,8 @@ async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest, ingest: 
         work_dir = tempfile.mkdtemp(prefix="pagelore-url-")
         try:
             report = await run_in_threadpool(ingest.ingest_urls, project_id, seeds, crawl,
-                                             work_dir, request.metadata, request.on_conflict)
+                                             work_dir, request.metadata, request.on_conflict,
+                                             access=to_access(request.access))
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
@@ -209,6 +228,7 @@ async def ingest_s3(project_id: ProjectId, request: S3IngestRequest, ingest: Ing
                 "keys": list(request.keys) if request.keys is not None else None,
                 "include": list(request.include), "exclude": list(request.exclude),
                 "max_objects": request.max_objects, "metadata": request.metadata,
+                "access": access_payload(to_access(request.access)),
                 "on_conflict": request.on_conflict, "process": request.process,
                 "chunking": options})
             return _response(project_id, [], "background", job_id=job.job_id)
@@ -218,7 +238,8 @@ async def ingest_s3(project_id: ProjectId, request: S3IngestRequest, ingest: Ing
                 lambda: ingest.ingest_s3(project_id, request.bucket, work_dir, request.prefix,
                                          request.keys, request.include, request.exclude,
                                          request.max_objects, request.metadata,
-                                         request.on_conflict, reader=reader))
+                                         request.on_conflict, reader=reader,
+                                         access=to_access(request.access)))
         except BaseException:
             shutil.rmtree(work_dir, ignore_errors=True)
             raise

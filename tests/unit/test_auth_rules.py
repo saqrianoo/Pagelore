@@ -84,15 +84,17 @@ def test_authenticate():
     admin_key = "x" * MIN_ADMIN_KEY_LENGTH
     assert controller().authenticate(admin_key, admin_key) is ADMIN_KEY
 
-    record = SimpleNamespace(id=7, name="ci", scope="write", project_ids=[3, 4])
+    record = SimpleNamespace(id=7, name="ci", scope="write", project_ids=[3, 4], user_id=None)
     auth = controller(record=record)
     principal = auth.authenticate("pl_abc", admin_key)
     assert principal == Principal(scope=WRITE, project_ids=frozenset({3, 4}), kind="api_key",
                                   key_id=7, name="ci")
     assert auth.api_key_model.looked_up == [hash_key("pl_abc")]  # only the hash is used
 
-    unlimited = SimpleNamespace(id=8, name="all", scope="read", project_ids=None)
-    assert controller(record=unlimited).authenticate("pl_abc", None).all_projects
+    unlimited = SimpleNamespace(id=8, name="all", scope="read", project_ids=None,
+                                user_id="ana@acme.com")
+    bound = controller(record=unlimited).authenticate("pl_abc", None)
+    assert bound.all_projects and bound.user_id == "ana@acme.com"
     assert controller().authenticate("pl_unknown", None) is None
 
 
@@ -178,9 +180,14 @@ def test_scopes_of_endpoints():
         assert scopes[("POST", path)] is READ, path
     assert scopes[("POST", f"{v1}/projects")] is WRITE
     assert scopes[("GET", f"{v1}/projects")] is READ
-    # Managing keys and the raw vector DB API need admin, whatever the method.
+    # Managing keys and access groups, and the raw vector DB API, need admin, whatever
+    # the method.
     admin = [key for key, scope in scopes.items() if scope is ADMIN]
-    assert all(path.startswith((f"{v1}/auth/keys", f"{v1}/vectordb")) for _, path in admin)
+    assert all(path.startswith((f"{v1}/auth/keys", f"{v1}/vectordb", f"{v1}/access"))
+               for _, path in admin)
+    assert scopes[("GET", f"{v1}/access/groups")] is ADMIN
+    assert scopes[("GET", f"{v1}/access/users/{{user_id}}/groups")] is ADMIN
+    assert scopes[("PUT", f"{v1}/projects/{{project_id}}/documents/access")] is WRITE
     assert all(scope is ADMIN for (_, path), scope in scopes.items()
                if path.startswith((f"{v1}/auth/keys", f"{v1}/vectordb")))
     assert scopes[("GET", f"{v1}/auth/me")] is READ

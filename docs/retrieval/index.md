@@ -87,6 +87,10 @@ and enough for the reranker's pool.
 Document filters are resolved in Postgres into document ids, and both the
 vector DB and the keyword index search only those.
 
+To search only what one of your users may see, send `user`
+(`{"id": "ana@acme.com", "groups": ["legal"]}`). It is applied the same
+way as the filters above ([Document permissions](../configuration/permissions.md)).
+
 ## The response
 
 ```jsonc

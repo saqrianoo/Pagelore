@@ -23,6 +23,7 @@ from .BaseController import BaseController
 from .DataController import ReceivedFile, UploadStatus, disk_suffix, safe_file_name
 from .ProcessController import ProcessController, previous_chunking
 from models.DocumentModel import DocumentSource
+from models.access import Access
 from models.db_schemes import Document, Project
 from models.enums import DocumentSourceEnum, DocumentStatusEnum, OnConflictEnum
 from stores.sources.SourceErrors import SourceError, SourceMissingError
@@ -42,6 +43,8 @@ class TextItem:
     file_name: Optional[str] = None
     external_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
+    # None: a new version keeps the previous version's access (else public).
+    access: Optional[Access] = None
 
 
 @dataclass
@@ -215,7 +218,7 @@ class IngestController(BaseController):
                 f.write(data)
             source = DocumentSource(source=DocumentSourceEnum.TEXT.value,
                                     external_id=item.external_id, metadata=item.metadata,
-                                    on_conflict=on_conflict)
+                                    on_conflict=on_conflict, access=item.access)
             results.append(self.data.register(project_id, register_name, path, len(data),
                                               file_hash, source=source))
         return results
@@ -253,7 +256,8 @@ class IngestController(BaseController):
 
     def _register_page(self, project_id: int, page: CrawledPage,
                              metadata: Optional[dict], on_conflict: str,
-                             chunking: Optional[dict] = None) -> ReceivedFile:
+                             chunking: Optional[dict] = None,
+                             access: Optional[Access] = None) -> ReceivedFile:
         if page.skipped is not None:
             return ReceivedFile(page.url, UploadStatus.REJECTED, source_uri=page.url,
                                 message=page.skipped)
@@ -272,7 +276,7 @@ class IngestController(BaseController):
         source = DocumentSource(source=DocumentSourceEnum.URL.value,
                                 source_uri=resource.final_url, source_info=info,
                                 external_id=page.url, metadata=metadata,
-                                on_conflict=on_conflict)
+                                on_conflict=on_conflict, access=access)
         item = self.data.register(project_id, file_name, resource.path, resource.size,
                                   resource.sha256, source=source)
         self._refresh_source_info(item, page.url, info)
@@ -282,7 +286,8 @@ class IngestController(BaseController):
     def ingest_urls(self, project_id: int, urls: Sequence[str], options: CrawlOptions,
                           work_dir: str, metadata: Optional[dict] = None,
                           on_conflict: str = OnConflictEnum.NEW_VERSION.value,
-                          should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
+                          should_stop: Optional[Callable[[], bool]] = None,
+                          access: Optional[Access] = None) -> IngestReport:
         """Fetch the URLs (and, with ``options``, crawl from them); each
         page or file becomes a document keyed by its URL. Background jobs
         pass ``should_stop`` (checked before each page: True stops the
@@ -298,7 +303,7 @@ class IngestController(BaseController):
                     report.stopped = True
                     break
                 report.results.append(self._register_page(project_id, page, metadata,
-                                                          on_conflict))
+                                                          on_conflict, access=access))
         report.stats = crawler.stats
         report.warnings = crawler.warnings
         return report
@@ -310,7 +315,8 @@ class IngestController(BaseController):
 
     def _import_object(self, project_id: int, reader: S3Reader, obj: S3Object,
                              path: str, metadata: Optional[dict], on_conflict: str,
-                             chunking: Optional[dict] = None) -> ReceivedFile:
+                             chunking: Optional[dict] = None,
+                             access: Optional[Access] = None) -> ReceivedFile:
         latest = self.document_model.latest_version(project_id, obj.uri)
         if latest is not None and latest.source == DocumentSourceEnum.S3.value and obj.etag \
                 and (latest.source_info or {}).get("etag") == obj.etag and \
@@ -327,7 +333,7 @@ class IngestController(BaseController):
         info = {**obj.info(), "fetched_at": _now()}
         source = DocumentSource(source=DocumentSourceEnum.S3.value, source_uri=obj.uri,
                                 source_info=info, external_id=obj.uri, metadata=metadata,
-                                on_conflict=on_conflict)
+                                on_conflict=on_conflict, access=access)
         item = self.data.register(project_id, file_name, path, size, file_hash, source=source)
         self._refresh_source_info(item, obj.uri, info)
         item.chunking = chunking
@@ -339,7 +345,8 @@ class IngestController(BaseController):
                         metadata: Optional[dict] = None,
                         on_conflict: str = OnConflictEnum.NEW_VERSION.value,
                         reader: Optional[S3Reader] = None,
-                        should_stop: Optional[Callable[[], bool]] = None) -> IngestReport:
+                        should_stop: Optional[Callable[[], bool]] = None,
+                        access: Optional[Access] = None) -> IngestReport:
         """Import the objects under ``prefix`` (or exactly ``keys``) that
         match the globs; each becomes a document keyed ``s3://bucket/key``.
         Objects whose ETag did not change are not downloaded again.
@@ -357,7 +364,7 @@ class IngestController(BaseController):
                 break
             path = os.path.join(work_dir, f"s3-{index}{disk_suffix(obj.key)}")
             report.results.append(self._import_object(project_id, reader, obj, path, metadata,
-                                                      on_conflict))
+                                                      on_conflict, access=access))
         return report
 
     # ------------------------- sync -------------------------

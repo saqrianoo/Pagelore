@@ -19,6 +19,9 @@ class ApiKey(SQLAlchemyBase):
     scope = Column(String(16), nullable=False)
     # The projects the key may use; NULL = every project.
     project_ids = Column(ARRAY(Integer), nullable=True)
+    # A read key bound to one user: every request made with it sees only
+    # what that user (and the user's stored groups) may see. NULL = unbound.
+    user_id = Column(String(256), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     # NULL = never expires.
@@ -36,6 +39,7 @@ class ApiKey(SQLAlchemyBase):
             "prefix": self.key_prefix,
             "scope": self.scope,
             "project_ids": self.project_ids,
+            "user_id": self.user_id,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "last_used_at": self.last_used_at,

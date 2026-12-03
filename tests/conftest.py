@@ -41,7 +41,8 @@ os.environ.pop("ADMIN_API_KEY", None)
 from fakes import make_fake_reranker, make_hash_embedder, write_pdf  # noqa: E402
 
 TEST_DATABASE_ENV = "PAGELORE_TEST_DATABASE_URL"
-TABLES = "projects, documents, parent_chunks, chunks, collections, api_keys, jobs"
+TABLES = ("projects, documents, parent_chunks, chunks, collections, api_keys, jobs, "
+          "access_groups, access_group_members")
 
 
 @pytest.fixture

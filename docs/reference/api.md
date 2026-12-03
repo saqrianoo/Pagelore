@@ -20,11 +20,11 @@ All need an admin key, except `GET /auth/me`.
 
 | Endpoint | |
 |---|---|
-| `POST /auth/keys` | Create a key: `name`, `scope` (`read`, `write`, `admin`), optional `project_ids` and `expires_in_days`. The key is in the response, only this once (201) |
+| `POST /auth/keys` | Create a key: `name`, `scope` (`read`, `write`, `admin`), optional `project_ids`, `expires_in_days` and `user_id` ([bound to a user](../configuration/permissions.md#keys-bound-to-a-user)). The key is in the response, only this once (201) |
 | `GET /auth/keys` | List keys, newest first |
 | `GET /auth/keys/{id}` | Get a key (without the key itself) |
 | `DELETE /auth/keys/{id}` | Revoke a key (204) |
-| `GET /auth/me` | What the current key can do: its scope and projects |
+| `GET /auth/me` | What the current key can do: its scope, projects and `user_id` |
 
 ## Projects
 
@@ -41,6 +41,7 @@ All need an admin key, except `GET /auth/me`.
 ## Adding documents
 
 See [Ingestion](../ingestion/index.md) and [Text, web and S3](../ingestion/sources.md).
+Each takes an optional `access` list ([Document permissions](../configuration/permissions.md)).
 
 | Endpoint | |
 |---|---|
@@ -54,14 +55,18 @@ See [Ingestion](../ingestion/index.md) and [Text, web and S3](../ingestion/sourc
 
 | Endpoint | |
 |---|---|
-| `GET /projects/{id}/documents` | List documents: `page`, `page_size` (50, at most 200), filter by `status`, `stale`, `source`, `external_id`, `metadata` |
+| `GET /projects/{id}/documents` | List documents: `page`, `page_size` (50, at most 200), filter by `status`, `stale`, `source`, `external_id`, `metadata`. `user` and `groups` list only what that user may see |
 | `GET /projects/{id}/documents/{doc}` | Get a document. `with_sections=true` adds the extracted text |
-| `PATCH /projects/{id}/documents/{doc}` | Change its `metadata` or `external_id` |
+| `PATCH /projects/{id}/documents/{doc}` | Change its `metadata`, `external_id` or `access` |
+| `PUT /projects/{id}/documents/access` | Set the `access` of many documents, by `document_id` or `external_id` (up to 1000) |
 | `DELETE /projects/{id}/documents/{doc}` | Delete it, with its chunks, vectors and file |
 | `POST /projects/{id}/documents/{doc}/process` | Re-chunk with other options. `reload: true` extracts again from the kept file |
 | `POST /projects/{id}/documents/{doc}/preview` | Show how other options would chunk it, without changing it |
 | `GET /projects/{id}/documents/{doc}/chunks` | Its chunks in reading order, with their locations |
 | `GET /projects/{id}/documents/{doc}/parents` | Its parent chunks ([small-to-big](../retrieval/small-to-big.md)) |
+
+The document, chunks and parents endpoints also take `user` and `groups`,
+and answer 404 for a document that user may not see.
 
 ## Background jobs
 
@@ -80,8 +85,26 @@ Requests sent with `background: true` answer with a `job_id`
 |---|---|
 | `POST /projects/{id}/retrieve` | The most relevant chunks of a project, with citations ([Retrieval](../retrieval/index.md)) |
 | `POST /retrieve` | The same across several projects (`project_ids`) |
+
+Both take `user` (`id` and / or `groups`) to search only what that user may
+see ([Document permissions](../configuration/permissions.md#search-as-a-user)).
 | `POST /rerank` | Rerank any list of texts with the configured reranker ([Reranking](../retrieval/reranking.md#rerank-any-texts)) |
 | `GET /rerank/model` | The configured reranker |
+
+## Access groups
+
+Stored groups that document access lists can name. All need an admin key
+([Document permissions](../configuration/permissions.md#stored-groups)).
+
+| Endpoint | |
+|---|---|
+| `PUT /access/groups/{name}` | Create or update a group; `members` replaces its users (201 when new) |
+| `GET /access/groups` | List groups with their member counts |
+| `GET /access/groups/{name}` | Get a group and its members |
+| `DELETE /access/groups/{name}` | Delete a group (204) |
+| `POST /access/groups/{name}/members` | Add users |
+| `POST /access/groups/{name}/members/remove` | Remove users |
+| `GET /access/users/{user_id}/groups` | The stored groups a user is in |
 
 ## LLM and evaluation
 
@@ -118,8 +141,8 @@ Errors return `{"detail": "..."}` with a readable reason.
 |---|---|
 | 400 | Invalid values the schema could not catch, a project with nothing to ask about, or an admin key limited to projects |
 | 401 | Authentication is on and the API key is missing, unknown, revoked or expired |
-| 403 | The API key's scope is too low or it can't use the project, or a URL or S3 bucket that is not allowed (private network, `S3_BUCKETS`) |
-| 404 | The project, document, job, collection, API key, web page or S3 object does not exist |
+| 403 | The API key's scope is too low or it can't use the project, a key bound to a user sends another identity or uses the job endpoints, or a URL or S3 bucket that is not allowed (private network, `S3_BUCKETS`) |
+| 404 | The project, document, job, collection, API key, access group, web page or S3 object does not exist, or the document is hidden from the user asking |
 | 409 | A conflict: the project name exists, the document is being processed, the index doesn't match the configured model, no reranker or LLM is configured, a reindex would recreate a shared collection |
 | 413 | A file or download over the size limits |
 | 422 | Invalid request fields, a file that can't be read, or invalid chunking options |

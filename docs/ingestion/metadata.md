@@ -20,7 +20,8 @@ curl -X PATCH localhost:8000/api/v1/projects/1/documents/7 -H 'Content-Type: app
      -d '{"metadata": {"year": 2026, "tags": null}}'
 ```
 
-The same `PATCH` can change a document's `external_id`.
+The same `PATCH` can change a document's `external_id`, and who may see it
+(`access`, see [Document permissions](../configuration/permissions.md)).
 
 Pagelore also records its own **document metadata** (`document_metadata`):
 the title and author found in the file, the page count, the extractor, the

@@ -4,12 +4,14 @@ from contextlib import contextmanager
 from fastapi import HTTPException, status
 
 from controllers import (
+    AccessDeniedError,
     ApiKeyNotFoundError,
     CollectionNotFoundError,
     DocumentBusyError,
     DocumentNotFoundError,
     EmbeddingModelMismatchError,
     FileTooLargeError,
+    GroupNotFoundError,
     IndexNotReadyError,
     LLMNotConfiguredError,
     ProcessingError,
@@ -39,13 +41,13 @@ def ingestion_http_errors(action: str):
     except HTTPException:
         raise
     except (ProjectNotFoundError, DocumentNotFoundError, CollectionNotFoundError,
-            ApiKeyNotFoundError) as e:
+            ApiKeyNotFoundError, GroupNotFoundError) as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except (ProjectExistsError, DocumentBusyError, UnregisteredCollectionError,
             EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError,
             RerankerNotConfiguredError, LLMNotConfiguredError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    except SourceNotAllowedError as e:
+    except (SourceNotAllowedError, AccessDeniedError) as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except SourceMissingError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
