@@ -148,6 +148,8 @@ are rejected with the config's name.
   does: it makes one LLM call per question, its latency includes that
   call, and it reports the tokens used in `llm_tokens`
   (`{"input", "output"}`). `history` is not accepted there.
+- A config with [`graph`](../retrieval/graph.md#evaluate-it) uses the
+  project's knowledge graph; build it first.
 - `best` is the config with the highest nDCG, then MRR, then the fastest.
 
 ### Metrics

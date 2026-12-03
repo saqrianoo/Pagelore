@@ -30,10 +30,10 @@ All need an admin key, except `GET /auth/me`.
 
 | Endpoint | |
 |---|---|
-| `POST /projects` | Create a project: `project_name`, optional `description`, `chunking` defaults, `text_search_language`, `collection_name` |
+| `POST /projects` | Create a project: `project_name`, optional `description`, `chunking` defaults, `text_search_language`, `collection_name`, `graph` |
 | `GET /projects` | List projects |
 | `GET /projects/{id}` | Get a project |
-| `PATCH /projects/{id}` | Change its name, description, chunking defaults or `text_search_language` (which rebuilds its keyword index) |
+| `PATCH /projects/{id}` | Change its name, description, chunking defaults, `text_search_language` (which rebuilds its keyword index) or `graph` settings |
 | `DELETE /projects/{id}` | Delete it, with its documents, chunks, files and collection (204) |
 | `GET /projects/{id}/index` | Whether its index matches the configured vector DB and model ([Reindexing](../ingestion/reindexing.md)) |
 | `POST /projects/{id}/reindex` | Rebuild what is stale or failed (`all: true`: every document) |
@@ -90,6 +90,22 @@ Both take `user` (`id` and / or `groups`) to search only what that user may
 see ([Document permissions](../configuration/permissions.md#search-as-a-user)).
 | `POST /rerank` | Rerank any list of texts with the configured reranker ([Reranking](../retrieval/reranking.md#rerank-any-texts)) |
 | `GET /rerank/model` | The configured reranker |
+
+## Knowledge graph
+
+See [Knowledge graph](../retrieval/graph.md). The status and browse
+endpoints take `user` and `groups`; the build and delete endpoints refuse
+keys bound to a user.
+
+| Endpoint | |
+|---|---|
+| `GET /projects/{id}/graph` | Settings (`extractor`: `llm`, `gliner` or `rules`; `auto_build`), size and `pending_chunks`, for what the user may see |
+| `POST /projects/{id}/graph/build` | Extract the chunks not extracted yet (`rebuild`: all), as a job by default |
+| `DELETE /projects/{id}/graph` | Delete the graph (204) |
+| `GET /projects/{id}/graph/entities` | Entities, most mentioned first: `q`, `type`, `page`, `page_size` |
+| `GET /projects/{id}/graph/entities/{entity}` | An entity, the chunks naming it and its related entities |
+| `GET /projects/{id}/graph/entities/{entity}/subgraph` | Its neighbourhood: `hops` (1 or 2), `limit` |
+| `GET /projects/{id}/graph/relations` | Relations: `entity_id`, `document_id`, `page`, `page_size` |
 
 ## Access groups
 

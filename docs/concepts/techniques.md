@@ -236,6 +236,16 @@ sub-questions, a **step-back** question, and keyword **expansion** (searched
 by keyword). Each query is searched and the lists are fused with RRF.
 → `query_transform`, [Query transformations](../retrieval/query-transformations.md)
 
+### Knowledge graph (HippoRAG-style)
+
+Entities and relations are extracted from every chunk (by the LLM, or by
+free rules), and entities with the same name are merged across documents.
+At query time a Personalized PageRank walk starts from the entities the
+query names and the search's best chunks, and the chunks it reaches are
+fused into the results with RRF. It finds passages linked to the question
+through a shared entity, not shared words.
+→ `graph`, [Knowledge graph](../retrieval/graph.md)
+
 ### Maximal marginal relevance (MMR)
 
 Top results are often near-copies of each other. MMR picks results one by

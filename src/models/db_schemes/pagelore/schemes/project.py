@@ -20,6 +20,8 @@ class Project(SQLAlchemyBase):
     # Postgres text search configuration (english, arabic, simple, ...) the
     # chunks' full-text index is built with: stemming and stop words.
     text_search_language = Column(String(64), nullable=False, server_default="english")
+    # Knowledge graph settings (GraphSettings fields); null: no graph.
+    graph = Column(JSONB, nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
@@ -35,6 +37,7 @@ class Project(SQLAlchemyBase):
             "collection_name": self.collection_name,
             "chunking": self.chunking,
             "text_search_language": self.text_search_language,
+            "graph": self.graph,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }

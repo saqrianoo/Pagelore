@@ -4,14 +4,14 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
-JobKind = Literal["upload", "text", "url", "s3", "sync", "reindex", "process"]
+JobKind = Literal["upload", "text", "url", "s3", "sync", "reindex", "process", "graph"]
 
 
 class JobSummary(BaseModel):
     job_id: int
     project_id: int
     kind: JobKind = Field(description="What it does: upload | text | url | s3 | sync | "
-                                      "reindex | process.")
+                                      "reindex | process | graph.")
     status: JobStatus = Field(description="queued | running | succeeded | failed | "
                                           "cancelled (the last three are final).")
     progress: Optional[Dict[str, Any]] = Field(

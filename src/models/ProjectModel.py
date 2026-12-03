@@ -8,7 +8,7 @@ from .ChunkModel import search_text
 from .db_schemes import DataChunk, Project
 
 # Fields ``update_project`` may change.
-UPDATABLE_FIELDS = ("project_name", "description", "chunking", "text_search_language")
+UPDATABLE_FIELDS = ("project_name", "description", "chunking", "text_search_language", "graph")
 
 
 class ProjectModel(BaseDataModel):
@@ -33,7 +33,8 @@ class ProjectModel(BaseDataModel):
     def create_project(self, project_name: str, description: Optional[str] = None,
                              collection_name: Optional[str] = None,
                              chunking: Optional[dict] = None,
-                             text_search_language: Optional[str] = None) -> Project:
+                             text_search_language: Optional[str] = None,
+                             graph: Optional[dict] = None) -> Project:
         """Insert a project. Its collection is ``pagelore_project_<id>``
         unless ``collection_name`` is given. Raises ``IntegrityError`` if the
         name is taken."""
@@ -45,6 +46,7 @@ class ProjectModel(BaseDataModel):
                     collection_name=collection_name,
                     chunking=chunking,
                     text_search_language=text_search_language,
+                    graph=graph,
                 )
                 session.add(project)
                 session.flush()  # assigns project_id

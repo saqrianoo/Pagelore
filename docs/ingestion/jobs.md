@@ -15,6 +15,11 @@ These requests take `background`:
 | `POST /projects/{id}/sync` | `sync` |
 | `POST /projects/{id}/reindex` | `reindex` |
 | `POST /projects/{id}/documents/{doc}/process` | `process` |
+| `POST /projects/{id}/graph/build` (`background` defaults to `true`) | `graph` |
+
+A project with the graph's [`auto_build`](../retrieval/graph.md#build-it)
+on also gets a `graph` job queued after each ingestion that leaves chunks
+to extract.
 
 ## Follow a job
 
@@ -118,6 +123,8 @@ flowchart LR
   claims the oldest queued job and runs it, one document after another.
   Postgres row locks (`FOR UPDATE SKIP LOCKED`) make sure no job runs
   twice, even with several API processes on one database.
+- A `graph` job is not claimed while another `graph` job of the same
+  project runs: it waits its turn, and other jobs run meanwhile.
 - While a job runs, its worker refreshes the job's heartbeat. If the
   process dies, the heartbeat stops. After `JOB_STALE_SECONDS` another
   worker puts the job back in the queue. When it resumes, documents it

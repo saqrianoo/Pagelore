@@ -10,7 +10,10 @@ from controllers import (
     DocumentBusyError,
     DocumentNotFoundError,
     EmbeddingModelMismatchError,
+    EntityNotFoundError,
     FileTooLargeError,
+    GraphBuildRunningError,
+    GraphNotEnabledError,
     GroupNotFoundError,
     IndexNotReadyError,
     LLMNotConfiguredError,
@@ -24,6 +27,7 @@ from controllers import (
 )
 from stores.chunking.splitting import ChunkingError
 from stores.embeddings.EmbeddingInterface import EmbeddingError
+from stores.graph.gliner_extractor import GlinerModelError, GlinerNotInstalledError
 from stores.llm.LLMInterface import LLMError
 from stores.loaders.LoaderInterface import LoaderError
 from stores.rerankers.RerankerInterface import RerankerError
@@ -41,12 +45,15 @@ def ingestion_http_errors(action: str):
     except HTTPException:
         raise
     except (ProjectNotFoundError, DocumentNotFoundError, CollectionNotFoundError,
-            ApiKeyNotFoundError, GroupNotFoundError) as e:
+            ApiKeyNotFoundError, GroupNotFoundError, EntityNotFoundError) as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except (ProjectExistsError, DocumentBusyError, UnregisteredCollectionError,
             EmbeddingModelMismatchError, ReindexConflictError, IndexNotReadyError,
-            RerankerNotConfiguredError, LLMNotConfiguredError) as e:
+            RerankerNotConfiguredError, LLMNotConfiguredError, GraphNotEnabledError,
+            GraphBuildRunningError, GlinerNotInstalledError) as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except GlinerModelError as e:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
     except (SourceNotAllowedError, AccessDeniedError) as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except SourceMissingError as e:

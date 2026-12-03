@@ -11,6 +11,7 @@ from .VectorDBController import VectorDBController
 from models import ProjectModel
 from models.db_schemes import Project
 from stores.chunking.ChunkerInterface import ChunkingConfig
+from stores.graph.settings import GraphSettings
 from utils.config import get_settings
 
 
@@ -61,9 +62,10 @@ class ProjectController(BaseController):
     async def create_project(self, project_name: str, description: Optional[str] = None,
                                    collection_name: Optional[str] = None,
                                    chunking: Optional[dict] = None,
-                                   text_search_language: Optional[str] = None) -> Project:
+                                   text_search_language: Optional[str] = None,
+                                   graph: Optional[dict] = None) -> Project:
         return await run_in_threadpool(self._create_project, project_name, description,
-                                       collection_name, chunking, text_search_language)
+                                       collection_name, chunking, text_search_language, graph)
 
     async def get_project(self, project_id: int) -> Project:
         return await run_in_threadpool(self._get_project, project_id)
@@ -101,14 +103,16 @@ class ProjectController(BaseController):
 
     def _create_project(self, project_name: str, description: Optional[str],
                               collection_name: Optional[str], chunking: Optional[dict],
-                              text_search_language: Optional[str] = None) -> Project:
+                              text_search_language: Optional[str] = None,
+                              graph: Optional[dict] = None) -> Project:
         chunking = chunking_overrides(chunking)
         language = self._text_search_language(text_search_language)
+        graph = GraphSettings.from_dict(graph).to_dict() if graph is not None else None
         try:
             project = self.project_model.create_project(
                 project_name=project_name, description=description,
                 collection_name=collection_name, chunking=chunking,
-                text_search_language=language,
+                text_search_language=language, graph=graph,
             )
         except IntegrityError:
             raise ProjectExistsError(project_name)
@@ -130,6 +134,10 @@ class ProjectController(BaseController):
         if "text_search_language" in values:
             values["text_search_language"] = self._text_search_language(
                 values["text_search_language"])
+        if "graph" in values:
+            # The settings given change; the others stay.
+            current = self._get_project(project_id).graph or {}
+            values["graph"] = GraphSettings.from_dict({**current, **values["graph"]}).to_dict()
         try:
             project = self.project_model.update_project(project_id, **values)
         except IntegrityError:

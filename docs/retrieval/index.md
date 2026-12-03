@@ -53,6 +53,7 @@ off unless asked for (except `dedupe` and `return_parents`, which are on).
 | `keyword_match` | `any` | `any` or `all` (web search syntax); see [Hybrid search](hybrid.md) |
 | `rerank`, `rerank_candidates`, `rerank_threshold` | | See [Reranking](reranking.md) |
 | `query_transform` | none | Have the LLM write better queries (rewrite, multi-query, HyDE, ...), search them all and fuse the results; see [Query transformations](query-transformations.md) |
+| `graph` | none | Add the chunks a walk over the project's knowledge graph reaches from the query's entities and the best results; see [Knowledge graph](graph.md) |
 
 When `candidates` is not set, Pagelore fetches `2 x top_k` (at least
 `top_k + 10`), or `4 x top_k` (at least 40) when results are filtered
@@ -128,6 +129,7 @@ way as the filters above ([Document permissions](../configuration/permissions.md
 | `vector_score` / `vector_rank`, `keyword_score` / `keyword_rank` | Hybrid: the result's place in each list |
 | `retrieval_score` / `retrieval_rank` | Reranked: the score and rank before reranking |
 | `query_ranks` | With a [query transformation](query-transformations.md) that searched several queries: each query's rank and score for the result |
+| `graph` | With [`graph`](graph.md#the-response): the result's rank in the graph's list and the search's, and the entities that tie it to the query |
 
 - `documents` lists the matched documents with their hit count, best
   score, metadata, source, `external_id` and `version`.

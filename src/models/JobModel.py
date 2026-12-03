@@ -2,10 +2,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any, Callable, ContextManager, Dict, Iterable, Iterator, List, Optional, \
-    Set, Tuple
+    Sequence, Set, Tuple
 
-from sqlalchemy import and_, case, delete, func, literal, select, tuple_, update
-from sqlalchemy.orm import defer
+from sqlalchemy import and_, case, delete, exists, func, literal, or_, select, tuple_, update
+from sqlalchemy.orm import aliased, defer
 
 from .BaseDataModel import BaseDataModel
 from .db_schemes import DataChunk, Document, Job, ParentChunk
@@ -61,6 +61,33 @@ class JobModel(BaseDataModel):
             session.refresh(job)
         return job
 
+    def create_unique_job(self, project_id: int, kind: JobKindEnum, payload: Dict[str, Any],
+                          blocking: Sequence[JobStatusEnum]) -> Tuple[Job, bool]:
+        """Queue a job unless the project has one of this kind in a
+        ``blocking`` status: ``(new job, True)`` or ``(that job, False)``.
+        A transaction-scoped advisory lock on (kind, project) makes the
+        check and the insert atomic against concurrent callers."""
+        kind = JobKindEnum(kind).value
+        statuses = [JobStatusEnum(status).value for status in blocking]
+        with self.db_client() as session:
+            with session.begin():
+                session.execute(select(func.pg_advisory_xact_lock(
+                    func.hashtext(f"pagelore:job:{kind}"), project_id)))
+                existing = session.execute(
+                    select(Job).where(Job.project_id == project_id, Job.kind == kind,
+                                      Job.status.in_(statuses))
+                    .options(defer(Job.payload), defer(Job.result))
+                    .order_by(Job.job_id).limit(1)
+                ).scalar_one_or_none()
+                if existing is not None:
+                    session.expunge(existing)
+                    return existing, False
+                job = Job(project_id=project_id, kind=kind, status=JobStatusEnum.QUEUED.value,
+                          payload=self.strip_nul(payload))
+                session.add(job)
+            session.refresh(job)
+        return job, True
+
     def get_job(self, project_id: int, job_id: int) -> Optional[Job]:
         with self.db_client() as session:
             return session.execute(
@@ -113,11 +140,19 @@ class JobModel(BaseDataModel):
 
     def claim_next(self, worker_id: str) -> Optional[Job]:
         """The oldest queued job, now ``running`` under ``worker_id``; None
-        when the queue is empty. Concurrent workers skip each other's row."""
+        when the queue is empty. Concurrent workers skip each other's row.
+        A graph build waits while another build of its project runs (both
+        would extract the same chunks)."""
+        running = aliased(Job)
+        graph = JobKindEnum.GRAPH.value
         with self.db_client() as session:
             with session.begin():
                 job = session.execute(
-                    select(Job).where(Job.status == JobStatusEnum.QUEUED.value)
+                    select(Job).where(
+                        Job.status == JobStatusEnum.QUEUED.value,
+                        or_(Job.kind != graph, ~exists().where(
+                            running.project_id == Job.project_id, running.kind == graph,
+                            running.status == JobStatusEnum.RUNNING.value)))
                     .order_by(Job.job_id).limit(1).with_for_update(skip_locked=True)
                 ).scalar_one_or_none()
                 if job is None:

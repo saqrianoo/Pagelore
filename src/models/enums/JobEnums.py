@@ -35,3 +35,5 @@ class JobKindEnum(str, Enum):
     REINDEX = "reindex"
     # Re-process one document.
     PROCESS = "process"
+    # Extract the knowledge graph of the chunks not yet extracted.
+    GRAPH = "graph"

@@ -114,6 +114,17 @@ See [LLM](../llm.md).
 | `LLM_CONCURRENCY` | `4` | Parallel requests of one job |
 | `LLM_CONTEXT_MAX_DOCUMENT_CHARS` | `60000` | Document text sent with each chunk for `llm_context` |
 
+## Knowledge graph
+
+For the `gliner` [graph extractor](../retrieval/graph.md#extractors) (the
+`gliner` extra). The other graph settings are per project.
+
+| Setting | Default | |
+|---|---|---|
+| `GRAPH_GLINER_MODEL` | `urchade/gliner_multi-v2.1` | A Hugging Face model id or a local folder |
+| `GRAPH_GLINER_THRESHOLD` | `0.5` | The lowest confidence kept |
+| `GRAPH_GLINER_DEVICE` | `cpu` | `cpu`, `cuda` or `mps` |
+
 ## Metadata DB (Postgres)
 
 | Setting | Default | |

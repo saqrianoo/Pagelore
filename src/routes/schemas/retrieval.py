@@ -13,6 +13,7 @@ from stores.llm.query_transform import (DEFAULT_HYPOTHETICAL_DOCUMENTS,
                                         KEYWORD_ONLY_KINDS, MAX_HISTORY_MESSAGES,
                                         MAX_HYPOTHETICAL_DOCUMENTS, MAX_SUB_QUESTIONS,
                                         MAX_VARIANTS, VECTOR_ONLY_KINDS, QueryTransformOptions)
+from stores.graph.settings import GraphRetrievalOptions
 from .access import RequestIdentity
 from .vectordb import Text, Vector, _exactly_one
 
@@ -145,6 +146,38 @@ class QueryTransformModel(BaseModel):
             fallback=self.fallback)
 
 
+class GraphRetrievalModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weight: float = Field(
+        1.0, gt=0.0, le=10.0,
+        description="Weight of the graph's ranking in the reciprocal rank fusion with the "
+                    "search's (which weighs 1).")
+    seed_chunks: int = Field(
+        5, ge=0, le=50, description="The search's best results that seed the graph walk "
+                                    "(their entities lead to related chunks).")
+    entity_seeds: bool = Field(
+        True, description="Entities named in the query seed the walk too.")
+    hops: int = Field(
+        2, ge=1, le=3, description="How far the walk reaches: entity -> its chunks -> their "
+                                   "entities is one hop.")
+    damping: float = Field(
+        0.5, ge=0.05, le=0.95,
+        description="Personalized PageRank: the chance of following an edge rather than "
+                    "jumping back to a seed (higher reaches further).")
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.seed_chunks == 0 and not self.entity_seeds:
+            raise ValueError("The graph needs seeds: seed_chunks above 0 or entity_seeds.")
+        return self
+
+    def to_options(self) -> GraphRetrievalOptions:
+        return GraphRetrievalOptions(weight=self.weight, seed_chunks=self.seed_chunks,
+                                     damping=self.damping, hops=self.hops,
+                                     entity_seeds=self.entity_seeds)
+
+
 class RetrieveRequest(BaseModel):
     query: Optional[Text] = Field(
         None, description="The search text: embedded with the collection's embedding model "
@@ -211,6 +244,11 @@ class RetrieveRequest(BaseModel):
     query_transform: Optional[QueryTransformModel] = Field(
         None, description="Rewrite the query with the configured LLM before searching "
                           "(rewrite, multi_query, hyde, decompose, step_back, expand).")
+    graph: Optional[GraphRetrievalModel] = Field(
+        None, description="Fuse a knowledge graph ranking into the results ({} for the "
+                          "defaults): a Personalized PageRank over the project graph, seeded "
+                          "with the entities named in the query and the best search results, "
+                          "finds chunks tied to them (POST .../graph/build first).")
 
     @model_validator(mode="after")
     def _check(self):
@@ -262,6 +300,7 @@ class RetrieveRequest(BaseModel):
             filters=self.filters.to_filters() if self.filters else RetrievalFilters(),
             query_transform=self.query_transform.to_options()
             if self.query_transform is not None else None,
+            graph=self.graph.to_options() if self.graph is not None else None,
         )
 
 
@@ -286,6 +325,19 @@ class QueryRank(BaseModel):
     query: int = Field(description="The query's index in query_transform.queries.")
     rank: int
     score: float = Field(description="The score in that query's list (the mode's score).")
+
+
+class GraphResultInfo(BaseModel):
+    score: Optional[float] = Field(None, description="The Personalized PageRank score "
+                                                     "(absent if the graph did not rank it).")
+    rank: Optional[int] = Field(None, description="The rank in the graph's list.")
+    base_score: Optional[float] = Field(
+        None, description="The score in the search's list (absent if only the graph found it).")
+    base_rank: Optional[int] = None
+    entities: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="The entities that tie the chunk to the query (entity_id, name, type), "
+                    "most relevant first.")
 
 
 class RetrievalResult(BaseModel):
@@ -327,6 +379,9 @@ class RetrievalResult(BaseModel):
         None, description="Several queries (query_transform): the rank and score in each "
                           "query's list that returned this chunk; `score` is then their "
                           "reciprocal rank fusion.")
+    graph: Optional[GraphResultInfo] = Field(
+        None, description="With graph: how the graph and the search ranked it; `score` is "
+                          "then their reciprocal rank fusion (before reranking).")
 
 
 class RetrievedDocument(BaseModel):
@@ -402,6 +457,19 @@ class QueryTransformInfo(BaseModel):
                                                    "the query as given was searched).")
 
 
+class GraphInfo(BaseModel):
+    seed_entities: List[Dict[str, Any]] = Field(
+        description="Entities named in the query that seeded the walk.")
+    seed_chunks: List[int] = Field(description="Search results that seeded the walk.")
+    entities: int = Field(description="Entities in the walked subgraph.")
+    chunks: int = Field(description="Chunks in the walked subgraph.")
+    edges: int
+    relations: int
+    ranked: int = Field(description="Chunks the graph ranked (fused with the search's).")
+    graph_only: int = Field(description="Of the fused candidates, those only the graph found.")
+    took_ms: float
+
+
 class RetrieveResponse(BaseModel):
     query: Optional[str] = None
     mode: str
@@ -410,6 +478,8 @@ class RetrieveResponse(BaseModel):
                                                                "were reranked.")
     query_transform: Optional[QueryTransformInfo] = Field(
         None, description="Present when the query was transformed.")
+    graph: Optional[GraphInfo] = Field(
+        None, description="Present when the graph ranking was fused in.")
     results: List[RetrievalResult]
     documents: List[RetrievedDocument]
     stats: RetrievalStats

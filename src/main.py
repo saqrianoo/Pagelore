@@ -8,8 +8,8 @@ from controllers import AuthController, JobWorker
 from models import ApiKeyModel, JobModel, ProjectModel
 from contextlib import ExitStack, asynccontextmanager
 from routes import (access_router, auth_router, base_router, data_router, embeddings_router,
-                    evaluation_router, ingest_router, jobs_router, llm_router, projects_router,
-                    rerank_router, retrieval_router, vectordb_router)
+                    evaluation_router, graph_router, ingest_router, jobs_router, llm_router,
+                    projects_router, rerank_router, retrieval_router, vectordb_router)
 from routes.dependencies import build_job_controller
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from stores.llm.LLMProviderFactory import LLMProviderFactory
@@ -204,6 +204,7 @@ app.include_router(rerank_router)
 app.include_router(llm_router)
 app.include_router(evaluation_router)
 app.include_router(jobs_router)
+app.include_router(graph_router)
 
 # File pickers instead of text boxes for uploads on the /docs page.
 app.openapi = openapi_with_file_pickers(app)

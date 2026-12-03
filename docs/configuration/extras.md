@@ -68,6 +68,7 @@ the model with Ollama, TEI or vLLM and use their provider.
 | `parquet` | `pyarrow` | Parquet, Feather/Arrow and ORC |
 | `outlook` | `extract-msg` | Outlook `.msg`. **GPL-3.0** dependency (Pagelore is MIT) |
 | `docling` | `docling`, `torch`, `torchvision` | Docling as the main extractor. Its models (about 0.5 GB) download on first use |
+| `gliner` | `gliner`, `torch` | The `gliner` [knowledge graph](../retrieval/graph.md) extractor. Its model (about 1 GB) downloads on first use |
 | `tiktoken` | `tiktoken` | Token-based chunk sizes and the `token` strategy. Downloads its encoding on first use |
 
 ## System programs
