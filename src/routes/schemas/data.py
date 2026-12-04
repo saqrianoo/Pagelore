@@ -77,6 +77,34 @@ class ChunkingOptions(BaseModel):
 
 # ------------------------- projects -------------------------
 
+class GraphSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Optional[bool] = Field(
+        None, description="The project has a knowledge graph: POST .../graph/build extracts "
+                          "it from the indexed chunks, and retrieval may use it (graph option).")
+    extractor: Optional[Literal["llm", "gliner", "rules"]] = Field(
+        None, description="llm (default): the configured LLM lists each chunk's entities and "
+                          "relations. gliner: a local named entity model (the gliner extra) "
+                          "finds entities of entity_types in any language, related when in "
+                          "the same sentence. rules: no model; capitalized names, acronyms, "
+                          "quoted terms and identifiers, related when in the same sentence "
+                          "(weak on scripts without letter case, such as Arabic).")
+    entity_types: Optional[List[str]] = Field(
+        None, description="Entity types the llm and gliner extractors assign (the llm one "
+                          "gives others 'other'). Default: person, organization, location, "
+                          "product, event, concept.")
+    max_entities_per_chunk: Optional[int] = Field(
+        None, ge=1, le=100, description="The most entities one chunk adds (default 20).")
+    auto_build: Optional[bool] = Field(
+        None, description="Ingestion that adds or changes documents queues a graph build of "
+                          "the new chunks (default false; with the llm extractor each upload "
+                          "then costs LLM calls).")
+
+    def to_options(self) -> Dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
 class CreateProjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -92,6 +120,8 @@ class CreateProjectRequest(BaseModel):
                           "arabic, french, ..., or simple (no stemming, any language). "
                           "Default: TEXT_SEARCH_LANGUAGE. GET /api/v1/data/text-search-languages "
                           "lists them.")
+    graph: Optional[GraphSettingsRequest] = Field(
+        None, description="Knowledge graph settings (off by default).")
 
 
 class UpdateProjectRequest(BaseModel):
@@ -105,6 +135,10 @@ class UpdateProjectRequest(BaseModel):
     text_search_language: Optional[TextSearchLanguage] = Field(
         None, description="Rebuilds the keyword index of the project's chunks in this "
                           "language (no re-embedding).")
+    graph: Optional[GraphSettingsRequest] = Field(
+        None, description="Changes the knowledge graph settings given (the others are kept). "
+                          "A new extractor or entity types apply to chunks extracted from now "
+                          "on; POST .../graph/build with rebuild to apply them to all.")
 
 
 class ProjectResponse(BaseModel):
@@ -114,6 +148,7 @@ class ProjectResponse(BaseModel):
     collection_name: Optional[str] = None
     chunking: Optional[Dict[str, Any]] = None
     text_search_language: str
+    graph: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
 

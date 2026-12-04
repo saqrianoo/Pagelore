@@ -96,6 +96,7 @@ async def create_project(request: CreateProjectRequest, projects: Projects,
             collection_name=request.collection_name,
             chunking=request.chunking.to_options() if request.chunking else None,
             text_search_language=request.text_search_language,
+            graph=request.graph.to_options() if request.graph is not None else None,
         )
     return project.to_dict()
 
@@ -124,8 +125,9 @@ async def get_project(project_id: ProjectId, projects: Projects):
 async def update_project(project_id: ProjectId, request: UpdateProjectRequest,
                          projects: Projects):
     """Rename a project, or change its description, default chunking
-    (existing documents keep their chunks until re-processed) or keyword
-    index language (the chunks' full-text index is rebuilt at once)."""
+    (existing documents keep their chunks until re-processed), keyword
+    index language (the chunks' full-text index is rebuilt at once) or
+    knowledge graph settings."""
     with ingestion_http_errors("Update project"):
         project = await projects.update_project(
             project_id,
@@ -133,6 +135,7 @@ async def update_project(project_id: ProjectId, request: UpdateProjectRequest,
             description=request.description,
             chunking=request.chunking.to_options() if request.chunking is not None else None,
             text_search_language=request.text_search_language,
+            graph=request.graph.to_options() if request.graph is not None else None,
         )
     return project.to_dict()
 
@@ -201,6 +204,7 @@ async def reindex_project(project_id: ProjectId, request: ReindexRequest,
         if targets:
             documents = await run_in_threadpool(processor.run_reindex, project, targets,
                                                 options, request.reload, request.force)
+            await run_in_threadpool(jobs.queue_auto_graph_build, project_id)
             response["processing"] = "inline"
             response["results"] = [{"document_id": d.document_id, "file_name": d.file_name,
                                     "status": d.status, "chunk_count": d.chunk_count,
@@ -474,6 +478,7 @@ async def process_document(project_id: ProjectId, document_id: DocumentId,
             return {**document.to_dict(), "job_id": job.job_id}
         document = await processor.process_document(project, document, None, options,
                                                     request.reload, request.force)
+        await run_in_threadpool(jobs.queue_auto_graph_build, project_id)
         state = await run_in_threadpool(processor.try_index_state, project)
     return _document_dict(document, state)
 

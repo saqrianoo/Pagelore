@@ -42,7 +42,8 @@ from fakes import make_fake_reranker, make_hash_embedder, write_pdf  # noqa: E40
 
 TEST_DATABASE_ENV = "PAGELORE_TEST_DATABASE_URL"
 TABLES = ("projects, documents, parent_chunks, chunks, collections, api_keys, jobs, "
-          "access_groups, access_group_members")
+          "access_groups, access_group_members, graph_entities, graph_mentions, "
+          "graph_relations, graph_chunks")
 
 
 @pytest.fixture

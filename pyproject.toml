@@ -145,6 +145,18 @@ docling = [
     "torch>=2.6",  # listed so [tool.uv.sources] can pick their builds (below)
     "torchvision>=0.21",
 ]
+# The knowledge graph's gliner extractor: a local named entity model (GLiNER,
+# Apache-2.0) finds entities of the project's types in many languages. Brings
+# PyTorch; the model (GRAPH_GLINER_MODEL, ~1 GB for the multilingual default)
+# downloads from Hugging Face on first use.
+gliner = [
+    "gliner>=0.2.30",
+    "torch>=2.6",  # listed so [tool.uv.sources] can pick its build (below)
+    # The model's tokenizer is read with sentencepiece. From 0.2.3 it needs
+    # protobuf>=7.36, which has no Python 3.10 release: there, keep 0.2.2.
+    "sentencepiece<0.2.3; python_version < '3.11'",
+    "protobuf>=7.36.1; python_version >= '3.11'",
+]
 # Token-based chunk sizes (CHUNK_LENGTH_UNIT=tokens, the token strategy);
 # downloads the encoding file on first use.
 tiktoken = [

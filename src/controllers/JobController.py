@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .DataController import ReceivedFile, UploadStatus
 from .IngestController import IngestController, IngestReport
 from .BaseController import BaseController
+from .GraphController import GraphBuildRunningError, GraphController, graph_settings
 from .ProcessController import DocumentBusyError, JobLostError
 from .UserErrors import USER_ERRORS
 from models import JobModel
@@ -83,6 +84,8 @@ class JobRun:
     # A document it processed failed, or kept its index with the failure
     # noted (the worker requeues a job broken by its shutdown).
     broken: bool = False
+    # The progress a previous attempt stored (a retry resumes from it).
+    progress: Dict[str, Any] = field(default_factory=dict)
 
     def importing(self) -> Callable[[], bool]:
         """``should_stop`` for an import, checked before each page, object
@@ -151,7 +154,8 @@ def done_by(run: JobRun, document: Optional[Document]) -> bool:
 class JobController(BaseController):
 
     def __init__(self, job_model: JobModel, ingest_controller: IngestController,
-                       wake: Optional[Callable[[], None]] = None):
+                       wake: Optional[Callable[[], None]] = None,
+                       graph_controller: Optional[GraphController] = None):
         super().__init__()
         self.job_model = job_model
         self.ingest = ingest_controller
@@ -159,6 +163,7 @@ class JobController(BaseController):
         self.document_model = ingest_controller.document_model
         # Tells this process's worker that a job is waiting (None: no worker here).
         self.wake = wake
+        self.graph = graph_controller
         self.logger = logging.getLogger("uvicorn.error")
 
     # ------------------------- staging folders -------------------------
@@ -217,6 +222,49 @@ class JobController(BaseController):
             self.wake()
         return job
 
+    def enqueue_graph_build(self, project_id: int, rebuild: bool = False) -> Job:
+        """Queue a graph build; GraphBuildRunningError when one is queued
+        or running (checked and queued atomically)."""
+        job, created = self.job_model.create_unique_job(
+            project_id, JobKindEnum.GRAPH, {"rebuild": rebuild},
+            blocking=(JobStatusEnum.QUEUED, JobStatusEnum.RUNNING))
+        if not created:
+            raise GraphBuildRunningError(project_id, job.job_id)
+        self.logger.info(f"Queued job {job.job_id} (graph) for project {project_id}")
+        if self.wake is not None:
+            self.wake()
+        return job
+
+    def queue_auto_graph_build(self, project_id: int) -> Optional[Job]:
+        """After ingestion: queue a build of the new chunks when the
+        project's graph has ``auto_build`` on and chunks are pending. Not
+        when a build is already queued (it will see them); a running one
+        may have passed them, so one more is queued behind it. Never
+        raises: a failure is logged (the ingestion itself succeeded)."""
+        if self.graph is None:
+            return None
+        try:
+            project = self.processor.get_project(project_id)
+            settings = graph_settings(project)
+            if not (settings.enabled and settings.auto_build):
+                return None
+            if self.graph.graph_model.count_pending(project_id) == 0:
+                return None
+            job, created = self.job_model.create_unique_job(
+                project_id, JobKindEnum.GRAPH, {"rebuild": False, "auto": True},
+                blocking=(JobStatusEnum.QUEUED,))
+        except Exception as error:
+            self.logger.warning(f"Project {project_id}: could not queue the automatic graph "
+                                f"build: {type(error).__name__}: {error}")
+            return None
+        if not created:
+            return None
+        self.logger.info(f"Queued job {job.job_id} (automatic graph build) for project "
+                         f"{project_id}")
+        if self.wake is not None:
+            self.wake()
+        return job
+
     def enqueue_received(self, project_id: int, kind: JobKindEnum,
                                items: List[ReceivedFile], chunking: Optional[dict],
                                work_dir: str) -> Job:
@@ -260,6 +308,7 @@ class JobController(BaseController):
             JobKindEnum.SYNC.value: self._run_sync,
             JobKindEnum.REINDEX.value: self._run_reindex,
             JobKindEnum.PROCESS.value: self._run_process,
+            JobKindEnum.GRAPH.value: self._run_graph,
         }.get(run.kind)
         if runner is None:
             raise JobFailed(f"Unknown job kind '{run.kind}'.")
@@ -434,4 +483,20 @@ class JobController(BaseController):
         if document.status != DocumentStatusEnum.INDEXED.value or (
                 document.error or "").startswith("Re-processing failed"):
             raise JobFailed(document.error or "Processing failed.", result)
+        return result
+
+    # Building the project's knowledge graph.
+
+    def _run_graph(self, run: JobRun) -> Dict[str, Any]:
+        """Extract the chunks not extracted yet. Running again goes on
+        where the last run stopped (extracted chunks are stored per batch);
+        a ``rebuild`` retried after it cleared the graph (its progress says
+        ``cleared``) does not clear it again."""
+        if self.graph is None:
+            raise JobFailed("This worker can not build knowledge graphs.")
+        result = self.graph.build(run.project_id, run.payload.get("rebuild", False),
+                                  should_stop=run.should_stop, report=run.report,
+                                  cleared=bool(run.progress.get("cleared")))
+        if result.pop("stopped"):
+            raise JobStopped(result)
         return result

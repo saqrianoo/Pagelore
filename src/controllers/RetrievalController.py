@@ -10,14 +10,17 @@ import numpy as np
 from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
+from .GraphController import GraphController, GraphRanking
 from .LLMController import LLMNotConfiguredError
 from .ProcessController import IndexState, ProcessController, loaded_from_document
 from .ProjectController import ProjectNotFoundError
 from .RerankController import RerankerNotConfiguredError
 from .VectorDBController import CollectionNotFoundError
+from models import GraphModel
 from models.access import Viewer
 from models.db_schemes import DataChunk, ParentChunk, Project
 from stores.chunking.ChunkerInterface import DocumentText
+from stores.graph.settings import GraphRetrievalOptions
 from stores.llm.LLMInterface import LLMError, LLMInterface
 from stores.llm.query_transform import (KEYWORD_ONLY_KINDS, VECTOR_ONLY_KINDS,
                                         QueryTransformer, QueryTransformOptions,
@@ -115,6 +118,14 @@ class Candidate:
     # Several queries (query transformations): ``(query index, 1-based rank,
     # score)`` in each query's list that returned the chunk.
     query_ranks: List[Tuple[int, int, float]] = field(default_factory=list)
+    # Graph fused: ``score`` is the fusion's; these are the scores and
+    # 1-based ranks in the graph's list and the search's (None when the
+    # list did not have it), and the entities tying the chunk to the query.
+    graph_score: Optional[float] = None
+    graph_rank: Optional[int] = None
+    base_score: Optional[float] = None
+    base_rank: Optional[int] = None
+    graph_entities: List[int] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -159,6 +170,8 @@ class RetrievalOptions:
     # Search LLM-written queries too (rewrite, multi_query, hyde, ...) and
     # fuse their result lists.
     query_transform: Optional[QueryTransformOptions] = None
+    # Fuse a knowledge graph ranking (Personalized PageRank) into the list.
+    graph: Optional[GraphRetrievalOptions] = None
 
     def __post_init__(self):
         for name, allowed in (("mode", MODES), ("fusion", FUSIONS),
@@ -732,12 +745,15 @@ class RetrievalController(BaseController):
         reranked_by = None
         transform: Optional[TransformResult] = None
         searches: List[Search] = []
+        graph_info: Optional[dict] = None
+        graph_entities: Dict[int, dict] = {}
 
         def response(results, documents):
             stats["took_ms"] = round((time.perf_counter() - started) * 1000, 1)
             return {"query": query, "mode": options.mode, "project_ids": project_ids,
                     "reranker": reranked_by,
                     "query_transform": self._transform_info(options, transform, searches),
+                    "graph": graph_info,
                     "results": results, "documents": documents, "stats": stats,
                     "warnings": warnings}
 
@@ -780,7 +796,8 @@ class RetrievalController(BaseController):
         use_parents = options.return_parents and self.chunk_model.has_parents(project_ids)
         post_filtered = diversify or options.max_per_document is not None or \
             filters.filters_pages or options.mode == "hybrid" or use_parents or \
-            len(queries) > 1 or (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
+            len(queries) > 1 or options.graph is not None or \
+            (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
         limit = self._candidate_count(options, post_filtered, reranked=reranker is not None)
 
         searches = self._searches(queries, vector, options)
@@ -846,6 +863,14 @@ class RetrievalController(BaseController):
 
         lists = [ranked_list(search) for search in searches]
         ranked = fuse_queries(lists, options.rrf_k) if multi else lists[0]
+        if options.graph is not None:
+            ranking = self._graph_controller().rank(
+                project_ids, query, [c.chunk.chunk_id for c in ranked], options.graph,
+                principals, allowed, limit, warnings)
+            if ranking is not None:
+                ranked, graph_info = self._fuse_graph(ranked, ranking, options, project_ids,
+                                                      allowed)
+                graph_entities = ranking.entities
         if use_parents:
             ranked, stats["parent_merged"] = collapse_to_parents(
                 ranked, self.chunk_model.get_parents(
@@ -868,7 +893,8 @@ class RetrievalController(BaseController):
             reranked_by = {"provider": reranker.provider_name, "model": reranker.model_name}
 
         groups = [c.chunk.document_id for c in candidates]
-        if diversify and candidates and (reranked_by is not None or multi):
+        if diversify and candidates and (reranked_by is not None or multi or
+                                         graph_info is not None):
             # Relevance from the reranker or the fused rank (several queries:
             # no single query vector); similarity from the stored vectors
             # when the vector DB returned them, else from the words.
@@ -933,6 +959,12 @@ class RetrievalController(BaseController):
             if candidate.retrieval_rank is not None:
                 result.update(retrieval_score=candidate.retrieval_score,
                               retrieval_rank=candidate.retrieval_rank)
+            if graph_info is not None:
+                result["graph"] = {
+                    "score": candidate.graph_score, "rank": candidate.graph_rank,
+                    "base_score": candidate.base_score, "base_rank": candidate.base_rank,
+                    "entities": [graph_entities[e] for e in candidate.graph_entities
+                                 if e in graph_entities]}
             if multi:
                 result["query_ranks"] = [{"query": index, "rank": rank, "score": score}
                                          for index, rank, score in candidate.query_ranks]
@@ -968,6 +1000,54 @@ class RetrievalController(BaseController):
                 summary["best_score"] = max(summary["best_score"], candidate.score)
 
         return response(results, list(summaries.values()))
+
+    def _graph_controller(self) -> GraphController:
+        return GraphController(GraphModel.create_instance(db_client=self.chunk_model.db_client),
+                               self.process_controller)
+
+    def _fuse_graph(self, ranked: List[Candidate], ranking: GraphRanking,
+                    options: RetrievalOptions, project_ids: Sequence[int],
+                    allowed: Optional[set]) -> Tuple[List[Candidate], dict]:
+        """The search's list and the graph's, fused by weighted reciprocal
+        rank. Chunks only the graph found are read (and checked against the
+        filters) here."""
+        filters = options.filters
+        known = {c.chunk.chunk_id: c for c in ranked}
+        new_ids = [chunk_id for chunk_id, _ in ranking.chunks if chunk_id not in known]
+        fetched = {c.chunk_id: c for c in self.chunk_model.get_chunks(
+            new_ids, project_ids=project_ids, indexed_only=True)} if new_ids else {}
+        graph_list: List[Tuple[int, float]] = []
+        for chunk_id, score in ranking.chunks:
+            if chunk_id not in known:
+                chunk = fetched.get(chunk_id)
+                if chunk is None or (allowed is not None and chunk.document_id not in allowed) \
+                        or (filters.filters_pages and
+                            not filters.page_matches(chunk.chunk_metadata)):
+                    continue
+            graph_list.append((chunk_id, score))
+        fused = fuse_rrf([list(known), [chunk_id for chunk_id, _ in graph_list]],
+                         [1.0, options.graph.weight], options.rrf_k)
+        base_ranks = {chunk_id: rank for rank, chunk_id in enumerate(known, start=1)}
+        graph_ranks = {chunk_id: (rank, score)
+                       for rank, (chunk_id, score) in enumerate(graph_list, start=1)}
+        candidates = []
+        for chunk_id, score in fused.items():
+            candidate = known.get(chunk_id)
+            if candidate is not None:
+                candidate.base_score, candidate.base_rank = candidate.score, base_ranks[chunk_id]
+            else:
+                candidate = Candidate(fetched[chunk_id], 0.0)
+            candidate.score = score
+            if chunk_id in graph_ranks:
+                candidate.graph_rank, candidate.graph_score = graph_ranks[chunk_id]
+            candidate.graph_entities = ranking.chunk_entities.get(chunk_id, [])
+            candidates.append(candidate)
+        worst = len(known) + len(graph_list) + 1
+        candidates.sort(key=lambda c: (-c.score, min(c.base_rank or worst, c.graph_rank or worst),
+                                       c.chunk.chunk_id))
+        info = {**ranking.info, "ranked": len(graph_list),
+                "graph_only": sum(1 for c in candidates if c.base_rank is None)}
+        return candidates, info
 
     @staticmethod
     def _transform_info(options: RetrievalOptions, transform: Optional[TransformResult],

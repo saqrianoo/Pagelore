@@ -4,11 +4,12 @@ from fastapi import Request
 from starlette.datastructures import State
 
 from controllers import (AccessController, AuthController, DataController, EmbeddingController,
-                         EvaluationController, IngestController, JobController, LLMController,
+                         EvaluationController, GraphController, IngestController, JobController,
+                         LLMController,
                          ProcessController, ProjectController, RerankController,
                          RetrievalController, VectorDBController)
 from models import (AccessGroupModel, ApiKeyModel, ChunkModel, CollectionModel, DocumentModel,
-                    JobModel, ProjectModel)
+                    GraphModel, JobModel, ProjectModel)
 from stores.embeddings.EmbeddingInterface import EmbeddingInterface
 from stores.llm.LLMInterface import LLMInterface
 from stores.rerankers.RerankerInterface import RerankerInterface
@@ -83,9 +84,22 @@ def build_job_controller(state: State) -> JobController:
     """With this process's worker (``app.state.job_worker``), a queued job
     starts at once instead of at its next look at the queue."""
     worker = getattr(state, "job_worker", None)
-    return JobController(job_model=JobModel.create_instance(db_client=state.db_client),
-                         ingest_controller=build_ingest_controller(state),
-                         wake=worker.wake if worker is not None else None)
+    job_model = JobModel.create_instance(db_client=state.db_client)
+    ingest = build_ingest_controller(state)
+    return JobController(job_model=job_model, ingest_controller=ingest,
+                         wake=worker.wake if worker is not None else None,
+                         graph_controller=build_graph_controller(state, ingest.processor,
+                                                                 job_model))
+
+
+def build_graph_controller(state: State, process_controller: Optional[ProcessController] = None,
+                           job_model: Optional[JobModel] = None) -> GraphController:
+    return GraphController(
+        graph_model=GraphModel.create_instance(db_client=state.db_client),
+        process_controller=process_controller or build_process_controller(state),
+        llm_client=getattr(state, "llm_client", None),
+        job_model=job_model or JobModel.create_instance(db_client=state.db_client),
+        gliner_loader=getattr(state, "gliner_loader", None))
 
 
 # ------------------------- controllers, for routes -------------------------
@@ -143,6 +157,10 @@ def get_ingest_controller(request: Request) -> IngestController:
 
 def get_job_controller(request: Request) -> JobController:
     return build_job_controller(request.app.state)
+
+
+def get_graph_controller(request: Request) -> GraphController:
+    return build_graph_controller(request.app.state)
 
 
 def get_job_model(request: Request) -> JobModel:

@@ -107,6 +107,13 @@ class Settings(BaseSettings):
     # each chunk; longer documents send the part around the chunk.
     LLM_CONTEXT_MAX_DOCUMENT_CHARS: int = 60000
 
+    # Knowledge graph, gliner extractor (the gliner extra): the GLiNER model
+    # (a Hugging Face id or a local folder; downloaded on first use), the
+    # score an entity needs, and the device (cpu, cuda, mps).
+    GRAPH_GLINER_MODEL: str = "urchade/gliner_multi-v2.1"
+    GRAPH_GLINER_THRESHOLD: float = 0.5
+    GRAPH_GLINER_DEVICE: str = "cpu"
+
     # ========================= Metadata DB Config =========================
     # Postgres database that records each collection's embedding model (and,
     # later, documents and chunks). Docker Compose runs it; see docker/.

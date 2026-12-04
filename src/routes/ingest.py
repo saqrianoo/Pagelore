@@ -96,7 +96,9 @@ async def finish_ingest(ingest: IngestController, project: Project,
                         kind: JobKindEnum = JobKindEnum.UPLOAD) -> Tuple[str, Optional[int]]:
     """Process what was received, inline or as a background job (which
     deletes ``work_dir`` when it ends); returns the processing mode and the
-    job's id. Deletes ``work_dir`` itself unless a job will."""
+    job's id. Deletes ``work_dir`` itself unless a job will. Inline
+    processing queues the graph's automatic build (``auto_build``); a job
+    does that when it ends."""
     to_process = ingest.select_for_processing(received) if process else []
     if to_process and background:
         try:
@@ -109,6 +111,8 @@ async def finish_ingest(ingest: IngestController, project: Project,
     try:
         if to_process:
             await run_in_threadpool(ingest.process_received, project, received, chunking)
+            if jobs is not None:
+                await run_in_threadpool(jobs.queue_auto_graph_build, project.project_id)
             return "inline", None
         return "none", None
     finally:
@@ -205,7 +209,7 @@ async def ingest_urls(project_id: ProjectId, request: UrlIngestRequest, ingest: 
             raise
         report.warnings = warnings + report.warnings
         mode, _ = await finish_ingest(ingest, project, report.results, request.process, False,
-                                      options, work_dir)
+                                      options, work_dir, jobs)
     return _response(project_id, report.results, mode, report)
 
 
@@ -244,7 +248,7 @@ async def ingest_s3(project_id: ProjectId, request: S3IngestRequest, ingest: Ing
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
         mode, _ = await finish_ingest(ingest, project, report.results, request.process, False,
-                                      options, work_dir)
+                                      options, work_dir, jobs)
     return _response(project_id, report.results, mode, report)
 
 
@@ -274,5 +278,5 @@ async def sync_project(project_id: ProjectId, request: SyncRequest, ingest: Inge
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
         mode, _ = await finish_ingest(ingest, project, report.results, True, False, None,
-                                      work_dir)
+                                      work_dir, jobs)
     return _response(project_id, report.results, mode, report)

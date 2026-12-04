@@ -32,9 +32,12 @@ from typing import Callable, Dict, Iterator, List, Optional
 from .JobController import JobController, JobFailed, JobRun, JobStopped
 from .ProcessController import JobLostError
 from models import JobModel, current_job_hold, current_job_id
-from models.enums import JobStatusEnum
+from models.enums import JobKindEnum, JobStatusEnum
 
 MAINTENANCE_SECONDS = 3600
+# Jobs that add or change documents: when one finishes, a project with the
+# graph's auto_build on gets a build of the new chunks queued.
+INGESTION_KINDS = frozenset(kind.value for kind in JobKindEnum if kind != JobKindEnum.GRAPH)
 
 LOST = "it was given to another worker (its heartbeat was late) or deleted with its " \
        "project; this worker stopped."
@@ -246,7 +249,8 @@ class JobWorker:
         job_run = JobRun(job_id=job.job_id, project_id=job.project_id, kind=job.kind,
                          payload=job.payload or {}, attempts=job.attempts,
                          should_stop=lambda: self._should_stop(run),
-                         report=lambda progress: self._report(run, progress))
+                         report=lambda progress: self._report(run, progress),
+                         progress=dict(job.progress or {}))
         try:
             controller = self.make_controller()
             if run.cancel:  # cancelled while running, then released by a shutdown
@@ -279,6 +283,8 @@ class JobWorker:
                 self._runs.pop(job.job_id, None)
             if finished and controller is not None:
                 controller.discard_files(job.job_id, job.payload)
+                if job.kind in INGESTION_KINDS:
+                    controller.queue_auto_graph_build(job.project_id)
         self.logger.info(f"Job {job.job_id} ended after {time.monotonic() - started:.1f}s")
         return job.job_id
 

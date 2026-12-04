@@ -96,7 +96,7 @@ class EvaluationConfig(BaseModel):
         default_factory=dict,
         description="Options of POST /projects/{id}/retrieve except query, vector and top_k: "
                     "mode, alpha, fusion, keyword_match, rerank, filters, neighbors, "
-                    "diversity, return_parents, ...")
+                    "diversity, return_parents, query_transform, graph, ...")
 
 
 class EvaluateRequest(BaseModel):
