@@ -4,6 +4,7 @@ from pydantic import (BaseModel, ConfigDict, Field, PrivateAttr, StringConstrain
                       ValidationError, model_validator)
 
 from controllers.RetrievalController import RetrievalOptions
+from .access import RequestIdentity
 from .retrieval import RetrieveRequest
 
 # Retrieve options an evaluation config may not set: the question gives the
@@ -120,6 +121,7 @@ class EvaluateRequest(BaseModel):
 
     _resolved: List[Tuple[str, Dict[str, Any], RetrievalOptions]] = PrivateAttr(
         default_factory=list)
+    _users: List[Optional[RequestIdentity]] = PrivateAttr(default_factory=list)
 
     @model_validator(mode="after")
     def _check_configs(self):
@@ -128,7 +130,7 @@ class EvaluateRequest(BaseModel):
         if len(set(names)) != len(names):
             raise ValueError("Config names must be unique.")
         allowed = set(RetrieveRequest.model_fields) - set(NOT_CONFIG_OPTIONS)
-        resolved = []
+        resolved, users = [], []
         for config in configs:
             unknown = sorted(set(config.options) - allowed)
             if unknown:
@@ -145,12 +147,19 @@ class EvaluateRequest(BaseModel):
                 raise ValueError(f"Config '{config.name}': query_transform.history can not be "
                                  "set in an evaluation (each question is asked on its own).")
             resolved.append((config.name, config.options, request.to_options()))
+            users.append(request.user)
         self._resolved = resolved
+        self._users = users
         return self
 
     def resolved_configs(self) -> List[Tuple[str, Dict[str, Any], RetrievalOptions]]:
         """``(name, options as given, RetrievalOptions)`` per config."""
         return self._resolved
+
+    def config_users(self) -> List[Optional[RequestIdentity]]:
+        """The ``user`` each config searches as (None: every document), in
+        the order of :meth:`resolved_configs`."""
+        return self._users
 
 
 class EvaluationMetrics(BaseModel):

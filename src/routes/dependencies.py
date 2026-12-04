@@ -4,7 +4,8 @@ from fastapi import Request
 from starlette.datastructures import State
 
 from controllers import (AccessController, AuthController, DataController, EmbeddingController,
-                         EvaluationController, GraphController, IngestController, JobController,
+                         EvaluationController, GraphController, HealthController, IngestController,
+                         JobController,
                          LLMController,
                          ProcessController, ProjectController, RerankController,
                          RetrievalController, VectorDBController)
@@ -181,3 +182,11 @@ def get_auth_controller(request: Request) -> AuthController:
 def get_access_controller(request: Request) -> AccessController:
     return AccessController(
         group_model=AccessGroupModel.create_instance(db_client=get_db_client(request)))
+
+
+def get_health_controller(request: Request) -> HealthController:
+    """Built even before startup finished: a missing client is reported as
+    not connected."""
+    state = request.app.state
+    return HealthController(db_client=getattr(state, "db_client", None),
+                            vectordb_client=getattr(state, "vectordb_client", None))

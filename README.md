@@ -85,6 +85,12 @@ configuration.
   per-document cap
 - **Metadata filters** (`$eq`, `$in`, `$gte`, `$or`, ...), plus filters on
   source, file type, date and page
+- **Query transformations:** an LLM rewrites follow-ups, adds phrasings,
+  hypothetical answers (HyDE), sub-questions or synonyms, and the result
+  lists are fused
+- **Knowledge graph (graph RAG):** entities and relations extracted by an
+  LLM, GLiNER or rules; a Personalized PageRank walk finds chunks the
+  query never names
 - Search across several projects at once
 - **Evaluation:** generate test questions and compare search settings on
   your own data (hit rate, MRR, nDCG, recall, precision, latency)
@@ -119,7 +125,10 @@ configuration.
 - **Stale detection and reindexing** after you change the vector DB or the
   embedding model
 - **API keys** with `read`, `write` and `admin` scopes, optionally limited
-  to some projects, with expiry and revocation
+  to some projects or bound to one user, with expiry and revocation
+- **Document permissions:** per-document access lists of users and groups,
+  stored access groups for sync jobs, and searches that only see what the
+  user may see
 - Protection against server-side request forgery (SSRF) for URL imports,
   and S3 credentials kept on the server
 - Docker Compose setup, Python 3.10 to 3.15, and a test suite that runs
@@ -659,6 +668,13 @@ The response also has:
 | `return_parents` | Return the parent chunk of each match, for documents chunked with `parent_chunk_size` (default on) |
 | `candidates` | How many records to fetch from each list (vector DB, keyword index) before filtering (default: derived from the other options, at most 500) |
 | `rerank`, `rerank_candidates`, `rerank_threshold` | Rescore the best candidates with the reranker; see [Reranking](#reranking) |
+| `query_transform` | Have the LLM write better queries first (`rewrite`, `multi_query`, `hyde`, `decompose`, `step_back`, `expand`); see [Query transformations](#query-transformations) |
+| `graph` | Fuse in a knowledge graph ranking (`{}` for the defaults); see [Knowledge graph](#knowledge-graph) |
+| `user` | Search only what this user may see: `{"id": ..., "groups": [...]}`; see [Document permissions](#document-permissions) |
+
+The [API reference](https://saqrianoo.github.io/Pagelore/reference/api/retrieval/) lists every option
+with its allowed values and default, and more (`alpha`, `fusion`, `rrf_k`,
+`keyword_match`, ...).
 
 `POST /api/v1/retrieve` takes the same options plus `project_ids`, and ranks
 the results from several projects together. A project whose index does not
@@ -825,6 +841,65 @@ curl -X POST localhost:8000/api/v1/rerank -H 'Content-Type: application/json' \
 It returns `[{index, score}]`, best first (`return_documents: true` adds
 the text), for up to 1000 documents per request.
 
+### Query transformations
+
+A user's question is often a poor search query: a follow-up ("and how much
+is it?"), other words than the documents use, or two questions in one.
+With `query_transform`, the [LLM](#llm-optional) writes better queries in
+one call; each is searched and the lists are fused with RRF.
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: application/json' \
+     -d '{"query": "and how much is it?", "mode": "hybrid",
+          "query_transform": {"kinds": ["rewrite", "multi_query"], "variants": 2,
+            "history": [{"role": "user", "content": "Tell me about the X200 router"}]}}'
+```
+
+| Kind | What the LLM writes |
+|---|---|
+| `rewrite` | One standalone query, resolving references to the `history`. It replaces the query unless `include_original` is `true` |
+| `multi_query` | `variants` other phrasings (default 3, at most 10) |
+| `hyde` | `hypothetical_documents` passages that could answer it, searched in the vector index (default 1, at most 5) |
+| `decompose` | Up to `max_sub_questions` simple sub-questions (default 4) |
+| `step_back` | One more general background question |
+| `expand` | Key terms with synonyms, searched in the keyword index |
+
+`fallback: true` searches the query as given when the LLM fails, instead of
+returning 502. The response's `query_transform` shows the queries searched
+and the tokens used.
+See [Query transformations](https://saqrianoo.github.io/Pagelore/retrieval/query-transformations/).
+
+### Knowledge graph
+
+Some answers sit in chunks that share no words with the question. A
+project's knowledge graph links them: Pagelore extracts the entities each
+chunk names and the relations between them, and at query time a
+Personalized PageRank walk from the entities in the query and the best
+search results adds the chunks it reaches. Results are still chunks with
+citations. The approach follows HippoRAG.
+
+```bash
+# Turn it on, build it (a background job), then search with it
+curl -X PATCH localhost:8000/api/v1/projects/1 -H 'Content-Type: application/json' \
+     -d '{"graph": {"enabled": true, "extractor": "llm"}}'
+curl -X POST localhost:8000/api/v1/projects/1/graph/build -H 'Content-Type: application/json' -d '{}'
+curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: application/json' \
+     -d '{"query": "Where did Marie Curie work?", "mode": "hybrid", "graph": {}}'
+```
+
+| Extractor | |
+|---|---|
+| `llm` | Entities, typed relations and descriptions, written by the configured LLM. The best quality; costs tokens |
+| `gliner` | Typed entities from a local GLiNER model (the `gliner` extra), linked when they share a sentence. No LLM |
+| `rules` | Capitalized names, acronyms, quoted terms and code identifiers, linked when they share a sentence. No model at all |
+
+Re-processed and deleted documents drop their part of the graph at once;
+a build only extracts new chunks (`rebuild: true` extracts all again), and
+`auto_build` queues one after each ingestion that leaves chunks to extract. `graph` in a retrieve request
+takes `weight`, `seed_chunks`, `entity_seeds`, `hops` and `damping`. The
+graph can also be browsed: entities, their mentions, neighbourhoods and
+relations. See [Knowledge graph](https://saqrianoo.github.io/Pagelore/retrieval/graph/).
+
 ## LLM (optional)
 
 Pagelore can use an LLM for its own internal work: writing
@@ -919,6 +994,8 @@ curl -X POST localhost:8000/api/v1/projects/1/evaluate -H 'Content-Type: applica
 
 A config takes every option of `/retrieve` except `query`, `vector` and
 `top_k`. Without `configs`, it compares `vector`, `keyword` and `hybrid`.
+A config with a `user` (`{"id": "ana@acme.com"}`) searches only what that
+user may see, so you can measure retrieval as a given user.
 Each query is embedded once and shared by the configs. Evaluation itself
 needs no LLM.
 
@@ -1102,14 +1179,44 @@ curl -X POST localhost:8000/api/v1/auth/keys -H "Authorization: Bearer $ADMIN_AP
 Requests send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
 `read` keys can search, `write` keys can also change projects and
 documents, and `admin` keys can also manage keys and the raw vector DB API.
-A key limited to projects gets 403 on any other project. The health check
-`GET /api/v1/` stays public.
+A key limited to projects gets 403 on any other project. The health checks
+`GET /api/v1/` and `GET /api/v1/health` stay public.
+
+### Document permissions
+
+Documents can carry an access list. Searches and reads made for a user then
+see only the public documents and the ones the user, or one of their
+groups, is listed on:
+
+```bash
+# Upload a document that only ana and the legal group may see
+curl -X POST localhost:8000/api/v1/projects/1/documents -H "Authorization: Bearer $KEY" \
+     -F files=@contract.pdf -F access='{"users": ["ana@acme.com"], "groups": ["legal"]}'
+
+# Search as ana: her stored groups are added, plus the groups you send
+curl -X POST localhost:8000/api/v1/projects/1/retrieve -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "termination clause", "user": {"id": "ana@acme.com", "groups": ["staff"]}}'
+```
+
+- `access` is accepted by every upload and import, by `PATCH` on a
+  document, and in bulk by `PUT /projects/{id}/documents/access`.
+- **Access groups** (`PUT /access/groups/{name}` with the full member list)
+  are made for sync jobs from Google Drive, Confluence or your identity
+  provider. Groups can also be sent with each request.
+- A `read` key created with a `user_id` is **bound to that user**: every
+  request made with it sees only what that user may see, so it can be
+  handed to an end-user app.
+
+See [Document permissions](https://saqrianoo.github.io/Pagelore/configuration/permissions/).
 
 ## API reference
 
-Everything lives under `/api/v1`. The OpenAPI docs at `/docs` show every
-request and response schema. With authentication on, every endpoint except
-`GET /` needs an API key.
+Everything lives under `/api/v1`. The **[API reference](https://saqrianoo.github.io/Pagelore/reference/api/)**
+describes every endpoint: each parameter with its allowed values and
+default, the response, the errors and examples. The OpenAPI docs at `/docs`
+on a running server show every request and response schema too. With
+authentication on, every endpoint except `GET /` and `GET /health` needs an API key.
 
 <details open>
 <summary><b>Projects and documents</b></summary>
@@ -1117,15 +1224,16 @@ request and response schema. With authentication on, every endpoint except
 | Endpoint | |
 |---|---|
 | `POST/GET /projects` | Create or list projects |
-| `GET/PATCH/DELETE /projects/{id}` | Get, update (chunking, `text_search_language`) or delete a project, with its collection |
+| `GET/PATCH/DELETE /projects/{id}` | Get, update (chunking, `text_search_language`, `graph`) or delete a project, with its collection |
 | `POST /projects/{id}/documents` | Upload files (multipart; ZIP and TAR archives are expanded) |
 | `POST /projects/{id}/documents/text` | Text, Markdown, HTML or JSON in the request body |
 | `POST /projects/{id}/documents/url` | Web pages or files by URL, optionally crawling a site |
 | `POST /projects/{id}/documents/s3` | S3 objects under a prefix, or by key |
 | `POST /projects/{id}/sync` | Re-read web and S3 documents and re-index what changed |
-| `GET /projects/{id}/documents` | List documents (filter by `status`, `stale`, `source`, `external_id`, `metadata`) |
+| `GET /projects/{id}/documents` | List documents (filter by `status`, `stale`, `source`, `external_id`, `metadata`; `user` and `groups` list what that user may see) |
 | `GET /projects/{id}/documents/{doc}` | Get a document (`with_sections=true` adds the extracted text) |
-| `PATCH /projects/{id}/documents/{doc}` | Change a document's metadata or `external_id` |
+| `PATCH /projects/{id}/documents/{doc}` | Change a document's metadata, `external_id` or `access` |
+| `PUT /projects/{id}/documents/access` | Set the `access` of up to 1000 documents, by `document_id` or `external_id` |
 | `DELETE /projects/{id}/documents/{doc}` | Delete a document with its chunks, vectors and file |
 | `POST /projects/{id}/documents/{doc}/process` | Re-chunk with other options (`reload=true` re-extracts from the kept file) |
 | `POST /projects/{id}/documents/{doc}/preview` | Show how other options would chunk a stored document |
@@ -1146,6 +1254,13 @@ request and response schema. With authentication on, every endpoint except
 |---|---|
 | `POST /projects/{id}/retrieve` | The most relevant chunks of a project, with citations |
 | `POST /retrieve` | The same, across several projects (`project_ids`) |
+| `GET /projects/{id}/graph` | Knowledge graph settings, size and chunks not extracted yet |
+| `POST /projects/{id}/graph/build` | Extract entities and relations (a background job by default; `rebuild: true` extracts everything again) |
+| `DELETE /projects/{id}/graph` | Delete the graph |
+| `GET /projects/{id}/graph/entities` | Search entities (`q`, `type`), most mentioned first |
+| `GET /projects/{id}/graph/entities/{entity}` | An entity, the chunks naming it and its related entities |
+| `GET /projects/{id}/graph/entities/{entity}/subgraph` | Its neighbourhood (`hops`, `limit`), to draw |
+| `GET /projects/{id}/graph/relations` | Relations, of an entity or a document |
 | `POST /rerank` | Rerank any list of texts with the configured reranker |
 | `GET /rerank/model` | The configured reranker |
 | `GET /llm/model` | The configured LLM |
@@ -1160,10 +1275,24 @@ request and response schema. With authentication on, every endpoint except
 
 | Endpoint | |
 |---|---|
-| `POST /auth/keys` | Create a key (`name`, `scope`, optional `project_ids`, `expires_in_days`); the key is shown once |
+| `POST /auth/keys` | Create a key (`name`, `scope`, optional `project_ids`, `expires_in_days`, `user_id`); the key is shown once |
 | `GET /auth/keys` | List keys, without the keys themselves |
 | `GET/DELETE /auth/keys/{id}` | Get or revoke a key |
 | `GET /auth/me` | What the current key can do |
+
+</details>
+
+<details>
+<summary><b>Access groups (admin)</b></summary>
+
+| Endpoint | |
+|---|---|
+| `PUT /access/groups/{name}` | Create or update a group; `members` replaces its users |
+| `GET /access/groups` | List groups with their member counts |
+| `GET/DELETE /access/groups/{name}` | Get a group with its members, or delete it |
+| `POST /access/groups/{name}/members` | Add users |
+| `POST /access/groups/{name}/members/remove` | Remove users |
+| `GET /access/users/{user_id}/groups` | The stored groups a user is in |
 
 </details>
 
@@ -1182,7 +1311,8 @@ request and response schema. With authentication on, every endpoint except
 | `POST /vectordb/collections/{name}/records` | Insert records from `text` or precomputed `vector`s |
 | `POST /vectordb/collections/{name}/search` | Search by `text` or `vector`, with filters |
 | `POST /vectordb/collections/{name}/records/delete` | Delete records by id or by filters |
-| `GET /` | App name and version (health check) |
+| `GET /` | App name and version (liveness check) |
+| `GET /health` | Readiness: Postgres and the vector DB answer (200), or not (503) |
 
 </details>
 

@@ -2,11 +2,12 @@
 
 <div class="grid cards" markdown>
 
--   :material-api:{ .lg .middle } **[API endpoints](api.md)**
+-   :material-api:{ .lg .middle } **[API reference](api.md)**
 
     ---
 
-    Every endpoint, grouped, with the status codes it returns.
+    Every endpoint and every parameter: allowed values, defaults,
+    responses, errors and examples.
 
 -   :material-file-tree:{ .lg .middle } **[Project structure](project-structure.md)**
 

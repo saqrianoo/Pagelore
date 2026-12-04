@@ -133,7 +133,18 @@ nav:
       - Database migrations: configuration/migrations.md
   - Reference:
       - reference/index.md
-      - API endpoints: reference/api.md
+      - API reference:
+          - reference/api.md
+          - Shared options: reference/api/common.md
+          - Projects: reference/api/projects.md
+          - Adding documents: reference/api/ingestion.md
+          - Documents: reference/api/documents.md
+          - Retrieval and reranking: reference/api/retrieval.md
+          - Knowledge graph: reference/api/graph.md
+          - Jobs: reference/api/jobs.md
+          - Authentication and access: reference/api/auth.md
+          - LLM and evaluation: reference/api/llm-evaluation.md
+          - Data, embeddings and vector DB: reference/api/building-blocks.md
       - Project structure: reference/project-structure.md
       - Limitations: reference/limitations.md
   - Development:

@@ -139,5 +139,7 @@ the model with Ollama, Text Embeddings Inference (TEI) or vLLM instead.
 `host.docker.internal` reaches servers running on the host, for example
 `EMBEDDING_URL="http://host.docker.internal:11434"` for Ollama.
 
-The container's health check calls `GET /api/v1/`. The first start can take
+The container's health check calls `GET /api/v1/`. `GET /api/v1/health` also
+checks that Postgres and the vector DB answer (503 when not), for a load
+balancer or a readiness probe. The first start can take
 a few minutes while the embedding model downloads.

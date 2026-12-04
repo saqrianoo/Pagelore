@@ -34,7 +34,7 @@ curl -H "Authorization: Bearer $PAGELORE_KEY" http://localhost:8000/api/v1/proje
 curl -H "X-API-Key: $PAGELORE_KEY" http://localhost:8000/api/v1/projects
 ```
 
-`GET /api/v1/` (the health check) and the `/docs` page stay public. On
+`GET /api/v1/` and `GET /api/v1/health` (the health checks) and the `/docs` page stay public. On
 `/docs`, click **Authorize** to send a key with every request you try.
 
 !!! warning "Startup fails when no one could get in"
