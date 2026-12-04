@@ -60,7 +60,11 @@ def test_auth_off_allows_everything(api):
 
 
 def test_a_key_is_required(auth):
-    assert auth.status("GET", "/") == 200  # the health check stays public
+    assert auth.status("GET", "/") == 200  # the liveness and health checks stay public
+    health = auth.client.get(f"{V1}/health")
+    assert health.status_code == 200, health.text
+    assert health.json()["status"] == "ok"
+    assert set(health.json()["checks"]) == {"database", "vector_db"}
     response = auth.client.get(f"{V1}/projects")
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"

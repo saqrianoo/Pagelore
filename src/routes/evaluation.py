@@ -2,9 +2,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path
 
+from controllers import AccessController
 from controllers.EvaluationController import EvaluationController
-from .auth import Authorize
-from .dependencies import get_evaluation_controller
+from .auth import Authorize, CurrentPrincipal
+from .dependencies import get_access_controller, get_evaluation_controller
 from .errors import ingestion_http_errors
 from .schemas.evaluation import (EvaluateRequest, EvaluateResponse, QuestionsRequest,
                                  QuestionsResponse)
@@ -16,6 +17,7 @@ evaluation_router = APIRouter(
 )
 
 Evaluator = Annotated[EvaluationController, Depends(get_evaluation_controller)]
+Permissions = Annotated[AccessController, Depends(get_access_controller)]
 ProjectId = Annotated[int, Path(ge=1)]
 
 
@@ -47,12 +49,18 @@ async def generate_questions(project_id: ProjectId, request: QuestionsRequest,
                409: {"description": "The project's index can not be searched, or reranking "
                                     "was asked for but no reranker is configured."},
                502: {"description": "The embedding provider or the reranker failed."}})
-async def evaluate(project_id: ProjectId, request: EvaluateRequest, evaluator: Evaluator):
+async def evaluate(project_id: ProjectId, request: EvaluateRequest, evaluator: Evaluator,
+                   permissions: Permissions, principal: CurrentPrincipal):
     """Run each question through retrieval with each config and report
     hit rate, MRR, nDCG, recall and precision at ``top_k``, with latency,
     to compare modes, rerankers, chunking or contextual chunks on your own
-    data. Needs no LLM."""
+    data. Needs no LLM. A config with a ``user`` searches only the
+    documents that user may see."""
     with ingestion_http_errors("Evaluate"):
+        viewers = [await permissions.viewer(principal, user.id if user else None,
+                                            user.groups if user else None)
+                   for user in request.config_users()]
         return await evaluator.evaluate(
             project_id, [q.model_dump() for q in request.questions],
-            request.resolved_configs(), request.top_k, request.min_overlap, request.details)
+            request.resolved_configs(), request.top_k, request.min_overlap, request.details,
+            viewers=viewers)

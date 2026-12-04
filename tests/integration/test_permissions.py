@@ -142,6 +142,29 @@ def test_retrieval_sees_only_what_the_user_may(api, corpus, mode):
                   filters={"external_ids": ["ana.txt", "legal.txt"]}) == ["ana.txt"]
 
 
+
+def test_evaluation_searches_as_each_configs_user(api, corpus):
+    pid, ids = corpus
+    # The hidden draft answers the question; only an unrestricted search finds it.
+    question = {"id": "draft", "query": "budget",
+                "relevant": [{"document_id": ids["nobody"]}]}
+    report = call(api, "POST", f"/projects/{pid}/evaluate", json={
+        "questions": [question], "top_k": 20, "details": "all",
+        "configs": [{"name": "everyone", "options": {"mode": "vector"}},
+                    {"name": "ana", "options": {"mode": "vector",
+                                                "user": {"id": "ana@acme.com"}}},
+                    {"name": "legal", "options": {"mode": "vector",
+                                                  "user": {"groups": ["legal"]}}}]})
+    configs = {c["name"]: c for c in report["configs"]}
+    seen = {name: sorted({r["file_name"] for r in c["details"][0]["results"]})
+            for name, c in configs.items()}
+    assert seen == {"everyone": ["ana.txt", "hidden.txt", "legal.txt", "public.txt"],
+                    "ana": ["ana.txt", "public.txt"],
+                    "legal": ["legal.txt", "public.txt"]}
+    assert configs["everyone"]["metrics"]["hit_rate"] == 1.0
+    assert configs["ana"]["metrics"]["hit_rate"] == 0.0
+    assert configs["legal"]["metrics"]["hit_rate"] == 0.0
+
 def test_retrieval_across_projects_and_bad_identities(api, corpus):
     pid, _ = corpus
     other = api.create_project("other")["project_id"]

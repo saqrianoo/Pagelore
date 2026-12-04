@@ -31,3 +31,4 @@ from .JobWorker import JobWorker
 from .AccessController import AccessController, AccessDeniedError, GroupNotFoundError
 from .GraphController import (EntityNotFoundError, GraphBuildRunningError, GraphController,
                               GraphNotEnabledError, GraphRanking)
+from .HealthController import HealthController

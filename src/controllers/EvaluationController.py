@@ -13,6 +13,7 @@ from .BaseController import BaseController
 from .LLMController import LLMNotConfiguredError
 from .ProjectController import ProjectNotFoundError
 from .RetrievalController import RetrievalController, RetrievalOptions, format_citation
+from models.access import Viewer
 from models.db_schemes import DataChunk
 from stores.llm.LLMInterface import LLMError, LLMInterface
 
@@ -354,9 +355,10 @@ class EvaluationController(BaseController):
 
     async def evaluate(self, project_id: int, questions: List[dict],
                        configs: List[Tuple[str, Dict[str, Any], RetrievalOptions]],
-                       top_k: int, min_overlap: float = 0.5, details: str = "misses") -> dict:
+                       top_k: int, min_overlap: float = 0.5, details: str = "misses",
+                       viewers: Optional[Sequence[Optional[Viewer]]] = None) -> dict:
         return await run_in_threadpool(self.evaluate_sync, project_id, questions, configs,
-                                       top_k, min_overlap, details)
+                                       top_k, min_overlap, details, viewers)
 
     def _gold_items(self, project_id: int, questions: List[dict],
                     warnings: List[str]) -> List[List[GoldItem]]:
@@ -392,8 +394,14 @@ class EvaluationController(BaseController):
 
     def evaluate_sync(self, project_id: int, questions: List[dict],
                       configs: List[Tuple[str, Dict[str, Any], RetrievalOptions]],
-                      top_k: int, min_overlap: float = 0.5, details: str = "misses") -> dict:
+                      top_k: int, min_overlap: float = 0.5, details: str = "misses",
+                      viewers: Optional[Sequence[Optional[Viewer]]] = None) -> dict:
+        """``viewers``: per config, the identity it searches as (None: every
+        document), in the order of ``configs``."""
         started = time.perf_counter()
+        viewers = list(viewers) if viewers is not None else [None] * len(configs)
+        if len(viewers) != len(configs):
+            raise ValueError("viewers must have one entry per config.")
         self._project(project_id)
         warnings: List[str] = []
         golds = self._gold_items(project_id, questions, warnings)
@@ -407,10 +415,11 @@ class EvaluationController(BaseController):
         for number, (question, gold) in enumerate(zip(questions, golds), start=1):
             query = question["query"]
             vector = self.retrieval._query_vector(query, None) if uses_vectors else None
-            for (name, _, options), run in zip(configs, runs):
+            for (name, _, options), viewer, run in zip(configs, viewers, runs):
                 begun = time.perf_counter()
                 response = self.retrieval.retrieve_sync(
-                    [project_id], query, vector if options.uses_vectors else None, options)
+                    [project_id], query, vector if options.uses_vectors else None, options,
+                    viewer=viewer)
                 run["latencies"].append((time.perf_counter() - begun) * 1000)
                 run["warnings"].update(response.get("warnings") or ())
                 transform = response.get("query_transform")

@@ -150,6 +150,17 @@ def test_config_validation():
                                                                   "alpha": 0.3}}])
     (name, raw, options), = request.resolved_configs()
     assert raw == {"mode": "hybrid", "alpha": 0.3} and options.top_k == 3
+    assert request.config_users() == [None]
+
+
+def test_config_user_is_kept():
+    request = EvaluateRequest(questions=[QUESTION], configs=[
+        {"name": "everyone", "options": {"mode": "vector"}},
+        {"name": "ana", "options": {"mode": "vector",
+                                    "user": {"id": "ana@acme.com", "groups": ["legal"]}}}])
+    everyone, ana = request.config_users()
+    assert everyone is None
+    assert ana.id == "ana@acme.com" and ana.groups == ["legal"]
 
 
 def test_relevant_item_validation():
@@ -184,7 +195,7 @@ class FakeRetrieval:
 
     def __init__(self, rankings):
         self.rankings = rankings
-        self.calls, self.embedded = [], []
+        self.calls, self.embedded, self.viewers = [], [], []
         self.chunk_model = SimpleNamespace(
             get_chunks=lambda ids, project_id=None: [CHUNKS[i] for i in ids if i in CHUNKS],
             get_sample_chunk_ids=lambda project_id, document_ids, min_chars: [
@@ -200,8 +211,9 @@ class FakeRetrieval:
         self.embedded.append(query)
         return [0.1, 0.2]
 
-    def retrieve_sync(self, project_ids, query, vector, options):
+    def retrieve_sync(self, project_ids, query, vector, options, viewer=None):
         self.calls.append((query, vector, options.mode))
+        self.viewers.append(viewer)
         ids = self.rankings.get((query, options.mode), [])
         return {"warnings": ["w"] if options.mode == "keyword" else [], "results": [
             {"rank": rank, "score": 1.0 / rank, "chunk_id": i, "document_id":
@@ -334,10 +346,21 @@ def app():
     main.app.dependency_overrides.clear()
 
 
+class FakeAccess:
+    """Resolves a request's user to a viewer, as AccessController does
+    (without stored groups)."""
+
+    async def viewer(self, principal, user_id=None, groups=None):
+        if user_id is None and groups is None:
+            return None
+        return SimpleNamespace(user_id=user_id, groups=tuple(groups or ()))
+
+
 def use_controller(app, controller):
-    from routes.dependencies import get_evaluation_controller
+    from routes.dependencies import get_access_controller, get_evaluation_controller
 
     app.dependency_overrides[get_evaluation_controller] = lambda: controller
+    app.dependency_overrides[get_access_controller] = lambda: FakeAccess()
 
 
 def test_api_questions_without_an_llm(app):
@@ -368,3 +391,19 @@ def test_api_rejects_a_bad_config(app):
     response = TestClient(app).post("/api/v1/projects/1/evaluate", json={
         "questions": [QUESTION], "configs": [{"name": "x", "options": {"query": "q"}}]})
     assert response.status_code == 422 and "unknown option" in response.text
+
+
+def test_api_evaluates_each_config_as_its_user(app):
+    retrieval = FakeRetrieval({("Q?", "vector"): [1]})
+    use_controller(app, EvaluationController(retrieval))
+    question = {"query": "Q?", "relevant": [{"chunk_id": 1}]}
+    response = TestClient(app).post("/api/v1/projects/1/evaluate", json={
+        "questions": [question],
+        "configs": [{"name": "everyone", "options": {"mode": "vector"}},
+                    {"name": "ana", "options": {"mode": "vector",
+                                                "user": {"id": "ana@acme.com"}}}]})
+    assert response.status_code == 200, response.text
+    everyone, ana = retrieval.viewers
+    assert everyone is None
+    assert ana.user_id == "ana@acme.com"
+    assert response.json()["configs"][1]["options"]["user"] == {"id": "ana@acme.com"}
