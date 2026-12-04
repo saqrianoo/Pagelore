@@ -9,7 +9,7 @@ from .DocumentModel import visible_to
 from .db_schemes import (DataChunk, Document, GraphChunk, GraphEntity, GraphMention,
                          GraphRelation)
 from .enums import DocumentStatusEnum
-from stores.graph.extraction import Extraction
+from stores.graph.extraction import MAX_NAME_VARIANTS, Extraction, name_runs, variant_keys
 
 
 def _visible(principals: Optional[Sequence[str]]) -> list:
@@ -103,7 +103,8 @@ class GraphModel(BaseDataModel):
         entities = sorted(extraction.entities, key=lambda e: e.key)
         statement = insert(GraphEntity).values([
             {"project_id": project_id, "name": self.strip_nul(e.name),
-             "normalized_name": self.strip_nul(e.key), "entity_type": e.entity_type}
+             "normalized_name": self.strip_nul(e.key), "entity_type": e.entity_type,
+             "name_runs": name_runs(self.strip_nul(e.key))}
             for e in entities])
         statement = statement.on_conflict_do_update(
             constraint="uq_graph_entities_name",
@@ -337,6 +338,77 @@ class GraphModel(BaseDataModel):
             ).all()
         return [{"entity_id": r.entity_id, "project_id": r.project_id, "name": r.name,
                  "key": r.normalized_name, "type": r.entity_type} for r in rows]
+
+    @staticmethod
+    def _containers(session, project_ids: Sequence[int], keys: Sequence[str]
+                    ) -> Dict[Tuple[int, str], List[int]]:
+        """``(project_id, key) -> entities`` whose name contains the key
+        (as a run of words), for the keys contained in at most
+        ``MAX_NAME_VARIANTS`` names of the project (more: a common word)."""
+        if not keys or not project_ids:
+            return {}
+        runs = (
+            select(GraphEntity.entity_id, GraphEntity.project_id,
+                   func.unnest(GraphEntity.name_runs).label("run"))
+            .where(GraphEntity.project_id.in_(list(project_ids)),
+                   GraphEntity.name_runs.overlap(list(keys)))
+        ).subquery()
+        counted = (
+            select(runs.c.entity_id, runs.c.project_id, runs.c.run,
+                   func.count().over(partition_by=(runs.c.project_id, runs.c.run)).label("n"))
+            .where(runs.c.run.in_(list(keys)))
+        ).subquery()
+        found: Dict[Tuple[int, str], List[int]] = {}
+        for entity_id, project_id, run in session.execute(
+                select(counted.c.entity_id, counted.c.project_id, counted.c.run)
+                .where(counted.c.n <= MAX_NAME_VARIANTS)).all():
+            found.setdefault((project_id, run), []).append(entity_id)
+        return found
+
+    def match_partial(self, project_ids: Sequence[int], keys: Sequence[str]) -> List[dict]:
+        """The projects' entities whose longer name contains one of
+        ``keys`` ("vera 2 trial" for "vera 2"), ``key`` being the one it
+        contains; keys found in many names are skipped."""
+        with self.db_client() as session:
+            found = self._containers(session, project_ids, keys)
+            info = self._entities(session, {e for ids in found.values() for e in ids})
+        return [{"entity_id": e, "project_id": project_id, "name": info[e]["name"],
+                 "key": key, "type": info[e]["type"]}
+                for (project_id, key), ids in found.items() for e in ids if e in info]
+
+    def name_variants(self, entity_ids: Sequence[int]) -> List[Tuple[int, int]]:
+        """``(entity, variant)`` pairs linking each entity to the other
+        names of its project that contain it or that it contains
+        ("colossus" and "colossus computer"), when the shorter name is not
+        a common word (found in many names)."""
+        if not entity_ids:
+            return []
+        with self.db_client() as session:
+            rows = session.execute(
+                select(GraphEntity.entity_id, GraphEntity.project_id,
+                       GraphEntity.normalized_name)
+                .where(GraphEntity.entity_id.in_(list(entity_ids)))).all()
+            shorter = {r.entity_id: variant_keys(r.normalized_name) for r in rows}
+            project_ids = sorted({r.project_id for r in rows})
+            keys = sorted({r.normalized_name for r in rows} |
+                          {k for runs in shorter.values() for k in runs})
+            containers = self._containers(session, project_ids, keys)
+            wanted = sorted({k for (_, k) in containers if any(
+                k in runs for runs in shorter.values())})
+            by_name = {(r.project_id, r.normalized_name): r.entity_id for r in session.execute(
+                select(GraphEntity.entity_id, GraphEntity.project_id,
+                       GraphEntity.normalized_name)
+                .where(GraphEntity.project_id.in_(project_ids),
+                       GraphEntity.normalized_name.in_(wanted))).all()} if wanted else {}
+        pairs: Dict[Tuple[int, int], None] = {}
+        for row in rows:
+            for longer in containers.get((row.project_id, row.normalized_name), ()):
+                pairs[(row.entity_id, longer)] = None
+            for key in shorter[row.entity_id]:
+                variant = by_name.get((row.project_id, key))
+                if variant is not None and (row.project_id, key) in containers:
+                    pairs[(row.entity_id, variant)] = None
+        return [pair for pair in pairs if pair[0] != pair[1]]
 
     def mentions_of_entities(self, entity_ids: Sequence[int],
                              principals: Optional[Sequence[str]],

@@ -8,7 +8,8 @@ from routes.schemas.data import GraphSettingsRequest
 from routes.schemas.retrieval import GraphRetrievalModel, RetrieveRequest
 from stores.graph import gliner_extractor
 from stores.graph.extraction import (ExtractionBuilder, is_valid_key, longest_matches,
-                                     normalize_name, pairs, query_name_spans, sentences)
+                                     name_runs, normalize_name, pairs, partial_name_spans,
+                                     query_name_spans, sentences, variant_keys)
 from stores.graph.gliner_extractor import (GlinerExtractor, GlinerModelError,
                                            GlinerNotInstalledError, windows)
 from stores.graph.llm_extractor import ChunkText, LLMExtractor, extraction_from_reply
@@ -27,6 +28,12 @@ from fakes import make_fake_llm
     ("Marie-Curie", "marie curie"),
     ("ＡＢＣ Corp", "abc corp"),       # NFKC
     ("The", "the"),                   # one word: the article stays
+    ("Dr. Mona Fawzy", "mona fawzy"),  # titles go
+    ("Prof. Dr. Ada Lovelace", "ada lovelace"),
+    ("المهندسة نادية فؤاد", "نادية فؤاد"),
+    ("د. أحمد زويل", "أحمد زويل"),
+    ("Dr.", "dr"),                    # nothing left after it: the title stays
+    ("Professor of Medicine", "professor of medicine"),  # a title before "of" stays
     ("", ""),
     ("...", ""),
 ])
@@ -52,6 +59,36 @@ def test_query_spans_prefer_the_longest_match():
     spans = query_name_spans("America and the Bank of America")
     assert sorted(longest_matches(spans, ["america", "bank of america"])) == \
         ["america", "bank of america"]
+
+
+def test_name_runs_and_variant_keys():
+    assert name_runs("colossus") == []
+    assert name_runs("2019 champions league final") == [
+        "2019", "2019 champions", "2019 champions league", "champions",
+        "champions league", "champions league final", "league", "league final", "final"]
+    assert len(max(name_runs("a b c d e f g h"), key=len).split()) == 6
+    # The shorter names worth a variant link: valid, three characters or more.
+    assert variant_keys("2019 champions league final") == [
+        "2019 champions", "2019 champions league", "champions", "champions league",
+        "champions league final", "league", "league final", "final"]
+    assert variant_keys("vera 2 trial") == ["vera", "vera 2", "2 trial", "trial"]
+    assert variant_keys("محطة بنبان للطاقة الشمسية")[:2] == ["محطة", "محطة بنبان"]
+
+
+def test_partial_name_spans():
+    query = "What did the VERA-2 study find about Mona Fawzy and the computer?"
+    spans = query_name_spans(query)
+    partial = partial_name_spans(query, spans, taken=["mona fawzy"])
+    # A capital or a digit, or two words or more.
+    assert "vera 2" in partial and "vera" in partial and "2 study" in partial
+    assert "study" not in partial and "computer" not in partial
+    # Not inside an exact match, nor shorter than three characters.
+    assert not any("mona" in key or "fawzy" in key for key in partial)
+    assert all(len(key) >= 3 for key in partial)
+    # Arabic has no capitals: two words or more.
+    query = "ماذا بنت محطة بنبان؟"
+    partial = partial_name_spans(query, query_name_spans(query), taken=[])
+    assert "محطة بنبان" in partial and "بنبان" not in partial
 
 
 def test_sentences_and_pairs():
@@ -269,6 +306,8 @@ def test_graph_settings():
 
 def test_graph_retrieval_options():
     assert GraphRetrievalOptions().hops == 2
+    # The API default and the options default stay the same.
+    assert GraphRetrievalOptions().seed_chunks == GraphRetrievalModel().seed_chunks == 1
     for bad in ({"weight": 0}, {"seed_chunks": 51}, {"damping": 1.0}, {"hops": 4},
                 {"seed_chunks": 0, "entity_seeds": False}):
         with pytest.raises(ValueError):

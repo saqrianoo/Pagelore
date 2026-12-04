@@ -14,7 +14,19 @@ MAX_RELATION_CHARS = 128
 MAX_NAME_WORDS = 6
 
 LEADING_ARTICLES = frozenset({"the", "a", "an"})
+# Titles dropped from the start of a name ("Dr. Mona Fawzy", "المهندسة نادية
+# فؤاد" are the same person as "Mona Fawzy", "نادية فؤاد"). Case-folded,
+# without their dot.
+LEADING_TITLES = frozenset("""
+dr mr mrs ms mx miss prof professor sir dame eng
+د الدكتور الدكتورة المهندس المهندسة الأستاذ الأستاذة الاستاذ الاستاذة السيد السيدة الشيخ
+""".split())
+# Name variants: a name contained in at most this many longer names of a
+# project is linked to them ("Colossus" and "Colossus computer"); one in
+# more is a common word ("league", "station"), not a variant.
+MAX_NAME_VARIANTS = 8
 _POSSESSIVE = re.compile(r"['’]s\b")
+_POSSESSIVE_ANY_CASE = re.compile(r"['’][sS]\b")
 _NON_WORD = re.compile(r"[\W_]+")
 
 # Words that are never an entity on their own (sentence starts, pronouns,
@@ -35,8 +47,8 @@ via within without first second new see figure table section chapter page note n
 
 def normalize_name(name: str) -> str:
     """The key that makes names one entity: NFKC, case-folded,
-    possessives, punctuation and a leading article dropped, spaces
-    collapsed. Empty when nothing is left."""
+    possessives, punctuation, a leading article and leading titles ("Dr.",
+    "المهندسة") dropped, spaces collapsed. Empty when nothing is left."""
     if not name:
         return ""
     text = unicodedata.normalize("NFKC", name).casefold()
@@ -44,7 +56,30 @@ def normalize_name(name: str) -> str:
     words = _NON_WORD.sub(" ", text).split()
     if len(words) > 1 and words[0] in LEADING_ARTICLES:
         words = words[1:]
+    # A title goes when a name is left after it ("Professor of Medicine"
+    # keeps its head word).
+    while len(words) > 1 and words[0] in LEADING_TITLES and words[1] not in STOP_WORDS:
+        words = words[1:]
     return " ".join(words)[:MAX_NAME_CHARS].strip()
+
+
+def name_runs(key: str, max_words: int = MAX_NAME_WORDS) -> List[str]:
+    """The runs of 1 to ``max_words`` words inside a normalized name, the
+    whole name excepted: the shorter names it contains ("colossus" in
+    "colossus computer")."""
+    words = key.split()
+    runs: Dict[str, None] = {}
+    for start in range(len(words)):
+        for end in range(start + 1, min(len(words), start + max_words) + 1):
+            if end - start < len(words):
+                runs[" ".join(words[start:end])] = None
+    return list(runs)
+
+
+def variant_keys(key: str) -> List[str]:
+    """The shorter names inside ``key`` that may be the same entity: valid
+    names of three characters or more."""
+    return [run for run in name_runs(key) if len(run) >= 3 and is_valid_key(run)]
 
 
 def is_valid_key(key: str) -> bool:
@@ -56,12 +91,18 @@ def is_valid_key(key: str) -> bool:
     return not all(w in STOP_WORDS or w.isdigit() for w in words)
 
 
+def query_words(query: str) -> List[str]:
+    """The query's words as written (NFKC, possessives and punctuation
+    dropped)."""
+    text = _POSSESSIVE_ANY_CASE.sub("", unicodedata.normalize("NFKC", query or ""))
+    return _NON_WORD.sub(" ", text).split()
+
+
 def query_name_spans(query: str, max_words: int = MAX_NAME_WORDS
                      ) -> Dict[str, List[Tuple[int, int]]]:
     """Every run of 1 to ``max_words`` query words, normalized as a name,
     with the word spans it covers (to prefer the longest match)."""
-    text = _POSSESSIVE.sub("", unicodedata.normalize("NFKC", query or "").casefold())
-    words = _NON_WORD.sub(" ", text).split()
+    words = [w.casefold() for w in query_words(query)]
     spans: Dict[str, List[Tuple[int, int]]] = {}
     for start in range(len(words)):
         for end in range(start + 1, min(len(words), start + max_words) + 1):
@@ -69,6 +110,30 @@ def query_name_spans(query: str, max_words: int = MAX_NAME_WORDS
             if is_valid_key(key):
                 spans.setdefault(key, []).append((start, end))
     return spans
+
+
+def partial_name_spans(query: str, spans: Dict[str, List[Tuple[int, int]]],
+                       taken: Iterable[str]) -> Dict[str, List[Tuple[int, int]]]:
+    """The spans that may be part of a longer entity name ("VERA-2" of
+    "VERA-2 trial"): outside the ``taken`` (exactly matched) names, of
+    three characters or more, and two words or more, or one written with
+    a capital or a digit (a name, not a common word)."""
+    words = query_words(query)
+    used: Set[int] = set()
+    for key in taken:
+        for start, end in spans.get(key, ()):
+            used.update(range(start, end))
+    partial: Dict[str, List[Tuple[int, int]]] = {}
+    for key, occurrences in spans.items():
+        if key in taken or len(key) < 3:
+            continue
+        for start, end in occurrences:
+            if used & set(range(start, end)):
+                continue
+            if len(key.split()) >= 2 or any(c.isupper() or c.isdigit()
+                                            for word in words[start:end] for c in word):
+                partial.setdefault(key, []).append((start, end))
+    return partial
 
 
 def longest_matches(spans: Dict[str, List[Tuple[int, int]]], found: Iterable[str]) -> List[str]:

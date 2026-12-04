@@ -9,7 +9,7 @@ import re
 import pytest
 
 from fakes import make_fake_llm
-from models import JobModel
+from models import GraphModel, JobModel
 from models.enums import JobKindEnum
 from stores.graph import gliner_extractor
 
@@ -463,23 +463,103 @@ GLINER_NAMES = {"Marie Curie": "person", "University of Paris": "organization",
 
 
 class FakeGliner:
-    """Finds the names it knows, typed, like GLiNER's ``inference``."""
+    """Finds the names it knows, typed, like GLiNER's ``inference`` (the
+    longest name where names overlap)."""
 
-    def __init__(self):
+    def __init__(self, names=None):
+        self.names = names or GLINER_NAMES
         self.calls = []
 
     def inference(self, texts, labels, threshold=0.5, batch_size=8):
         self.calls.append((list(texts), list(labels), threshold))
         found = []
         for text in texts:
-            entities = []
-            for name, label in GLINER_NAMES.items():
+            entities, taken = [], set()
+            for name, label in sorted(self.names.items(), key=lambda item: -len(item[0])):
                 for match in re.finditer(re.escape(name), text):
-                    if label in labels:
+                    span = set(range(match.start(), match.end()))
+                    if label in labels and not span & taken:
+                        taken |= span
                         entities.append({"start": match.start(), "end": match.end(),
                                          "text": name, "label": label, "score": 0.9})
             found.append(entities)
         return found
+
+
+def gliner_graph(api, monkeypatch, docs, names):
+    """A project of ``docs`` with a graph built by a fake GLiNER finding
+    ``names``."""
+    pid = api.create_project("variants")["project_id"]
+    for name, text in docs.items():
+        api.upload_one(pid, raw=(name, text))
+    enable(api, pid, extractor="gliner")
+    model = FakeGliner(names)
+    monkeypatch.setattr(api.env.app.state, "gliner_loader", lambda: model, raising=False)
+    assert build(api, pid)["result"]["failed"] == 0
+    return pid
+
+
+VARIANT_DOCS = {
+    "designer.txt": b"Tommy Flowers designed Colossus at Bletchley Park.",
+    "rebuild.txt": b"The Colossus computer was rebuilt by Tony Sale.",
+    "trial.txt": b"The VERA-2 trial enrolled patients at Cairo University.",
+    "fruit.txt": b"Bananas grow in warm climates.",
+}
+VARIANT_NAMES = {"Tommy Flowers": "person", "Colossus": "product",
+                 "Colossus computer": "product", "Bletchley Park": "location",
+                 "Tony Sale": "person", "VERA-2 trial": "event",
+                 "Cairo University": "organization"}
+
+
+def test_graph_links_name_variants(api, monkeypatch):
+    pid = gliner_graph(api, monkeypatch, VARIANT_DOCS, VARIANT_NAMES)
+    names = {e["name"] for e in entities(api, pid, page_size=200)["entities"]}
+    assert {"Colossus", "Colossus computer", "VERA-2 trial"} <= names
+
+    # No chunk names both "Colossus" and "Colossus computer": the walk goes
+    # from one to the other as variants of a name.
+    body = {"query": "Who worked at Bletchley Park?", "mode": "keyword", "top_k": 10}
+    assert "rebuild.txt" not in files(api.retrieve(pid, **body))
+    got = api.retrieve(pid, **body, graph={})
+    assert "rebuild.txt" in files(got) and "fruit.txt" not in files(got)
+    rebuild = {r["file_name"]: r for r in got["results"]}["rebuild.txt"]["graph"]
+    assert rebuild.get("base_rank") is None
+    assert "Colossus computer" in {e["name"] for e in rebuild["entities"]}
+
+    # A search result that mentions no entity is still a seed.
+    got = api.retrieve(pid, query="Where do bananas grow?", mode="keyword", top_k=10,
+                       graph={})
+    assert files(got) == ["fruit.txt"] and got["graph"]["ranked"] == 1
+
+    # A query name inside a longer entity name seeds the walk with it.
+    body = {"query": "Where did VERA-2 enroll?", "mode": "keyword", "top_k": 10,
+            "graph": {"seed_chunks": 0}}
+    got = api.retrieve(pid, **body)
+    assert [e["name"] for e in got["graph"]["seed_entities"]] == ["VERA-2 trial"]
+    assert files(got)[0] == "trial.txt"
+    # A lone lower-case word is not taken for part of a name.
+    got = api.retrieve(pid, **{**body, "query": "which computer was rebuilt"})
+    assert got.get("graph") is None
+    assert any("no seed" in w and "seed_chunks is 0" in w for w in got["warnings"])
+
+
+def test_common_words_are_not_name_variants(api, monkeypatch):
+    clubs = [f"{city} League" for city in ("Cairo", "Giza", "Aswan", "Luxor", "Suez",
+                                           "Tanta", "Minya", "Sohag", "Qena")]
+    docs = {"clubs.txt": (", ".join(clubs) + ".").encode(),
+            "league.txt": b"The League rules changed in 2020.",
+            "cairo.txt": b"Cairo League won the cup."}
+    names = {**{club: "organization" for club in clubs}, "League": "organization"}
+    pid = gliner_graph(api, monkeypatch, docs, names)
+    model = GraphModel.create_instance(db_client=api.env.app.state.db_client)
+    ids = {e["name"]: e["entity_id"] for e in entities(api, pid, page_size=200)["entities"]}
+    # "league" is in nine longer names: a common word, linked to none.
+    assert model.name_variants([ids["League"]]) == []
+    assert model.name_variants([ids["Cairo League"]]) == []
+    assert model.match_partial([pid], ["league"]) == []
+    # Under the limit it is a variant.
+    assert {e["name"] for e in model.match_partial([pid], ["cairo league"])} == set()
+    assert {e["name"] for e in model.match_partial([pid], ["cairo"])} == {"Cairo League"}
 
 
 def test_gliner_extractor(api, corpus, monkeypatch):

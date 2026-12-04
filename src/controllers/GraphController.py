@@ -23,7 +23,8 @@ from .ProcessController import ProcessController
 from models import GraphModel, JobModel
 from models.db_schemes import Project
 from models.enums import JobKindEnum, JobStatusEnum
-from stores.graph.extraction import Extraction, longest_matches, query_name_spans
+from stores.graph.extraction import (Extraction, longest_matches, partial_name_spans,
+                                     query_name_spans)
 from stores.graph.gliner_extractor import GlinerExtractor
 from stores.graph.llm_extractor import ChunkText, LLMExtractor
 from stores.graph.ppr import personalized_pagerank
@@ -40,6 +41,9 @@ CHUNKS_PER_ENTITY = 100
 MAX_GRAPH_NODES = 5000
 # Entities listed per result (the most relevant first).
 ENTITIES_PER_RESULT = 5
+# An edge between name variants ("Colossus", "Colossus computer"): weaker
+# than a mention, as the two may not be the same thing.
+VARIANT_WEIGHT = 0.5
 
 
 class GraphNotEnabledError(Exception):
@@ -302,13 +306,24 @@ class GraphController(BaseController):
             return None
         docs = sorted(document_ids) if document_ids is not None else None
 
-        # Seed entities: the longest query word runs that name an entity.
+        # Seed entities: the longest query word runs that name an entity,
+        # then, in the rest of the query, names that are part of a longer
+        # entity name ("VERA-2" of "VERA-2 trial").
         seed_entities: List[dict] = []
         if options.entity_seeds and query:
             spans = query_name_spans(query)
             matches = self.graph_model.match_entities(graph_projects, list(spans))
             kept = set(longest_matches(spans, {m["key"] for m in matches}))
             seed_entities = [m for m in matches if m["key"] in kept]
+            partial = partial_name_spans(query, spans, kept)
+            if partial:
+                found = self.graph_model.match_partial(graph_projects, list(partial))
+                kept_partial = set(longest_matches(partial, {m["key"] for m in found}))
+                known = {e["entity_id"] for e in seed_entities}
+                for match in found:
+                    if match["key"] in kept_partial and match["entity_id"] not in known:
+                        known.add(match["entity_id"])
+                        seed_entities.append(match)
         seed_chunks = list(dict.fromkeys(seed_chunk_ids))[:options.seed_chunks]
 
         entity_chunks: Dict[int, Set[int]] = defaultdict(set)   # mention edges
@@ -327,7 +342,16 @@ class GraphController(BaseController):
             add_mention(entity_id, chunk_id)
         frontier = set(entities) | {e["entity_id"] for e in seed_entities}
         visited: Set[int] = set()
+        # Name variants are linked without spending a hop: "Colossus" in
+        # one chunk and "Colossus computer" in another are one step apart.
+        variant_edges: Set[Tuple[int, int]] = set()
+        varied: Set[int] = set()
         for hop in range(options.hops):
+            for entity_id, variant in self.graph_model.name_variants(sorted(frontier - varied)):
+                variant_edges.add((min(entity_id, variant), max(entity_id, variant)))
+                if variant not in visited:
+                    frontier.add(variant)
+            varied |= frontier
             rows = self.graph_model.mentions_of_entities(
                 sorted(frontier - visited), principals, docs, CHUNKS_PER_ENTITY)
             visited |= frontier
@@ -352,7 +376,9 @@ class GraphController(BaseController):
         seed_entities = [e for e in seed_entities if e["entity_id"] in mention_totals]
         if not seed_entities and not seed_chunks:
             warnings.append("The graph ranking found no seed: the query names no entity of "
-                            "the graph and the search returned no chunks.")
+                            "the graph" + (" and the search returned no chunks."
+                                           if options.seed_chunks else
+                                           " (and seed_chunks is 0)."))
             return None
 
         entity_list = sorted(entities)
@@ -373,6 +399,11 @@ class GraphController(BaseController):
                 targets.append(index[("e", target)])
                 weights.append(1.0 + math.log(max(weight, 1.0)))
                 relation_count += 1
+        for a, b in sorted(variant_edges):
+            if a in entities and b in entities:
+                sources.append(index[("e", a)])
+                targets.append(index[("e", b)])
+                weights.append(VARIANT_WEIGHT)
 
         personalization = [0.0] * len(index)
         entity_mass = 0.5 if seed_chunks else 1.0

@@ -154,7 +154,7 @@ class GraphRetrievalModel(BaseModel):
         description="Weight of the graph's ranking in the reciprocal rank fusion with the "
                     "search's (which weighs 1).")
     seed_chunks: int = Field(
-        5, ge=0, le=50, description="The search's best results that seed the graph walk "
+        1, ge=0, le=50, description="The search's best results that seed the graph walk "
                                     "(their entities lead to related chunks).")
     entity_seeds: bool = Field(
         True, description="Entities named in the query seed the walk too.")

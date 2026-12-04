@@ -1,6 +1,7 @@
 from .pagelore_base import SQLAlchemyBase
 from sqlalchemy import (BigInteger, Column, DateTime, Float, ForeignKey, Index, Integer, String,
                         Text, UniqueConstraint, func)
+from sqlalchemy.dialects.postgresql import ARRAY
 
 # The knowledge graph of a project: entities found in its chunks, which
 # chunks mention them, and the relations between them that a chunk states.
@@ -23,10 +24,15 @@ class GraphEntity(SQLAlchemyBase):
     name = Column(String(256), nullable=False)
     normalized_name = Column(String(256), nullable=False)
     entity_type = Column(String(64), nullable=True)
+    # The shorter names inside ``normalized_name`` (its runs of 1 to 6
+    # words, the whole name excepted): links "Colossus computer" to
+    # "Colossus" as a variant of one name.
+    name_runs = Column(ARRAY(Text), nullable=False, server_default="{}")
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
         UniqueConstraint("project_id", "normalized_name", name="uq_graph_entities_name"),
+        Index("ix_graph_entities_name_runs", name_runs, postgresql_using="gin"),
     )
 
 

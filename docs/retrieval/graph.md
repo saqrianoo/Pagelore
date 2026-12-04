@@ -120,10 +120,20 @@ already made are not paid twice.
 ### One entity per name
 
 Entities are merged by their **normalized name**: case, punctuation,
-possessives and a leading "the" are ignored, so "The Bank of Egypt's" and
-"bank of egypt" are one entity. Different spellings ("IBM" and
-"International Business Machines") stay separate. An entity keeps the first
-type it was given.
+possessives, a leading "the" and leading titles ("Dr.", "Prof.", "المهندسة",
+"الدكتور") are ignored, so "The Bank of Egypt's" and "bank of egypt" are one
+entity, and so are "Dr. Mona Fawzy" and "Mona Fawzy". Different spellings
+("IBM" and "International Business Machines") stay separate. An entity
+keeps the first type it was given.
+
+A name inside a longer one ("Colossus" and "Colossus computer", "Champions
+League" and "2019 Champions League final") stays a separate entity, but
+retrieval links the two as **name variants** (see below). A name found in
+more than 8 longer names of the project ("League" in "Cairo League", "Giza
+League", ...) is a common word, and is linked to none.
+
+Graphs built before titles were ignored keep their old entities: build with
+`"rebuild": true` to merge them.
 
 ## Use it in retrieval
 
@@ -133,7 +143,7 @@ mode, with `POST /retrieve` across projects, and with the other options.
 | Option | Default | |
 |---|---|---|
 | `weight` | `1.0` | Weight of the graph's list in the fusion; the search's list weighs 1 (above 0, at most 10) |
-| `seed_chunks` | `5` | How many of the search's best results seed the walk (0 to 50) |
+| `seed_chunks` | `1` | How many of the search's best results seed the walk (0 to 50). More seeds spread the walk over more topics, so the chunks it reaches through entities rank lower; raise it when the best result is often off target |
 | `entity_seeds` | `true` | Entities named in the query seed the walk too |
 | `hops` | `2` | How far the walk reaches (1 to 3). Entity → its chunks → their entities is one hop |
 | `damping` | `0.5` | The chance of following an edge rather than jumping back to a seed (0.05 to 0.95). Higher reaches further from the seeds |
@@ -157,12 +167,19 @@ flowchart LR
 
 1. **Seeds.** Every run of up to six query words is matched against the
    entity names, and the longest matches are kept ("Bank of America", not
-   "America"). The search's best `seed_chunks` chunks are seeds too.
+   "America"). In the rest of the query, a name that is part of a longer
+   entity name seeds that entity ("VERA-2" seeds "VERA-2 trial") when it
+   has two words or more, or a capital or a digit (a lone lower-case word
+   like "computer" is not taken for a name). The search's best
+   `seed_chunks` chunks are seeds too.
 2. **Subgraph.** From the seeds, Pagelore collects the chunks that name the
    seed entities, the other entities in those chunks, and so on for `hops`
-   hops (at most 100 chunks per entity, 5000 nodes). Edges join each entity
-   to the chunks that name it, and related entities to each other (weighted
-   by how often the relation is stated).
+   hops (at most 100 chunks per entity, 5000 nodes). Name variants are added
+   without spending a hop, so a chunk about "Colossus" reaches the chunks
+   about the "Colossus computer". Edges join each entity to the chunks that
+   name it, related entities to each other (weighted by how often the
+   relation is stated), and name variants to each other (a weaker edge, as
+   they may not be the same thing).
 3. **Personalized PageRank.** A random walk starts from the seeds and
    follows the edges. Rare seed entities weigh more than common ones, and a
    better-ranked seed chunk more than a worse one (half the start weight for
@@ -192,7 +209,7 @@ Each result gains `graph`, and the response a `graph` block:
   }],
   "graph": {
     "seed_entities": [{"entity_id": 3, "name": "Marie Curie", "type": "person"}],
-    "seed_chunks": [41, 44],
+    "seed_chunks": [41],
     "entities": 12, "chunks": 9, "edges": 31, "relations": 8,
     "ranked": 9, "graph_only": 1, "took_ms": 6.4
   }

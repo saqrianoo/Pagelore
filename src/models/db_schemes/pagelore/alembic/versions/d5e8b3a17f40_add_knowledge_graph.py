@@ -32,12 +32,18 @@ def upgrade() -> None:
         sa.Column('name', sa.String(length=256), nullable=False),
         sa.Column('normalized_name', sa.String(length=256), nullable=False),
         sa.Column('entity_type', sa.String(length=64), nullable=True),
+        # The shorter names inside normalized_name: retrieval links name
+        # variants ("colossus", "colossus computer") through them.
+        sa.Column('name_runs', postgresql.ARRAY(sa.Text()), server_default='{}',
+                  nullable=False),
         sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'),
                   nullable=False),
         sa.ForeignKeyConstraint(['project_id'], ['projects.project_id'], ondelete='CASCADE'),
         sa.PrimaryKeyConstraint('entity_id'),
         sa.UniqueConstraint('project_id', 'normalized_name', name='uq_graph_entities_name'),
     )
+    op.create_index('ix_graph_entities_name_runs', 'graph_entities', ['name_runs'],
+                    unique=False, postgresql_using='gin')
     op.create_table(
         'graph_mentions',
         sa.Column('entity_id', sa.BigInteger(), nullable=False),
@@ -102,5 +108,6 @@ def downgrade() -> None:
     op.drop_table('graph_relations')
     op.drop_index('ix_graph_mentions_chunk_id', table_name='graph_mentions')
     op.drop_table('graph_mentions')
+    # Its indexes (ix_graph_entities_name_runs) go with it.
     op.drop_table('graph_entities')
     op.drop_column('projects', 'graph')

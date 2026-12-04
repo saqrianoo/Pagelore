@@ -98,12 +98,12 @@ class GraphSettings:
 @dataclass
 class GraphRetrievalOptions:
     """Fuse a graph ranking into a search: entities named in the query and
-    the entities of the best ``seed_chunks`` search results seed a
-    Personalized PageRank over the graph; the chunks it ranks are fused
+    the best ``seed_chunks`` search results seed a Personalized PageRank
+    over the graph; the chunks it ranks are fused
     with the search's list by reciprocal rank (``weight`` against 1)."""
 
     weight: float = 1.0
-    seed_chunks: int = 5
+    seed_chunks: int = 1
     damping: float = 0.5
     # How far the walk's subgraph reaches from the seeds (entity -> chunks
     # -> their entities is one hop).
