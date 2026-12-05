@@ -135,9 +135,14 @@ directly, for your own collections:
 | `POST /vectordb/collections/{name}/search` | Search by `text` or `vector` (`limit` up to 100), with `project_id` / `document_id` filters |
 | `POST /vectordb/collections/{name}/records/delete` | Delete by `ids` or by `filters` |
 
-!!! note "FAISS on macOS"
+!!! note "FAISS and Milvus Lite on macOS"
 
-    torch (used by sentence-transformers and Docling) and `faiss-cpu` each
-    ship their own OpenMP runtime, and loading both in one process aborts
-    it ("OMP: Error #15"). With FAISS on a Mac, use `FASTEMBED` or a hosted
-    embedding provider, and the native extractor.
+    torch (used by sentence-transformers and Docling), `faiss-cpu` (also run
+    inside the server by Milvus Lite) and scikit-learn each ship their own
+    OpenMP runtime. With several OpenMP threads, the server crashed with a
+    segmentation fault on the first indexing request. So on macOS, with
+    `FAISS` or Milvus Lite (`MILVUS` without `VECTOR_DB_URL`), Pagelore sets
+    `OMP_NUM_THREADS=1` at startup unless you set it yourself. Local
+    embedding models then use one CPU thread, so indexing is slower. If the
+    process still aborts ("OMP: Error #15"), use `FASTEMBED` or a hosted
+    embedding provider, or another vector DB.

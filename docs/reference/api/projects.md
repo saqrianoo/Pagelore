@@ -76,9 +76,10 @@ limited key gets 403).
 
 | Status | When |
 |---|---|
+| 400 | `collection_name` names a collection of vectors you supply (`external_vectors`): it has no embedding model to search with |
 | 403 | The key is limited to projects |
 | 409 | The name is taken, or the collection exists for another embedding model |
-| 422 | An invalid field, or an unknown text search language |
+| 422 | An invalid field (including a bad graph entity type), or an unknown text search language |
 
 ```bash
 curl -X POST "$BASE/projects" -H "Authorization: Bearer $KEY" \

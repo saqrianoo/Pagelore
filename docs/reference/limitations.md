@@ -56,11 +56,15 @@ What Pagelore does not do, or does with caveats. Most have a workaround.
 
 ## Platforms
 
-- **FAISS on macOS:** torch (used by sentence-transformers, for embeddings
-  or reranking, and by Docling) and `faiss-cpu` each ship their own OpenMP
-  runtime. Loading both in one process aborts it ("OMP: Error #15"; seen
-  with torch 2.15 and faiss-cpu 1.16 on Apple silicon). With FAISS on a
-  Mac, use `FASTEMBED`, a hosted provider or another vector DB, and the
-  native extractor.
+- **FAISS and Milvus Lite on macOS:** torch (used by sentence-transformers,
+  for embeddings or reranking, and by Docling), `faiss-cpu` (which Milvus
+  Lite runs inside the server) and scikit-learn each ship their own OpenMP
+  runtime. With several OpenMP threads, the server crashed (a segmentation
+  fault) on the first indexing request (torch 2.15, faiss-cpu 1.16,
+  milvus-lite 3.2 on Apple silicon). On macOS with these backends, Pagelore
+  sets `OMP_NUM_THREADS=1` at startup unless it is already set, which
+  avoids the crash. Local models then use one CPU thread, so they are
+  slower. If the process still aborts ("OMP: Error #15"), use `FASTEMBED`,
+  a hosted provider or another vector DB.
 - **Python 3.15** is a preview: `faster-whisper` (the `audio` extra) and
   some `fastembed` dependencies have no wheels for it yet.

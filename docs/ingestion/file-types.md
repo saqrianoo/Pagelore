@@ -50,12 +50,22 @@ shows the time range.
 
 - **Text layer:** read page by page with pypdf. Each page is a section, so
   citations have page numbers.
+- **Arabic, Hebrew and other right-to-left text:** pypdf returns the words
+  of these lines reversed, so pages with right-to-left letters are rebuilt
+  from pypdfium2's character positions: words and lines in reading order,
+  numbers and Latin words inside them left to right, harakat on their
+  letters. In fully vocalised text from Chrome, a few harakat can land on
+  the next letter (the letters are right). A number written with dashes
+  in a right-to-left line, such as a phone number, is read as drawn.
 - **Headers and footers:** lines repeated at the top or bottom of at least
   30% of the pages (running titles, page numbers) are removed before
   chunking. `document_metadata.headers_footers_removed` shows what was
   removed. Set `PDF_REMOVE_HEADERS_FOOTERS=false` to keep them.
 - **Scans:** with the `ocr` extra, pages without a text layer (fewer than
-  20 characters) are rendered at 300 dpi and go through Tesseract.
+  20 characters) are rendered at 300 dpi and go through Tesseract. A page
+  that is one scanned image is rendered at the image's own resolution
+  when it is lower, as an uploaded image would be read (larger adds no
+  detail, and Tesseract misreads letters drawn too large).
 - **Two-column layouts and tables** are read best by
   [Docling](docling.md), which puts the text in reading order and rebuilds
   tables.

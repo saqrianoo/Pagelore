@@ -26,6 +26,9 @@ dependencies = [
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.15.0",
     "pypdf>=6.0",
+    # PDF pages in right-to-left scripts (pypdf returns their words in visual
+    # order) and rendering scanned pages for OCR.
+    "pypdfium2>=4.30",
     "python-docx>=1.2.0",
     "python-multipart>=0.0.20",
     "python-pptx>=1.0.2",
@@ -121,7 +124,6 @@ s3 = [
 # Images and scanned PDFs; also needs the tesseract program.
 ocr = [
     "pillow>=11.0",
-    "pypdfium2>=4.30",
     "pytesseract>=0.3.13",
 ]
 # Audio / video transcribed locally (TRANSCRIPTION_PROVIDER=LOCAL). Its

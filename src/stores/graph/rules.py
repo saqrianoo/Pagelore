@@ -9,7 +9,7 @@ identifiers. The ``llm`` extractor reads the text instead."""
 import re
 from typing import List, Tuple
 
-from .extraction import STOP_WORDS, Extraction, ExtractionBuilder, pairs, sentences
+from .extraction import LEADING_TITLES, STOP_WORDS, Extraction, ExtractionBuilder, pairs, sentences
 
 # Words that may join capitalized words inside one name ("Bank of America",
 # "Ministry for Foreign Affairs", "Johnson & Johnson"); not "and", which
@@ -45,6 +45,10 @@ def _sentence_names(sentence: str) -> List[Tuple[str, bool]]:
     for match in NAME.finditer(sentence):
         words = _trim(match.group(0).rstrip(".-'’").split())
         if not words or len(words) > MAX_NAME_WORDS:
+            continue
+        # A title alone ("Dr" when the name follows on another line) is
+        # not an entity.
+        if len(words) == 1 and words[0].lower().rstrip(".") in LEADING_TITLES:
             continue
         at_start = not sentence[:match.start()].strip(" \t\"'“‘([-*•#>0123456789.)")
         # The sentence's first word is capitalized anyway: only trust it as

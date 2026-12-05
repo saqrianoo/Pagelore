@@ -1,9 +1,10 @@
 from datetime import datetime
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from stores.chunking.ChunkerInterface import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE
+from stores.graph.settings import MAX_ENTITY_TYPES, clean_entity_type
 from .access import DocumentAccessOut
 from .vectordb import COLLECTION_NAME_PATTERN
 
@@ -100,6 +101,16 @@ class GraphSettingsRequest(BaseModel):
         None, description="Ingestion that adds or changes documents queues a graph build of "
                           "the new chunks (default false; with the llm extractor each upload "
                           "then costs LLM calls).")
+
+    @field_validator("entity_types")
+    @classmethod
+    def _valid_entity_types(cls, value):
+        # Checked here so a bad type is a 422 like any other invalid field.
+        if value is not None:
+            types = dict.fromkeys(clean_entity_type(t) for t in value)
+            if not 1 <= len(types) <= MAX_ENTITY_TYPES:
+                raise ValueError(f"Give 1 to {MAX_ENTITY_TYPES} entity types.")
+        return value
 
     def to_options(self) -> Dict[str, Any]:
         return self.model_dump(exclude_none=True)

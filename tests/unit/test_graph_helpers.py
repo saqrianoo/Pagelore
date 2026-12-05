@@ -97,6 +97,16 @@ def test_sentences_and_pairs():
     assert pairs(["a", "b", "c"], 2) == [("a", "b")]
 
 
+def test_sentences_do_not_end_at_a_title():
+    text = "Novagen hired Dr. Lina Rahman. Mr. Omar Haddad met Prof. Sara Ali, e.g. here."
+    assert sentences(text) == ["Novagen hired Dr. Lina Rahman.",
+                               "Mr. Omar Haddad met Prof. Sara Ali, e.g. here."]
+    assert sentences("عينت الشركة د. لينا رحمن. ثم سافرت.") == [
+        "عينت الشركة د. لينا رحمن.", "ثم سافرت."]
+    # A blank line still ends the sentence.
+    assert sentences("Then Dr.\n\nNext.") == ["Then Dr.", "Next."]
+
+
 def test_builder_merges_repeats_and_keeps_the_most_frequent():
     builder = ExtractionBuilder(max_entities=2)
     a = builder.entity("NASA", "organization", "A space agency.")
@@ -141,6 +151,18 @@ def test_rules_extractor_skips_a_lone_capitalized_first_word():
     assert keys == set()
     keys = {e.key for e in RulesExtractor().extract("IBM shipped late.").entities}
     assert keys == {"ibm"}
+
+
+def test_rules_extractor_keeps_titled_names_whole():
+    text = "The firm Novagen hired Dr. Lina Rahman in Cairo. Mr. Omar Haddad met Prof. Sara Ali."
+    extraction = RulesExtractor().extract(text)
+    keys = {e.key for e in extraction.entities}
+    assert {"lina rahman", "omar haddad", "sara ali", "novagen", "cairo"} <= keys
+    assert not keys & {"dr", "mr", "prof"}
+    related = {frozenset((r.source, r.target)) for r in extraction.relations}
+    assert frozenset(("novagen", "lina rahman")) in related
+    # A title left alone on its line is not a name.
+    assert RulesExtractor().extract("Signed by Dr\n\nLina Rahman").entities[0].key == "lina rahman"
 
 
 def test_rules_extractor_limit():
@@ -320,6 +342,12 @@ def test_request_schemas():
         GraphSettingsRequest(extractor="magic")
     assert GraphSettingsRequest(extractor="gliner", auto_build=True).to_options() == \
         {"extractor": "gliner", "auto_build": True}
+    # A bad entity type is a validation error (422), like the other fields.
+    for bad in (["1bad"], [], [f"t{i}" for i in range(31)], [""]):
+        with pytest.raises(ValidationError):
+            GraphSettingsRequest(entity_types=bad)
+    assert GraphSettingsRequest(entity_types=["Legal Case"]).to_options() == \
+        {"entity_types": ["Legal Case"]}
     with pytest.raises(ValidationError):
         GraphRetrievalModel(seed_chunks=0, entity_seeds=False)
     with pytest.raises(ValidationError):

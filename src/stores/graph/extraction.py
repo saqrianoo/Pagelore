@@ -250,11 +250,29 @@ class ExtractionBuilder:
                           relations=relations[:self.max_entities * 3])
 
 
+# Abbreviations whose dot does not end a sentence ("Dr. Lina Rahman",
+# "د. لينا رحمن"). Case-folded, without the final dot.
+NON_FINAL_ABBREVIATIONS = frozenset("dr mr mrs ms mx prof eng vs e.g i.e د".split())
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?؟。])\s+|\n\s*\n|\n(?=\s*[-*•]\s)")
+
+
 def sentences(text: str) -> List[str]:
     """Rough sentence split: end punctuation followed by a space, and
-    blank lines."""
-    parts = re.split(r"(?<=[.!?؟。])\s+|\n\s*\n|\n(?=\s*[-*•]\s)", text or "")
-    return [p.strip() for p in parts if p and p.strip()]
+    blank lines. A title or abbreviation's dot ("Dr.", "e.g.") is not an
+    end."""
+    out: List[str] = []
+    start = 0
+    text = text or ""
+    for match in _SENTENCE_BREAK.finditer(text):
+        before = text[start:match.start()]
+        last = before.rsplit(None, 1)[-1] if before.strip() else ""
+        if not match.group(0).count("\n") and last.endswith(".") \
+                and last[:-1].lower().lstrip("([\"'“‘") in NON_FINAL_ABBREVIATIONS:
+            continue
+        out.append(before)
+        start = match.end()
+    out.append(text[start:])
+    return [p.strip() for p in out if p and p.strip()]
 
 
 def pairs(keys: Sequence[str], limit: int) -> List[Tuple[str, str]]:
