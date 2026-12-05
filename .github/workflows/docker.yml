@@ -4,11 +4,11 @@ name: Docker image
 # a smoke test on each, and publishes them to the GitHub Container Registry:
 #
 #   ghcr.io/<owner>/pagelore:latest        the latest release (a v* tag)
-#   ghcr.io/<owner>/pagelore:0.1.0, :0.1   that release
+#   ghcr.io/<owner>/pagelore:0.2.0, :0.2   that release
 #   ghcr.io/<owner>/pagelore:edge          the main branch
 #   ghcr.io/<owner>/pagelore:sha-<commit>  one commit of main or a release
 #
-# and the same tags with -slim (latest-slim, 0.1.0-slim, edge-slim, ...) for
+# and the same tags with -slim (latest-slim, 0.2.0-slim, edge-slim, ...) for
 # the slim variant. Pull requests build and test the images without pushing.
 
 on:
