@@ -63,7 +63,7 @@ the model with Ollama, TEI or vLLM and use their provider.
 | Extra | Installs | For |
 |---|---|---|
 | `s3` | `boto3` | S3 and S3-compatible imports |
-| `ocr` | `pillow`, `pypdfium2`, `pytesseract` | Images and scanned PDF pages. Also needs the `tesseract` program |
+| `ocr` | `pillow`, `pytesseract` | Images and scanned PDF pages. Also needs the `tesseract` program |
 | `audio` | `faster-whisper` | Local audio and video transcription (not on Python 3.15 yet; use `TRANSCRIPTION_PROVIDER=OPENAI` there) |
 | `parquet` | `pyarrow` | Parquet, Feather/Arrow and ORC |
 | `outlook` | `extract-msg` | Outlook `.msg`. **GPL-3.0** dependency (Pagelore is MIT) |

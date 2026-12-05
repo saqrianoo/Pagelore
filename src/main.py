@@ -20,6 +20,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from stores.vectordb.VectorDBProviderFactory import VectorDBProviderFactory
 import logging
+import os
+import sys
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -73,12 +75,32 @@ async def stop_job_worker(app: FastAPI) -> None:
         await run_in_threadpool(worker.stop)
 
 
+def limit_openmp_on_macos(settings, environ=None, platform=None) -> bool:
+    """On macOS, FAISS and Milvus Lite (which runs FAISS in the server
+    process) bring their own copy of the OpenMP runtime next to PyTorch's;
+    with several threads the copies crash the server (a segmentation fault)
+    on the first indexing request. One OpenMP thread avoids it. Runs before
+    any of them is loaded; an OMP_NUM_THREADS already set is kept."""
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    backend = (settings.VECTOR_DB_BACKEND or "").upper()
+    milvus_lite = backend == "MILVUS" and not settings.VECTOR_DB_URL
+    if platform != "darwin" or not (backend == "FAISS" or milvus_lite) \
+            or "OMP_NUM_THREADS" in environ:
+        return False
+    environ["OMP_NUM_THREADS"] = "1"
+    logger.info("OMP_NUM_THREADS=1 on macOS with %s: several OpenMP threads crash it",
+                "Milvus Lite" if milvus_lite else "FAISS")
+    return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: one client of each kind for the whole app, shared by every
     # request. Misconfiguration, an unreachable service or a missing model
     # fails startup instead of the first request.
     settings = get_settings()
+    limit_openmp_on_macos(settings)
 
     # ExitStack disconnects whatever was connected, in reverse order, on
     # shutdown or when a later step fails during startup.

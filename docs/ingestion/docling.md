@@ -101,8 +101,11 @@ in PDFs; for plain single-column text the native loader is as good and much
 faster. Measure it on your own documents with
 [Native or Docling?](../evaluation/native-vs-docling.md).
 
-!!! warning "FAISS on macOS"
+!!! warning "FAISS and Milvus Lite on macOS"
 
-    Docling uses PyTorch. With `faiss-cpu` in the same process on Apple
-    silicon, the two OpenMP runtimes abort the process ("OMP: Error #15").
-    Use another vector DB with Docling on a Mac.
+    Docling uses PyTorch. With `faiss-cpu` (FAISS, or Milvus Lite) in the
+    same process on a Mac, their OpenMP runtimes can crash the server.
+    Pagelore sets `OMP_NUM_THREADS=1` there, which makes Docling slower. If
+    the process still aborts ("OMP: Error #15"), use another vector DB with
+    Docling on a Mac. See
+    [Limitations](../reference/limitations.md#platforms).

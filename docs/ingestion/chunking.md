@@ -45,7 +45,7 @@ You can choose one yourself:
 | `fixed` | Fixed-size windows with overlap |
 | `token` | Fixed-size windows of tokens (tiktoken; sets `length_unit` to `tokens`) |
 | `recursive` | Paragraphs, then sentences, lines and words, merged up to the size, so wrapped PDF text is cut at sentence ends. Custom `separators` are supported |
-| `sentence` | Whole sentences merged up to the size |
+| `sentence` | Whole sentences merged up to the size. A period after a title or abbreviation (Dr., Mr., Prof., e.g., د., أ., م. after a word) or a list number at the start of a line ("1.") does not end a sentence |
 | `paragraph` | Whole paragraphs merged up to the size |
 | `page` | One chunk per page, slide, sheet, chapter or message (split if too long) |
 | `markdown` | Heading sections, keeping the heading path (`headings`) |

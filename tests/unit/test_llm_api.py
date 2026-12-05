@@ -62,3 +62,11 @@ def test_check_with_invalid_json(app, client):
     app.state.llm_client = make_fake_llm(["no json"])
     body = client.post("/api/v1/llm/check").json()
     assert body["ok"] is False and "valid JSON" in body["error"]
+
+
+def test_check_uses_the_configured_max_tokens(app, client):
+    # A thinking model needs room before its reply: no small cap of its own.
+    llm = make_fake_llm(['{"ok": true}'], max_tokens=4096)
+    app.state.llm_client = llm
+    assert client.post("/api/v1/llm/check").json()["ok"] is True
+    assert llm.requests[0].max_tokens == 4096

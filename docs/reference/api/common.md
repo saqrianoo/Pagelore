@@ -32,7 +32,7 @@ Unknown fields are refused (422).
 | `semantic_threshold_amount` | number | 0 or more | `95` (percentile, gradient), `3` (standard_deviation), `1.5` (interquartile) | The breakpoint threshold for the chosen type |
 | `semantic_buffer_size` | integer | 0 to 10 | `1` | Sentences on each side that are embedded with each sentence |
 | `contextual_header` | boolean | | `false` (`CHUNK_CONTEXTUAL_HEADER`) | Embed each chunk with a header naming its file, title, page and section. The stored chunk text stays clean |
-| `llm_context` | boolean | | `false` (`CHUNK_LLM_CONTEXT`) | Contextual retrieval: the [LLM](../../llm.md) writes a short context that places each chunk in its document. It is embedded and keyword-indexed with the chunk, and returned as `chunk_context`. One LLM call per chunk; unchanged chunks reuse their context. Needs `LLM_PROVIDER` |
+| `llm_context` | boolean | | `false` (`CHUNK_LLM_CONTEXT`) | Contextual retrieval: the [LLM](../../llm.md) writes a short context that places each chunk in its document. It is embedded and keyword-indexed with the chunk, and returned as `chunk_context` by [`GET .../chunks`](documents.md#get-projectsproject_iddocumentsdocument_idchunks) (not in retrieval results). One LLM call per chunk; unchanged chunks reuse their context. Needs `LLM_PROVIDER` |
 | `parent_chunk_size` | integer | `0`, or more than `chunk_size` and at most 100000 | none (`PARENT_CHUNK_SIZE`) | Also build parent chunks of about this size, for [small-to-big](../../retrieval/small-to-big.md). `0` turns it off |
 
 Options are resolved field by field, in this order:
@@ -48,7 +48,7 @@ A request can change one field and keep the rest. For example, `{"chunk_size":
 
 | Strategy | What it does |
 |---|---|
-| `auto` | Picks by file type: `markdown` for Markdown, `code` for source code, `table` for CSV and spreadsheets, `json` for JSON, `page` for slides, `recursive` for the rest |
+| `auto` | Picks by file type: `markdown` for Markdown, HTML, Word and Docling's Markdown, `code` for source code, `table` for CSV, Parquet, SQLite and spreadsheets, `json` for JSON, `page` for slides, `recursive` for the rest |
 | `fixed` | Fixed-size windows with overlap, ignoring the text's structure |
 | `token` | Fixed-size windows counted in tokens (tiktoken) |
 | `recursive` | Splits on paragraphs first, then sentences, lines and words, until each piece fits |

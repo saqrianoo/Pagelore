@@ -1413,12 +1413,15 @@ The vector DB tests run against every embedded backend that is installed
 - **Rerankers:** local rerankers (`SENTENCE_TRANSFORMERS`, `FASTEMBED`)
   download their model on first use. Hosted rerankers are not called at
   startup, so a wrong key shows up on the first rerank (502).
-- **FAISS on macOS:** torch (used by sentence-transformers, for embeddings
-  or reranking, and by Docling) and `faiss-cpu` each ship their own OpenMP runtime, and
-  loading both in one process aborts it ("OMP: Error #15"; seen with torch
-  2.15 and faiss-cpu 1.16 on Apple silicon). With FAISS on a Mac, use
-  `FASTEMBED`, a hosted provider, or another vector DB, and the native
-  extractor.
+- **FAISS and Milvus Lite on macOS:** torch (used by sentence-transformers,
+  for embeddings or reranking, and by Docling), `faiss-cpu` (which Milvus
+  Lite runs inside the server) and scikit-learn each ship their own OpenMP
+  runtime. With several OpenMP threads, the server crashed (a segmentation
+  fault) on the first indexing request. On macOS with these backends,
+  Pagelore sets `OMP_NUM_THREADS=1` at startup unless it is already set.
+  Local models then use one CPU thread, so they are slower. If the process
+  still aborts ("OMP: Error #15"), use `FASTEMBED`, a hosted provider, or
+  another vector DB.
 
 ## Contributing
 

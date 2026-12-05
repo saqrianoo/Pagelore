@@ -41,8 +41,10 @@ class LLMController(BaseController):
         started = time.perf_counter()
         result = {**client.info(), "ok": False}
         try:
-            response = client.generate_json(_CHECK_PROMPT, _CHECK_SCHEMA, max_tokens=256,
-                                            temperature=None)
+            # No max_tokens of its own: thinking models (qwen3, deepseek-r1)
+            # spend hundreds of tokens before the reply, so a small cap made
+            # the check fail on a healthy model. LLM_MAX_TOKENS applies.
+            response = client.generate_json(_CHECK_PROMPT, _CHECK_SCHEMA, temperature=None)
         except LLMError as e:
             result["error"] = self._mask(str(e), client)
         else:

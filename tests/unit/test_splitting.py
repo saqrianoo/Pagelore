@@ -61,3 +61,41 @@ def test_a_blank_form_separator_means_the_defaults():
     assert chunking_form(separators=[""]).separators is None
     assert chunking_form(separators=["", ""]).separators is None
     assert chunking_form(separators=["\n", ""]).separators == ["\n", ""]
+
+
+def sentences(text):
+    import re
+    from stores.chunking.splitting import SENTENCE_PATTERN
+    return [s for s in re.split(SENTENCE_PATTERN, text) if s]
+
+
+def test_titles_and_abbreviations_do_not_end_a_sentence():
+    assert sentences("Dr. Amina Farouk met Mr. Adel Samir, e.g. at the museum. "
+                     "They left in 1922. Prof. Hassan stayed!") == [
+        "Dr. Amina Farouk met Mr. Adel Samir, e.g. at the museum.",
+        "They left in 1922.", "Prof. Hassan stayed!"]
+    assert sentences("تقول د. أمينة فاروق إن المدينة قديمة. وقال أ. محمد إنها جميلة.") == [
+        "تقول د. أمينة فاروق إن المدينة قديمة.", "وقال أ. محمد إنها جميلة."]
+
+
+def test_a_list_number_stays_with_its_item():
+    text = "Steps:\n1. Book the tickets online. Then pay.\n  12. Carry water.\nThere were 5. Then 6."
+    assert sentences(text) == ["Steps:\n1. Book the tickets online.", "Then pay.",
+                               "12. Carry water.", "There were 5.", "Then 6."]
+    assert sentences("1. Book the tickets.") == ["1. Book the tickets."]
+
+
+def test_the_sentence_strategy_keeps_names_whole():
+    loaded = LoadedDocument(sections=[Section(text=(
+        "In Cairo we met Mr. Adel Samir at the museum. He showed us the old city.\n"
+        "1. Book the tickets online before you go."))], loader="test", content_type="text")
+    config = ChunkingConfig.from_settings(strategy="sentence", chunk_size=60, chunk_overlap=0)
+    texts = [c.text for c in ChunkerFactory().chunk(loaded, config)]
+    assert not any(t.endswith(("Mr.", "1.")) for t in texts), texts
+    assert any(t.startswith("1. Book") for t in texts), texts
+
+
+def test_arabic_meem_is_a_title_after_a_word_and_ends_a_year():
+    assert sentences("وقد زارها م. عادل سمير. ثم عاد.") == ["وقد زارها م. عادل سمير.", "ثم عاد."]
+    assert sentences("بُني عام 1990 م. ثم هُدم.") == ["بُني عام 1990 م.", "ثم هُدم."]
+    assert sentences("بُني عام ١٩٩٠ م. ثم هُدم.") == ["بُني عام ١٩٩٠ م.", "ثم هُدم."]

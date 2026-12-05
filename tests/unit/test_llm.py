@@ -188,6 +188,31 @@ def test_generate_json_failure_hints_at_the_mode():
         make_fake_llm([RuntimeError("response_format unsupported")]).generate_json("x", OK_SCHEMA)
 
 
+class _StatusError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+class APIConnectionError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("error", [
+    ConnectionError("Connection refused"), TimeoutError("timed out"),
+    APIConnectionError("Connection error."), _StatusError(401), _StatusError(429),
+])
+def test_generate_json_no_mode_hint_when_the_server_was_not_reached(error):
+    with pytest.raises(LLMError) as info:
+        make_fake_llm([error]).generate_json("x", OK_SCHEMA)
+    assert "LLM_STRUCTURED_OUTPUT" not in str(info.value)
+
+
+def test_generate_json_mode_hint_on_a_bad_request():
+    with pytest.raises(LLMError, match="LLM_STRUCTURED_OUTPUT=json or prompt"):
+        make_fake_llm([_StatusError(400)]).generate_json("x", OK_SCHEMA)
+
+
 @pytest.mark.parametrize("schema", [{}, "object", str])
 def test_generate_json_rejects_bad_schemas(schema):
     with pytest.raises(ValueError):

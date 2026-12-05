@@ -12,10 +12,25 @@ from typing import Callable, List, Optional, Pattern, Sequence, Tuple
 
 Span = Tuple[int, int]
 
+# Words with a period that does not end the sentence: titles before a name
+# ("Dr. Amina", "د. أمينة", "أ. محمد") and Latin abbreviations. Words that
+# often end a sentence too ("etc.", "Inc.") are left out.
+NON_FINAL_ABBREVIATIONS = ("Dr", "Mr", "Mrs", "Ms", "Mx", "Prof", "Eng", "vs", "e.g", "i.e", "د", "أ")
+_AFTER_ABBREVIATION = "".join(rf"(?<!\b(?i:{re.escape(word)})\.)" for word in NON_FINAL_ABBREVIATIONS)
+# "م." is a title after a word ("زارها م. عادل") but ends a year ("عام 2023 م.").
+_AFTER_ABBREVIATION += r"(?<![^\d\s]\sم\.)"
+# A list number at the start of a line ("1. Book the tickets", indented up to
+# four spaces or a tab) belongs to its item. Lookbehinds need a fixed width,
+# hence one per indent and digit count.
+_AFTER_LIST_NUMBER = "".join(rf"(?<!{start}{indent}\d{{{digits}}}\.)"
+                             for start in ("^", "\n")
+                             for indent in ("", " ", "  ", "   ", "    ", "\t")
+                             for digits in (1, 2))
 # Sentence ends: whitespace after . ! ? ؟ … (optionally after a closing quote
-# or bracket), right after CJK full stops (which need no space), and blank lines.
-SENTENCE_PATTERN = (r"(?<=[.!?؟…])\s+|(?<=[.!?؟…][\"'”’)\]])\s+"
-                    r"|(?<=[。！？])|\n\s*\n")
+# or bracket) unless the period ends an abbreviation or a list number, right
+# after CJK full stops (which need no space), and blank lines.
+SENTENCE_PATTERN = (rf"(?<=[.!?؟…]){_AFTER_ABBREVIATION}{_AFTER_LIST_NUMBER}\s+"
+                    r"|(?<=[.!?؟…][\"'”’)\]])\s+|(?<=[。！？])|\n\s*\n")
 PARAGRAPH_PATTERN = r"\n\s*\n"
 # Paragraphs, sentences, lines, words, then characters ("" = hard split).
 # Sentences come before lines: PDF and other hard-wrapped text breaks lines

@@ -11,6 +11,32 @@ from pydantic import BaseModel, ValidationError
 from .LLMEnums import LLMProviderEnums, StructuredOutput
 
 
+# Failures that say nothing about the structured output mode: the server was
+# not reached, timed out, refused the key or limited the rate.
+_UNRELATED_NAMES = ("Connect", "Timeout", "Transport", "Authentication", "PermissionDenied",
+                    "RateLimit")
+_UNRELATED_STATUS = {401, 403, 407, 408, 429, 502, 503, 504}
+
+
+def _unrelated_to_output(error: BaseException) -> bool:
+    """True when ``error`` (or one it was raised from) is a connection,
+    timeout, auth or rate-limit failure, so a hint about the structured
+    output mode would mislead."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, (ConnectionError, TimeoutError)):
+            return True
+        if any(part in cls.__name__ for cls in type(error).__mro__ for part in _UNRELATED_NAMES):
+            return True
+        status = getattr(error, "status_code", None) or getattr(error, "status", None) \
+            or getattr(getattr(error, "response", None), "status_code", None)
+        if isinstance(status, int) and status in _UNRELATED_STATUS:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 class LLMError(RuntimeError):
     """The model failed (unreachable, rejected the request, returned no
     usable reply). Input mistakes raise ValueError instead."""
@@ -238,7 +264,7 @@ class LLMInterface(ABC):
             raise
         except Exception as e:
             hint = ""
-            if request.json_mode is not None:
+            if request.json_mode is not None and not _unrelated_to_output(e):
                 hint = (f" (if the model or server does not support structured output "
                         f"'{request.json_mode.value}', set LLM_STRUCTURED_OUTPUT=json or prompt)")
             raise LLMError(f"{self.provider_name} model '{self.model_name}' failed: {e}{hint}") from e
