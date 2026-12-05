@@ -25,7 +25,7 @@ them all by group, with their defaults. Restart the app after a change.
 | Setting | Default | |
 |---|---|---|
 | `APP_NAME` | `pagelore` | Shown by `GET /` |
-| `APP_VERSION` | `0.1.0` | Shown by `GET /` |
+| `APP_VERSION` | `0.2.0` | Shown by `GET /` |
 
 ## Authentication
 

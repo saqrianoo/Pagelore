@@ -18,7 +18,7 @@ curl "$BASE/"
 ```
 
 ```json
-{"app_name": "pagelore", "app_version": "0.1.0"}
+{"app_name": "pagelore", "app_version": "0.2.0"}
 ```
 
 ## `GET /health`
@@ -45,7 +45,7 @@ curl -i "$BASE/health"
 ```
 
 ```json
-{"status": "ok", "app_name": "pagelore", "app_version": "0.1.0",
+{"status": "ok", "app_name": "pagelore", "app_version": "0.2.0",
  "checks": {"database": {"ok": true, "latency_ms": 1.8},
             "vector_db": {"ok": true, "latency_ms": 3.2}}}
 ```
@@ -53,7 +53,7 @@ curl -i "$BASE/health"
 When the vector DB is down (HTTP 503):
 
 ```json
-{"status": "unavailable", "app_name": "pagelore", "app_version": "0.1.0",
+{"status": "unavailable", "app_name": "pagelore", "app_version": "0.2.0",
  "checks": {"database": {"ok": true, "latency_ms": 1.6},
             "vector_db": {"ok": false, "latency_ms": 2.4, "error": "ResponseHandlingException"}}}
 ```

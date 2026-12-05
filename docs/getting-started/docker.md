@@ -56,11 +56,11 @@ extras you need.
 | Tag | |
 |---|---|
 | `latest`, `latest-slim` | The latest release |
-| `0.1.0`, `0.1`, `0.1.0-slim`, ... | A release, or the latest patch of a minor version |
+| `0.2.0`, `0.2`, `0.2.0-slim`, ... | A release, or the latest patch of a minor version |
 | `edge`, `edge-slim` | The `main` branch, updated on every push that changes the image |
 | `sha-<commit>`, `sha-<commit>-slim` | One commit |
 
-Pin a version in production (`:0.1.0`), so an upgrade only happens when you
+Pin a version in production (`:0.2.0`), so an upgrade only happens when you
 choose it. The entrypoint migrates the database on start, as in a local
 build.
 
