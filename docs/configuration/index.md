@@ -35,6 +35,8 @@ See [Authentication](authentication.md).
 |---|---|---|
 | `AUTH_ENABLED` | `false` | Requests need an API key |
 | `ADMIN_API_KEY` | empty | An admin key from the environment (at least 32 characters), to create the first keys |
+| `MCP_ENABLED` | `true` | Serve the [MCP server](../mcp.md) at `/mcp` |
+| `MCP_ALLOWED_HOSTS` | empty | `Host` headers MCP requests may carry, comma-separated (`*` = any). Empty: only localhost while authentication is off, any host when it is on |
 
 ## Vector DB
 

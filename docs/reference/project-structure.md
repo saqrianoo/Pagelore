@@ -11,7 +11,7 @@ Pagelore/
 ├── docs/                       # This documentation site (MkDocs Material)
 ├── src/
 │   ├── main.py                 # FastAPI app; shared clients created at startup
-│   ├── routes/                 # HTTP layer: endpoints, schemas, error mapping
+│   ├── routes/                 # HTTP layer: endpoints, schemas, error mapping, MCP server
 │   ├── controllers/            # Use cases: ingest, process, retrieve, evaluate, jobs, ...
 │   ├── models/
 │   │   ├── db_schemes/pagelore # SQLAlchemy tables and Alembic migrations

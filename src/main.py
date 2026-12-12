@@ -11,6 +11,7 @@ from routes import (access_router, auth_router, base_router, data_router, embedd
                     evaluation_router, graph_router, ingest_router, jobs_router, llm_router,
                     projects_router, rerank_router, retrieval_router, vectordb_router)
 from routes.dependencies import build_job_controller
+from routes.mcp_server import MCP_PATH, MCPEndpoint, run_mcp
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from stores.llm.LLMProviderFactory import LLMProviderFactory
 from stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
@@ -193,7 +194,9 @@ async def lifespan(app: FastAPI):
                         "process to run them.")
 
         try:
-            yield
+            # The MCP server (/mcp) runs while the app runs.
+            async with run_mcp(app, settings):
+                yield
         finally:
             # Shutdown: stop the job worker (off the event loop) while the
             # clients are still connected; then the ExitStack disconnects
@@ -227,6 +230,9 @@ app.include_router(llm_router)
 app.include_router(evaluation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
+# MCP for AI agents (Streamable HTTP); not in the OpenAPI schema.
+app.add_route(MCP_PATH, MCPEndpoint(), methods=["GET", "POST", "DELETE"],
+              include_in_schema=False)
 
 # File pickers instead of text boxes for uploads on the /docs page.
 app.openapi = openapi_with_file_pickers(app)

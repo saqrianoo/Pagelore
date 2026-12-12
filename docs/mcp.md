@@ -1,0 +1,158 @@
+# MCP server
+
+Pagelore is also an [MCP](https://modelcontextprotocol.io) server, so AI
+agents and assistants (Claude Code, Claude Desktop, Cursor, VS Code, your own
+agent) can search your documents as a tool. It is part of the API, at:
+
+```
+http://localhost:8000/mcp
+```
+
+It uses the Streamable HTTP transport and starts with the app: there is
+nothing else to install or run. Each request stands on its own (stateless),
+so any replica can answer it.
+
+## Tools
+
+| Tool | Does | Needs |
+|---|---|---|
+| `list_projects` | The projects the caller can use | `read` |
+| `search` | The passages most relevant to a query, each with its citation. Without `project_ids` it searches every project the caller can use (up to 20) | `read` |
+| `list_documents` | A project's documents | `read` |
+| `read_document` | A document's extracted text, section by section (up to `max_chars`) | `read` |
+| `add_text` | Add a text, Markdown or HTML document (chunked and indexed at once) | `write` |
+| `add_urls` | Import web pages or files from URLs; `background` for whole sites | `write` |
+| `get_job` | The progress of a background import | `read` |
+
+`search` takes the main retrieval options: `top_k`, `mode` (`vector`,
+`keyword` or `hybrid`), `neighbors` (surrounding text), and `document_ids` /
+`file_extensions` filters. Results are JSON text with `citation`, `text`,
+`score` and the document's ids. For everything else (reranking, query
+transformations, the knowledge graph, metadata filters), use the
+[REST API](reference/api/retrieval.md).
+
+## Authentication
+
+The MCP endpoint follows the same [authentication](configuration/authentication.md)
+as the REST API:
+
+- **`AUTH_ENABLED=false`:** no key is needed, and every tool can be used.
+- **`AUTH_ENABLED=true`:** requests need an API key, in
+  `Authorization: Bearer <key>` or `X-API-Key: <key>`. Without one, or with a
+  wrong one, the endpoint answers `401` before any tool runs.
+
+Each tool calls the REST API with the caller's key, so every rule of the
+key applies:
+
+- **Scope:** a `read` key can list, search and read; `add_text` and
+  `add_urls` need a `write` key (they answer
+  `403: This key has the 'read' scope; this endpoint needs 'write'.`).
+- **Projects:** a key limited to projects only lists and searches those.
+- **Bound users:** a key bound to a user only finds the documents that user
+  may see ([document permissions](configuration/permissions.md)), and can't
+  pass another `user`. Give each end user's agent a key bound to them.
+
+A key with the `read` scope is enough for an assistant that only searches.
+
+## Connect a client
+
+Replace the key with one of yours, or drop the header when authentication is
+off.
+
+=== "Claude Code"
+
+    ```bash
+    claude mcp add --transport http pagelore http://localhost:8000/mcp \
+      --header "Authorization: Bearer $PAGELORE_KEY"
+    ```
+
+=== "Cursor"
+
+    `.cursor/mcp.json` in the project, or `~/.cursor/mcp.json`:
+
+    ```json
+    {
+      "mcpServers": {
+        "pagelore": {
+          "url": "http://localhost:8000/mcp",
+          "headers": { "Authorization": "Bearer pl_..." }
+        }
+      }
+    }
+    ```
+
+=== "VS Code"
+
+    `.vscode/mcp.json`:
+
+    ```json
+    {
+      "servers": {
+        "pagelore": {
+          "type": "http",
+          "url": "http://localhost:8000/mcp",
+          "headers": { "Authorization": "Bearer pl_..." }
+        }
+      }
+    }
+    ```
+
+=== "Claude Desktop"
+
+    Claude Desktop starts local MCP servers as commands, so connect through
+    [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) (needs Node.js),
+    in `claude_desktop_config.json`:
+
+    ```json
+    {
+      "mcpServers": {
+        "pagelore": {
+          "command": "npx",
+          "args": ["mcp-remote", "http://localhost:8000/mcp",
+                   "--header", "Authorization: Bearer pl_..."]
+        }
+      }
+    }
+    ```
+
+=== "Python"
+
+    With the official SDK (`pip install "mcp>=2"`):
+
+    ```python
+    import asyncio
+
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+
+    async def main():
+        http = httpx2.AsyncClient(headers={"Authorization": "Bearer pl_..."}, timeout=60)
+        async with Client(streamable_http_client("http://localhost:8000/mcp",
+                                                 http_client=http)) as client:
+            result = await client.call_tool("search", {"query": "visa fees", "top_k": 3})
+            print(result.content[0].text)
+
+    asyncio.run(main())
+    ```
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `MCP_ENABLED` | `true` | Serve `/mcp`. `false` answers `404` there |
+| `MCP_ALLOWED_HOSTS` | empty | `Host` headers MCP requests may carry, comma-separated (`pagelore.example.com,localhost:*`; `*` = any) |
+
+`MCP_ALLOWED_HOSTS` protects a server without keys from
+[DNS rebinding](https://en.wikipedia.org/wiki/DNS_rebinding), where a web page
+in your browser reaches a server on your machine through its own host name.
+When it is empty:
+
+- **Authentication off:** only `localhost`, `127.0.0.1` and `[::1]` are
+  accepted; any other `Host` gets `421`. To reach a server without keys by
+  another name (a Docker service name, a LAN address), list it.
+- **Authentication on:** any host is accepted, since a key is needed anyway.
+
+Requests that send an `Origin` header (browsers) must come from one of the
+same hosts.

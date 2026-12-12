@@ -21,6 +21,8 @@ dependencies = [
     # Web page ingestion (POST .../documents/url) and the HTTP providers.
     "httpx>=0.28.1",
     "markdownify>=1.2.0",
+    # The MCP server (/mcp) for AI agents; written for the MCP SDK 2 API.
+    "mcp>=2.3,<3",
     "numpy>=2.2.6",
     "openpyxl>=3.1.5",
     "psycopg[binary]>=3.3.9",

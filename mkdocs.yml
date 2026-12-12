@@ -119,6 +119,7 @@ nav:
       - Reranking: retrieval/reranking.md
       - Query transformations: retrieval/query-transformations.md
       - Knowledge graph: retrieval/graph.md
+  - MCP server: mcp.md
   - LLM and evaluation:
       - LLM (optional): llm.md
       - Evaluation: evaluation/index.md

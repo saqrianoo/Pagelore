@@ -1,0 +1,297 @@
+"""The MCP endpoint without a database: a stub REST API stands in for the
+real one, to check that tools call it with the caller's key, that the
+endpoint follows AUTH_ENABLED, and how results and errors come back."""
+import anyio
+import pytest
+from fastapi import FastAPI, HTTPException, Request
+
+from controllers import Principal
+from mcp_client import mcp_client
+from models.enums import ApiKeyScopeEnum
+from routes import mcp_server
+from routes.mcp_server import MCP_PATH, MCPEndpoint, transport_security
+
+KEYS = {"read-key": ApiKeyScopeEnum.READ, "write-key": ApiKeyScopeEnum.WRITE}
+
+
+def stub_api(total_projects=1):
+    """An app with /mcp and stand-ins for the REST endpoints the tools call.
+    ``app.seen`` records each REST request (path, headers, query, body)."""
+    app = FastAPI()
+    app.add_route(MCP_PATH, MCPEndpoint(), methods=["GET", "POST", "DELETE"])
+    app.seen = []
+
+    async def record(request: Request):
+        body = await request.json() if request.method == "POST" else None
+        app.seen.append({"path": request.url.path, "headers": dict(request.headers),
+                         "query": dict(request.query_params), "body": body})
+        return body
+
+    @app.get("/api/v1/projects")
+    async def projects(request: Request):
+        await record(request)
+        return {"projects": [{"project_id": 7, "project_name": "guide", "description": None,
+                              "collection_name": "c7", "chunking": {}}],
+                "total": total_projects, "page": 1, "page_size": 20}
+
+    @app.post("/api/v1/retrieve")
+    async def retrieve(request: Request):
+        await record(request)
+        return {"query": "q", "mode": "hybrid", "project_ids": [7], "documents": [],
+                "stats": {}, "warnings": ["a warning"],
+                "results": [{"rank": 1, "score": 0.912345, "chunk_id": 3, "project_id": 7,
+                             "document_id": 2, "file_name": "guide.pdf", "chunk_index": 0,
+                             "text": "Cairo is the capital.", "context": "Before. Cairo is "
+                             "the capital. After.", "metadata": {"page": 4},
+                             "citation": "guide.pdf, page 4"}]}
+
+    @app.get("/api/v1/projects/{project_id}/documents/{document_id}")
+    async def document(project_id: int, document_id: int, request: Request):
+        await record(request)
+        if document_id == 404:
+            raise HTTPException(404, "Document 404 does not exist.")
+        return {"document_id": document_id, "file_name": "guide.pdf", "status": "indexed",
+                "chunk_count": 2, "metadata": {}, "access": None,
+                "sections": [{"page": 1, "text": "First page."},
+                             {"page": 2, "title": "Luxor", "text": "Second page."},
+                             {"page": 3, "text": "  "}]}
+
+    @app.post("/api/v1/projects/{project_id}/documents/text")
+    async def add_text(project_id: int, request: Request):
+        await record(request)
+        if request.headers.get("authorization") == "Bearer read-key":
+            raise HTTPException(403, "This key has the 'read' scope; this endpoint needs "
+                                     "'write'.")
+        return {"project_id": project_id, "processing": "inline", "counts": {"indexed": 1},
+                "warnings": [],
+                "results": [{"file_name": "notes.md", "status": "indexed",
+                             "document": {"document_id": 9, "chunk_count": 1}}]}
+
+    @app.post("/api/v1/projects/{project_id}/documents/url")
+    async def add_urls(project_id: int, request: Request):
+        await record(request)
+        raise HTTPException(422, [{"loc": ["body", "urls", 0], "msg": "Not a URL"}])
+
+    return app
+
+
+def run(app, scenario, base_url="http://localhost:8000"):
+    async def main():
+        async with mcp_client(app, base_url) as client:
+            await scenario(client)
+    anyio.run(main)
+
+
+class FakeAuth:
+    def authenticate(self, key, admin_key):
+        scope = KEYS.get(key)
+        return Principal(scope=scope) if scope else None
+
+
+@pytest.fixture
+def auth_on(monkeypatch):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setattr(mcp_server, "get_auth_controller", lambda request: FakeAuth())
+
+
+def bearer(key):
+    return {"Authorization": f"Bearer {key}"}
+
+
+# ------------------------- the endpoint -------------------------
+
+def test_the_app_serves_mcp():
+    import main
+    assert any(getattr(route, "path", None) == MCP_PATH for route in main.app.routes)
+
+
+def test_tools_and_instructions():
+    app = stub_api()
+
+    async def scenario(client):
+        info = await client.initialize()
+        assert info["serverInfo"]["name"] == "pagelore"
+        assert "search" in info["instructions"]
+        tools = {tool["name"]: tool for tool in await client.tools()}
+        assert set(tools) == {"list_projects", "search", "list_documents", "read_document",
+                              "add_text", "add_urls", "get_job"}
+        assert tools["search"]["annotations"]["readOnlyHint"] is True
+        assert tools["add_text"]["annotations"]["readOnlyHint"] is False
+        assert tools["search"]["inputSchema"]["required"] == ["query"]
+
+    run(app, scenario)
+
+
+def test_without_authentication_no_key_is_needed():
+    app = stub_api()
+
+    async def scenario(client):
+        projects = await client.call("list_projects")
+        assert projects == {"projects": [{"project_id": 7, "project_name": "guide"}],
+                            "total": 1, "page": 1}
+
+    run(app, scenario)
+    assert "authorization" not in app.seen[0]["headers"]
+
+
+def test_without_authentication_only_localhost_may_call():
+    # A web page can't reach a local server through another host name.
+    app = stub_api()
+
+    async def scenario(client):
+        response = await client.post("tools/list")
+        assert response.status_code == 421
+
+    run(app, scenario, base_url="http://evil.example")
+
+
+def test_with_authentication_a_key_is_required(auth_on):
+    app = stub_api()
+
+    async def scenario(client):
+        missing = await client.post("tools/list")
+        assert missing.status_code == 401 and "API key is required" in missing.text
+        assert missing.headers["www-authenticate"] == "Bearer"
+        wrong = await client.post("tools/list", headers=bearer("nope"))
+        assert wrong.status_code == 401 and "Invalid or expired" in wrong.text
+        assert len(await client.tools(headers=bearer("read-key"))) == 7
+
+    run(app, scenario, base_url="http://pagelore.example.com")  # any host, with a key
+    assert app.seen == []
+
+
+@pytest.mark.parametrize("headers", [bearer("write-key"), {"X-API-Key": "write-key"}])
+def test_the_key_is_passed_to_the_rest_api(auth_on, headers):
+    app = stub_api()
+
+    async def scenario(client):
+        await client.call("list_projects", headers=headers)
+
+    run(app, scenario)
+    sent = app.seen[0]["headers"]
+    for name, value in headers.items():
+        assert sent[name.lower()] == value
+
+
+def test_the_rest_api_decides_what_a_key_may_do(auth_on):
+    app = stub_api()
+
+    async def scenario(client):
+        error = await client.error("add_text", {"project_id": 7, "text": "Notes."},
+                                   headers=bearer("read-key"))
+        assert error.endswith("403: This key has the 'read' scope; this endpoint needs "
+                              "'write'.")
+        added = await client.call("add_text", {"project_id": 7, "text": "Notes.",
+                                               "file_name": "notes.md", "format": "markdown",
+                                               "metadata": {"team": "a"}},
+                                  headers=bearer("write-key"))
+        assert added == {"project_id": 7, "processing": "inline", "counts": {"indexed": 1},
+                         "results": [{"file_name": "notes.md", "status": "indexed",
+                                      "document_id": 9, "chunk_count": 1}]}
+
+    run(app, scenario)
+    assert app.seen[-1]["body"] == {"items": [{"text": "Notes.", "format": "markdown",
+                                               "file_name": "notes.md"}],
+                                    "metadata": {"team": "a"}}
+
+
+def test_mcp_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    app = stub_api()
+
+    async def scenario(client):
+        response = await client.post("tools/list")
+        assert response.status_code == 404 and "MCP_ENABLED" in response.text
+
+    run(app, scenario)
+
+
+@pytest.mark.parametrize("auth, hosts, protected, allowed", [
+    (False, "", True, ["localhost:*", "127.0.0.1:*"]),
+    (True, "", False, None),
+    (True, "pagelore.example.com", True, ["pagelore.example.com"]),
+    (False, " a.example , b.example:8000 ", True, ["a.example", "b.example:8000"]),
+    (False, "*", False, None),
+])
+def test_allowed_hosts(auth, hosts, protected, allowed):
+    from types import SimpleNamespace
+    security = transport_security(SimpleNamespace(AUTH_ENABLED=auth, MCP_ALLOWED_HOSTS=hosts))
+    assert security.enable_dns_rebinding_protection is protected
+    for host in allowed or []:
+        assert host in security.allowed_hosts
+        assert f"https://{host}" in security.allowed_origins
+
+
+# ------------------------- tools -------------------------
+
+def test_search_every_project_and_short_results():
+    app = stub_api()
+
+    async def scenario(client):
+        found = await client.call("search", {"query": "capital of Egypt", "neighbors": 1,
+                                             "file_extensions": ["pdf"], "user": "u1",
+                                             "groups": ["staff"]})
+        assert found == {"query": "capital of Egypt", "mode": "hybrid", "warnings": ["a warning"],
+                         "results": [{"rank": 1, "score": 0.9123,
+                                      "citation": "guide.pdf, page 4",
+                                      "text": "Before. Cairo is the capital. After.",
+                                      "project_id": 7, "document_id": 2,
+                                      "file_name": "guide.pdf", "chunk_id": 3}]}
+
+    run(app, scenario)
+    assert [seen["path"] for seen in app.seen] == ["/api/v1/projects", "/api/v1/retrieve"]
+    assert app.seen[1]["body"] == {"query": "capital of Egypt", "project_ids": [7], "top_k": 5,
+                                   "neighbors": 1, "filters": {"file_extensions": ["pdf"]},
+                                   "user": {"id": "u1", "groups": ["staff"]}}
+
+
+def test_search_asks_for_projects_when_there_are_many():
+    app = stub_api(total_projects=21)
+
+    async def scenario(client):
+        error = await client.error("search", {"query": "x"})
+        assert "There are 21 projects; pass project_ids" in error
+        await client.call("search", {"query": "x", "project_ids": [7], "mode": "keyword"})
+
+    run(app, scenario)
+    assert app.seen[-1]["body"]["mode"] == "keyword"
+
+
+def test_read_document_text_by_section():
+    app = stub_api()
+
+    async def scenario(client):
+        document = await client.call("read_document", {"project_id": 7, "document_id": 2,
+                                                       "user": "u1"})
+        assert document["text"] == ("## Page 1\n\nFirst page.\n\n"
+                                    "## Page 2 · Luxor\n\nSecond page.")
+        assert document["truncated"] is False and document["file_name"] == "guide.pdf"
+        cut = await client.call("read_document", {"project_id": 7, "document_id": 2,
+                                                  "max_chars": 100})
+        assert cut["total_chars"] == len(document["text"]) and not cut["truncated"]
+        error = await client.error("read_document", {"project_id": 7, "document_id": 404})
+        assert error.endswith("404: Document 404 does not exist.")
+
+    run(app, scenario)
+    assert app.seen[0]["query"] == {"with_sections": "true", "user": "u1"}
+
+
+def test_validation_errors_name_the_field():
+    app = stub_api()
+
+    async def scenario(client):
+        error = await client.error("add_urls", {"project_id": 7, "urls": ["nope"]})
+        assert error == "Error executing tool add_urls: 422: urls.0: Not a URL"
+
+    run(app, scenario)
+
+
+def test_tool_arguments_are_checked_before_the_api_is_called():
+    app = stub_api()
+
+    async def scenario(client):
+        await client.error("search", {"query": ""})
+        await client.error("search", {"query": "x", "top_k": 500})
+
+    run(app, scenario)
+    assert app.seen == []
