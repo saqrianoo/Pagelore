@@ -14,6 +14,15 @@ class Settings(BaseSettings):
     # database: use it to create the first keys. At least 32 characters.
     ADMIN_API_KEY: Optional[str] = None
 
+    # ========================= MCP server =========================
+    # The MCP endpoint (/mcp) for AI agents, with the same API keys and rules
+    # as the REST API.
+    MCP_ENABLED: bool = True
+    # Host headers MCP requests may carry, comma-separated, e.g.
+    # "pagelore.example.com,localhost:*" ("*" = any). Empty: only localhost
+    # while AUTH_ENABLED=false (against DNS rebinding), any host when it is on.
+    MCP_ALLOWED_HOSTS: str = ""
+
     # ========================= Vector DB Config =========================
     # One of: QDRANT, CHROMA, PINECONE, WEAVIATE, MILVUS, PGVECTOR, FAISS, LANCEDB, ELASTICSEARCH
     VECTOR_DB_BACKEND: str = "QDRANT"

@@ -1,0 +1,432 @@
+"""The MCP server: Pagelore's search and ingestion as tools for AI agents
+(Claude, Cursor, any MCP client), at ``/mcp`` (Streamable HTTP).
+
+Each tool calls the REST API inside this process with the caller's own
+credentials, so MCP follows the same rules as the REST API:
+
+* with ``AUTH_ENABLED=false`` anyone who can reach the server can use every
+  tool;
+* with it on, a request without a valid API key is refused (401) before MCP
+  sees it, and each tool runs with the key's scope (a ``read`` key can search
+  but not add documents), its projects, and its bound user (who only finds
+  the documents they may see).
+
+The server is stateless: every request stands on its own, so any replica can
+answer it. It runs with the app (started and stopped by its lifespan).
+"""
+import contextvars
+from contextlib import asynccontextmanager
+from typing import Annotated, Any, Dict, List, Literal, Optional
+
+import httpx
+from fastapi import FastAPI
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import ToolAnnotations
+from pydantic import Field
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import Receive, Scope, Send
+
+from utils.config import get_settings
+from .dependencies import get_auth_controller
+
+MCP_PATH = "/mcp"
+# Hosts a local server is reached by. With authentication off, MCP requests
+# must name one of them (unless MCP_ALLOWED_HOSTS says otherwise), so a web
+# page can't reach a local server through DNS rebinding.
+LOCAL_HOSTS = ("localhost:*", "127.0.0.1:*", "[::1]:*", "localhost", "127.0.0.1", "[::1]")
+# Request headers that carry the API key, passed on to the REST API.
+CREDENTIAL_HEADERS = ("authorization", "x-api-key")
+# search without project_ids searches every project the caller can use, up to
+# the most POST /retrieve takes at once.
+MAX_SEARCH_PROJECTS = 20
+DEFAULT_MAX_CHARS = 20_000
+
+INSTRUCTIONS = """\
+Pagelore is a document search service. Its documents are grouped in projects.
+
+- list_projects shows the projects you can use; search finds the passages most
+  relevant to a question, each with a citation (file, page, section).
+- Quote or cite the `citation` of the results you use. Read a whole document
+  with read_document when the passages are not enough.
+- add_text and add_urls add documents (they need a key that may write).
+"""
+
+# The REST API app and the caller's credentials, for the tools of the request
+# being handled (set by MCPEndpoint; copied into the tasks MCP starts for it).
+_call_context: contextvars.ContextVar = contextvars.ContextVar("pagelore_mcp_call")
+
+
+# ------------------------- the endpoint -------------------------
+
+def transport_security(settings) -> TransportSecuritySettings:
+    """Which Host (and Origin) headers MCP requests may carry:
+    MCP_ALLOWED_HOSTS when set ("*" = any), else only localhost when
+    authentication is off, and any host when it is on (a key is needed)."""
+    hosts = [h.strip() for h in (settings.MCP_ALLOWED_HOSTS or "").split(",") if h.strip()]
+    if "*" in hosts or (not hosts and settings.AUTH_ENABLED):
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    hosts = hosts or list(LOCAL_HOSTS)
+    origins = [f"{scheme}://{host}" for host in hosts for scheme in ("http", "https")]
+    return TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                                     allowed_hosts=hosts, allowed_origins=origins)
+
+
+def _error(status_code: int, message: str, **headers) -> JSONResponse:
+    return JSONResponse({"detail": message}, status_code=status_code, headers=headers or None)
+
+
+def _api_key(request: Request) -> str:
+    key = request.headers.get("x-api-key") or ""
+    if not key:
+        scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer":
+            key = credentials
+    return key.strip()
+
+
+class MCPEndpoint:
+    """The ASGI app at ``/mcp``: checks the API key as the REST API does,
+    then hands the request to the running MCP session manager."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        settings = get_settings()
+        manager = getattr(request.app.state, "mcp_session_manager", None)
+        if manager is None:
+            response = (_error(404, "The MCP server is off (MCP_ENABLED=false).")
+                        if not settings.MCP_ENABLED else
+                        _error(503, "The MCP server is not running yet."))
+            return await response(scope, receive, send)
+        if settings.AUTH_ENABLED:
+            key = _api_key(request)
+            unauthorized = {"WWW-Authenticate": "Bearer"}
+            if not key:
+                return await _error(401, "An API key is required: send `Authorization: Bearer "
+                                         "<key>` or `X-API-Key: <key>`.",
+                                    **unauthorized)(scope, receive, send)
+            principal = await run_in_threadpool(get_auth_controller(request).authenticate, key,
+                                                settings.ADMIN_API_KEY)
+            if principal is None:
+                return await _error(401, "Invalid or expired API key.",
+                                    **unauthorized)(scope, receive, send)
+        credentials = {name: request.headers[name] for name in CREDENTIAL_HEADERS
+                       if name in request.headers}
+        token = _call_context.set((request.app, credentials))
+        try:
+            await manager.handle_request(scope, receive, send)
+        finally:
+            _call_context.reset(token)
+
+
+@asynccontextmanager
+async def run_mcp(app: FastAPI, settings=None):
+    """Run the MCP server while the app runs (from its lifespan). A new
+    session manager each time, since one can only be run once."""
+    settings = settings or get_settings()
+    if not settings.MCP_ENABLED:
+        app.state.mcp_session_manager = None
+        yield
+        return
+    server = build_server(settings)
+    server.streamable_http_app(streamable_http_path=MCP_PATH, stateless_http=True,
+                               json_response=True,
+                               transport_security=transport_security(settings))
+    manager = server.session_manager
+    async with manager.run():
+        app.state.mcp_session_manager = manager
+        try:
+            yield
+        finally:
+            app.state.mcp_session_manager = None
+
+
+# ------------------------- calling the REST API -------------------------
+
+def _error_detail(response: httpx.Response) -> str:
+    try:
+        detail = response.json().get("detail", response.text)
+    except (ValueError, AttributeError):
+        detail = response.text
+    if isinstance(detail, list):  # validation errors
+        detail = "; ".join(
+            f"{'.'.join(str(p) for p in error.get('loc', [])[1:]) or 'request'}: "
+            f"{error.get('msg')}" for error in detail if isinstance(error, dict)) or str(detail)
+    return f"{response.status_code}: {detail}"
+
+
+async def call_api(method: str, path: str, *, params: Optional[dict] = None,
+                   body: Optional[dict] = None) -> Any:
+    """Call the REST API in this process as the MCP caller; an error
+    response becomes a ToolError with the API's message."""
+    try:
+        app, credentials = _call_context.get()
+    except LookupError:
+        raise ToolError("Pagelore tools run only through the /mcp endpoint.")
+    if params:
+        params = {k: v for k, v in params.items() if v is not None}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://pagelore.internal",
+                                 headers=credentials, timeout=None) as client:
+        response = await client.request(method, path, params=params, json=body)
+    if response.status_code >= 400:
+        raise ToolError(_error_detail(response))
+    return response.json() if response.content else None
+
+
+# ------------------------- tools -------------------------
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+ADDS_DOCUMENTS = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                 idempotentHint=False, openWorldHint=False)
+FETCHES_URLS = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                               idempotentHint=False, openWorldHint=True)
+
+ProjectId = Annotated[int, Field(ge=1, description="The project's id (from list_projects).")]
+UserIdArg = Annotated[Optional[str], Field(
+    min_length=1, max_length=256,
+    description="Only use the documents this user may see. A key bound to a user always does, "
+                "and can't name another one.")]
+GroupsArg = Annotated[Optional[List[str]], Field(
+    description="Only use the documents these groups may see.")]
+
+
+def _identity(user: Optional[str], groups: Optional[List[str]]) -> Optional[dict]:
+    if user is None and not groups:
+        return None
+    return {"id": user, "groups": groups or None}
+
+
+def _as_params(user: Optional[str], groups: Optional[List[str]]) -> dict:
+    return {"user": user, "groups": groups or None}
+
+
+def _document_summary(document: dict) -> dict:
+    keys = ("document_id", "file_name", "status", "source", "source_uri", "external_id",
+            "version", "chunk_count", "metadata", "error", "created_at")
+    return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
+
+
+def _upload_summary(body: dict) -> dict:
+    results = []
+    for result in body.get("results", []):
+        item = {"file_name": result.get("file_name"), "status": result.get("status")}
+        document = result.get("document") or {}
+        for key in ("document_id", "chunk_count"):
+            if document.get(key) is not None:
+                item[key] = document[key]
+        for key in ("source_uri", "message"):
+            if result.get(key):
+                item[key] = result[key]
+        results.append(item)
+    summary = {"project_id": body.get("project_id"), "processing": body.get("processing"),
+               "counts": body.get("counts", {}), "results": results}
+    if body.get("job_id") is not None:
+        summary["job_id"] = body["job_id"]
+    if body.get("warnings"):
+        summary["warnings"] = body["warnings"]
+    return summary
+
+
+def _section_heading(section: dict) -> str:
+    parts = []
+    for key, label in (("page", "Page"), ("slide", "Slide"), ("sheet", "Sheet")):
+        if section.get(key) is not None:
+            parts.append(f"{label} {section[key]}")
+    title = section.get("title") or section.get("heading")
+    if title:
+        parts.append(str(title))
+    return " · ".join(parts)
+
+
+async def list_projects(
+    page: Annotated[int, Field(ge=1)] = 1,
+    page_size: Annotated[int, Field(ge=1, le=100)] = 50,
+) -> Dict[str, Any]:
+    """The document projects you can use, newest first."""
+    body = await call_api("GET", "/api/v1/projects",
+                          params={"page": page, "page_size": page_size})
+    keys = ("project_id", "project_name", "description", "text_search_language", "created_at")
+    return {"projects": [{k: p.get(k) for k in keys if p.get(k) is not None}
+                         for p in body["projects"]],
+            "total": body["total"], "page": body["page"]}
+
+
+async def search(
+    query: Annotated[str, Field(min_length=1, max_length=8000,
+                                description="The question or keywords to search for.")],
+    project_ids: Annotated[Optional[List[int]], Field(
+        description=f"The projects to search; omit to search every project you can "
+                          f"use (at most {MAX_SEARCH_PROJECTS}).")] = None,
+    top_k: Annotated[int, Field(ge=1, le=50, description="Passages to return.")] = 5,
+    mode: Annotated[Optional[Literal["vector", "keyword", "hybrid"]], Field(
+        description="vector (meaning), keyword (exact words) or hybrid (both); "
+                          "omit for the server's default.")] = None,
+    neighbors: Annotated[int, Field(
+        ge=0, le=10, description="Add this many chunks before and after each passage, for "
+                                 "more context.")] = 0,
+    document_ids: Annotated[Optional[List[int]], Field(
+        description="Only search these documents.")] = None,
+    file_extensions: Annotated[Optional[List[str]], Field(
+        description="Only search these file types, e.g. [\"pdf\", \"docx\"].")] = None,
+    user: UserIdArg = None,
+    groups: GroupsArg = None,
+) -> Dict[str, Any]:
+    """Find the passages most relevant to a query, each with its citation
+    (file, page, section) and the document it comes from."""
+    if not project_ids:
+        listed = await call_api("GET", "/api/v1/projects",
+                                params={"page": 1, "page_size": MAX_SEARCH_PROJECTS})
+        project_ids = [p["project_id"] for p in listed["projects"]]
+        if not project_ids:
+            raise ToolError("There are no projects to search.")
+        if listed["total"] > MAX_SEARCH_PROJECTS:
+            raise ToolError(f"There are {listed['total']} projects; pass project_ids (at most "
+                            f"{MAX_SEARCH_PROJECTS}, from list_projects).")
+    request: Dict[str, Any] = {"query": query, "project_ids": project_ids, "top_k": top_k,
+                               "neighbors": neighbors}
+    if mode is not None:
+        request["mode"] = mode
+    filters = {k: v for k, v in (("document_ids", document_ids),
+                                 ("file_extensions", file_extensions)) if v}
+    if filters:
+        request["filters"] = filters
+    identity = _identity(user, groups)
+    if identity:
+        request["user"] = identity
+    body = await call_api("POST", "/api/v1/retrieve", body=request)
+    results = []
+    for result in body["results"]:
+        results.append({
+            "rank": result["rank"], "score": round(result["score"], 4),
+            "citation": result["citation"],
+            "text": result.get("context") or result["text"],
+            "project_id": result["project_id"], "document_id": result["document_id"],
+            "file_name": result["file_name"], "chunk_id": result["chunk_id"],
+        })
+    answer: Dict[str, Any] = {"query": query, "mode": body.get("mode"), "results": results}
+    if body.get("warnings"):
+        answer["warnings"] = body["warnings"]
+    return answer
+
+
+async def list_documents(
+    project_id: ProjectId,
+    page: Annotated[int, Field(ge=1)] = 1,
+    page_size: Annotated[int, Field(ge=1, le=100)] = 50,
+    status: Annotated[Optional[Literal["pending", "processing", "indexed", "failed"]], Field(
+        description="Only documents with this status.")] = None,
+    user: UserIdArg = None,
+    groups: GroupsArg = None,
+) -> Dict[str, Any]:
+    """A project's documents, newest first."""
+    body = await call_api("GET", f"/api/v1/projects/{project_id}/documents",
+                          params={"page": page, "page_size": page_size, "status": status,
+                                  **_as_params(user, groups)})
+    return {"documents": [_document_summary(d) for d in body["documents"]],
+            "total": body["total"], "page": body["page"]}
+
+
+async def read_document(
+    project_id: ProjectId,
+    document_id: Annotated[int, Field(ge=1, description="The document's id (from search or "
+                                                        "list_documents).")],
+    max_chars: Annotated[int, Field(ge=100, le=200_000, description="Return at most this "
+                                                                    "much text.")]
+    = DEFAULT_MAX_CHARS,
+    user: UserIdArg = None,
+    groups: GroupsArg = None,
+) -> Dict[str, Any]:
+    """A document's extracted text, section by section (with page, slide or
+    title headings), cut at max_chars."""
+    body = await call_api("GET", f"/api/v1/projects/{project_id}/documents/{document_id}",
+                          params={"with_sections": "true", **_as_params(user, groups)})
+    parts = []
+    for section in body.get("sections") or []:
+        heading = _section_heading(section)
+        text = (section.get("text") or "").strip()
+        if text:
+            parts.append(f"## {heading}\n\n{text}" if heading else text)
+    text = "\n\n".join(parts)
+    document = _document_summary(body)
+    document.update(text=text[:max_chars], truncated=len(text) > max_chars,
+                    total_chars=len(text))
+    return document
+
+
+async def add_text(
+    project_id: ProjectId,
+    text: Annotated[str, Field(min_length=1, description="The document's content.")],
+    file_name: Annotated[Optional[str], Field(
+        min_length=1, max_length=512,
+        description="A name for the document, e.g. \"meeting-notes.md\".")] = None,
+    format: Annotated[Literal["text", "markdown", "html"], Field(
+        description="How the text is written.")] = "text",
+    metadata: Annotated[Optional[Dict[str, Any]], Field(
+        description="Your metadata for the document (filterable).")] = None,
+) -> Dict[str, Any]:
+    """Add a text, Markdown or HTML document to a project; it is chunked
+    and indexed at once. Needs a key that may write."""
+    item: Dict[str, Any] = {"text": text, "format": format}
+    if file_name:
+        item["file_name"] = file_name
+    request: Dict[str, Any] = {"items": [item]}
+    if metadata:
+        request["metadata"] = metadata
+    body = await call_api("POST", f"/api/v1/projects/{project_id}/documents/text", body=request)
+    return _upload_summary(body)
+
+
+async def add_urls(
+    project_id: ProjectId,
+    urls: Annotated[List[str], Field(min_length=1, max_length=50,
+                                     description="Web pages or files to import.")],
+    max_depth: Annotated[int, Field(ge=0, le=10, description="Follow links this many clicks "
+                                                             "away (same site).")] = 0,
+    max_pages: Annotated[Optional[int], Field(ge=1, description="Import at most this "
+                                                                      "many pages.")] = None,
+    background: Annotated[bool, Field(description="Return at once with a job_id to check "
+                                                  "with get_job (for whole sites).")] = False,
+) -> Dict[str, Any]:
+    """Import web pages or files from URLs into a project. Needs a key that
+    may write."""
+    request: Dict[str, Any] = {"urls": urls, "max_depth": max_depth, "background": background}
+    if max_pages is not None:
+        request["max_pages"] = max_pages
+    body = await call_api("POST", f"/api/v1/projects/{project_id}/documents/url", body=request)
+    return _upload_summary(body)
+
+
+async def get_job(
+    project_id: ProjectId,
+    job_id: Annotated[int, Field(ge=1, description="The job_id add_urls returned.")],
+) -> Dict[str, Any]:
+    """The progress of a background import."""
+    return await call_api("GET", f"/api/v1/projects/{project_id}/jobs/{job_id}")
+
+
+TOOLS = (
+    (list_projects, "List projects", READ_ONLY),
+    (search, "Search documents", READ_ONLY),
+    (list_documents, "List documents", READ_ONLY),
+    (read_document, "Read a document", READ_ONLY),
+    (add_text, "Add a text document", ADDS_DOCUMENTS),
+    (add_urls, "Import URLs", FETCHES_URLS),
+    (get_job, "Check an import job", READ_ONLY),
+)
+
+
+def build_server(settings=None) -> MCPServer:
+    settings = settings or get_settings()
+    server = MCPServer(name="pagelore", title="Pagelore", version=settings.APP_VERSION,
+                       instructions=INSTRUCTIONS,
+                       website_url="https://saqrianoo.github.io/Pagelore/")
+    for function, title, annotations in TOOLS:
+        # Results as JSON text only: structured copies would double what the
+        # model reads.
+        server.add_tool(function, title=title, annotations=annotations,
+                        structured_output=False)
+    return server

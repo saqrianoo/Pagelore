@@ -92,6 +92,8 @@ configuration.
   LLM, GLiNER or rules; a Personalized PageRank walk finds chunks the
   query never names
 - Search across several projects at once
+- **MCP server** at `/mcp`: AI agents (Claude, Cursor, VS Code, ...) search
+  and add documents as tools, with the same API keys and permissions
 - **Evaluation:** generate test questions and compare search settings on
   your own data (hit rate, MRR, nDCG, recall, precision, latency)
 
@@ -900,6 +902,30 @@ takes `weight`, `seed_chunks`, `entity_seeds`, `hops` and `damping`. The
 graph can also be browsed: entities, their mentions, neighbourhoods and
 relations. See [Knowledge graph](https://saqrianoo.github.io/Pagelore/retrieval/graph/).
 
+## MCP server
+
+Pagelore is also an [MCP](https://modelcontextprotocol.io) server, so AI
+agents can search your documents as a tool. It runs inside the API at
+`http://localhost:8000/mcp` (Streamable HTTP, stateless), with seven tools:
+`list_projects`, `search`, `list_documents`, `read_document`, `add_text`,
+`add_urls` and `get_job`.
+
+It follows the same authentication as the REST API. With
+`AUTH_ENABLED=false` no key is needed. With it on, requests need an API key
+(`Authorization: Bearer <key>` or `X-API-Key`), and each tool runs with that
+key's scope, projects and bound user: a `read` key can search but not add
+documents, and a key bound to a user only finds what that user may see.
+
+```bash
+# Claude Code
+claude mcp add --transport http pagelore http://localhost:8000/mcp \
+  --header "Authorization: Bearer $PAGELORE_KEY"
+```
+
+Cursor, VS Code, Claude Desktop and Python setups, the tools' options and the
+`MCP_ALLOWED_HOSTS` setting are in the
+[MCP server docs](https://saqrianoo.github.io/Pagelore/mcp/).
+
 ## LLM (optional)
 
 Pagelore can use an LLM for its own internal work: writing
@@ -1060,6 +1086,7 @@ them. These are the main groups:
 | Group | Key settings |
 |---|---|
 | Authentication | `AUTH_ENABLED`, `ADMIN_API_KEY` |
+| MCP server | `MCP_ENABLED`, `MCP_ALLOWED_HOSTS` |
 | Vector DB | `VECTOR_DB_BACKEND`, `VECTOR_DB_URL`, `VECTOR_DB_API_KEY`, `VECTOR_DB_PATH`, `VECTOR_DB_DISTANCE_METHOD` |
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_QUERY_PREFIX` / `EMBEDDING_DOCUMENT_PREFIX` |
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
@@ -1180,7 +1207,8 @@ Requests send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
 `read` keys can search, `write` keys can also change projects and
 documents, and `admin` keys can also manage keys and the raw vector DB API.
 A key limited to projects gets 403 on any other project. The health checks
-`GET /api/v1/` and `GET /api/v1/health` stay public.
+`GET /api/v1/` and `GET /api/v1/health` stay public. The MCP server
+(`/mcp`) takes the same keys, with the same rules.
 
 ### Document permissions
 
@@ -1328,7 +1356,7 @@ Pagelore/
 │   └── env/                    # .env.example.app, .env.example.postgres
 ├── src/
 │   ├── main.py                 # FastAPI app; shared clients created at startup
-│   ├── routes/                 # HTTP layer: endpoints, schemas, error mapping
+│   ├── routes/                 # HTTP layer: endpoints, schemas, error mapping, MCP server
 │   ├── controllers/            # Use cases: ingest, process, retrieve, evaluate, ...
 │   ├── models/
 │   │   ├── db_schemes/pagelore # SQLAlchemy tables and Alembic migrations

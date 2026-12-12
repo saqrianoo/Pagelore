@@ -114,6 +114,16 @@ reranker can each be swapped through configuration.
 
     [:octicons-arrow-right-24: Evaluation](evaluation/index.md)
 
+-   :material-robot-outline:{ .lg .middle } **MCP server for agents**
+
+    ---
+
+    Claude, Cursor, VS Code and any MCP client search your documents and add
+    new ones as tools, at `/mcp`, with the same API keys and permissions as
+    the REST API.
+
+    [:octicons-arrow-right-24: MCP server](mcp.md)
+
 -   :material-shield-check-outline:{ .lg .middle } **Built for production**
 
     ---

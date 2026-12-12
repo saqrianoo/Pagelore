@@ -12,6 +12,12 @@ APP_VERSION="0.2.0"
 AUTH_ENABLED=false
 ADMIN_API_KEY=
 
+# ========================= MCP server =========================
+# /mcp for AI agents. With AUTH_ENABLED=false only localhost may call it:
+# list other host names (e.g. a service name) in MCP_ALLOWED_HOSTS.
+MCP_ENABLED=true
+MCP_ALLOWED_HOSTS=
+
 # ========================= Metadata DB Config =========================
 # Same credentials as docker/env/.env.postgres
 POSTGRES_USERNAME="admin"

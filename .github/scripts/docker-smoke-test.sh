@@ -82,4 +82,16 @@ results=$(post "/projects/$project_id/retrieve" \
     | json 'len(data["results"])')
 [ "$results" -ge 1 ] || fail "retrieval returned no results"
 
-echo "Smoke test passed: migrated, started, indexed and retrieved ($results result(s))."
+# The MCP server (/mcp): its search tool finds the same document.
+out=$(mktemp)
+code=$(curl -sS -o "$out" -w '%{http_code}' -X POST "http://localhost:${APP_PORT:-8000}/mcp" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2025-06-18' \
+    -d "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {
+        \"name\": \"search\", \"arguments\": {\"query\": \"Where are the documents kept?\",
+        \"project_ids\": [$project_id], \"top_k\": 1}}}")
+[ "$code" = "200" ] || { cat "$out" >&2; fail "POST /mcp returned $code, expected 200"; }
+found=$(json 'json.loads(data["result"]["content"][0]["text"])["results"][0]["file_name"]' < "$out")
+[ "$found" = "smoke.txt" ] || fail "the MCP search tool found '$found', not smoke.txt"
+
+echo "Smoke test passed: migrated, started, indexed and retrieved ($results result(s)), also through MCP."
