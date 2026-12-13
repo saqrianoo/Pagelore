@@ -6,6 +6,7 @@ from sqlalchemy.dialects.postgresql import REGCONFIG
 from .BaseDataModel import BaseDataModel
 from .ChunkModel import search_text
 from .db_schemes import DataChunk, Project
+from .text_search import normalized
 
 # Fields ``update_project`` may change.
 UPDATABLE_FIELDS = ("project_name", "description", "chunking", "text_search_language", "graph")
@@ -107,15 +108,20 @@ class ProjectModel(BaseDataModel):
                     return None
                 language = values.get("text_search_language")
                 if language is not None and language != project.text_search_language:
-                    session.execute(
-                        update(DataChunk).where(DataChunk.project_id == project_id).values(
-                            search_vector=func.to_tsvector(
-                                cast(language, REGCONFIG),
-                                search_text(DataChunk.chunk_context, DataChunk.chunk_text))))
+                    self._rebuild_search_vectors(session, project_id, language)
                 for name, value in values.items():
                     setattr(project, name, self.strip_nul(value))
             session.refresh(project)
         return project
+
+    @staticmethod
+    def _rebuild_search_vectors(session, project_id: int, language: str) -> None:
+        session.execute(
+            update(DataChunk).where(DataChunk.project_id == project_id).values(
+                search_vector=func.to_tsvector(
+                    cast(language, REGCONFIG),
+                    normalized(search_text(DataChunk.chunk_context, DataChunk.chunk_text),
+                               language))))
 
     def text_search_languages(self) -> List[str]:
         """The Postgres text search configurations (english, arabic, simple, ...)."""

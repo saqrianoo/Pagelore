@@ -209,7 +209,7 @@ See [Background jobs](../ingestion/jobs.md).
 
 | Setting | Default | |
 |---|---|---|
-| `TEXT_SEARCH_LANGUAGE` | `english` | Keyword index language of new projects. `simple` for no stemming |
+| `TEXT_SEARCH_LANGUAGE` | `arabic_english` | Keyword index language of new projects: `arabic_english` stems Arabic and English words each in their language ([Arabic](../retrieval/hybrid.md#arabic)). `simple` for no stemming |
 
 ## File types
 

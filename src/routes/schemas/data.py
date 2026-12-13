@@ -129,8 +129,9 @@ class CreateProjectRequest(BaseModel):
     text_search_language: Optional[TextSearchLanguage] = Field(
         None, description="Postgres text search configuration of the keyword index: english, "
                           "arabic, french, ..., or simple (no stemming, any language). "
-                          "Default: TEXT_SEARCH_LANGUAGE. GET /api/v1/data/text-search-languages "
-                          "lists them.")
+                          "Default: TEXT_SEARCH_LANGUAGE (arabic_english: Arabic and English "
+                          "words each stemmed in their language). "
+                          "GET /api/v1/data/text-search-languages lists them.")
     graph: Optional[GraphSettingsRequest] = Field(
         None, description="Knowledge graph settings (off by default).")
 

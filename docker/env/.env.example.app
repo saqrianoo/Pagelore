@@ -88,8 +88,9 @@ CHUNK_OVERLAP=200
 PARENT_CHUNK_SIZE=
 # Contextual retrieval: the LLM writes a context per chunk (needs LLM_PROVIDER).
 CHUNK_LLM_CONTEXT=false
-# Keyword index language of new projects (english, arabic, ..., simple).
-TEXT_SEARCH_LANGUAGE="english"
+# Keyword index language of new projects: arabic_english (Arabic and English
+# words each stemmed in their language), english, arabic, ..., simple.
+TEXT_SEARCH_LANGUAGE="arabic_english"
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;
 # legacy .doc/.xls/.ppt need LibreOffice (see docker/pagelore/Dockerfile).
 OCR_LANGUAGES="eng"

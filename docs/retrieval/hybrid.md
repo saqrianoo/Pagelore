@@ -45,15 +45,64 @@ words dropped according to the project's language.
 ### Language
 
 A project's `text_search_language` (default `TEXT_SEARCH_LANGUAGE`,
-`english`) picks the stemmer and stop words. Set it when you create the
+`arabic_english`) picks the stemmer and stop words. Set it when you create the
 project, or `PATCH` it later, which rebuilds the project's keyword index.
 
 - Use `simple` for no stemming, or for languages Postgres has no stemmer
   for.
-- `GET /api/v1/data/text-search-languages` lists the choices (english,
-  arabic, german, french, spanish, ... on a standard install).
+- `GET /api/v1/data/text-search-languages` lists the choices (arabic_english,
+  english, arabic, german, french, spanish, ... on a standard install).
 - Projects with different languages can be searched together; each is
   searched with its own language.
+- `arabic_english`, the default, stems each word in its own language:
+  Arabic words as `arabic` does, English words as `english` does (with its
+  stop words). So Arabic, English and mixed documents, and mixed queries
+  such as «حجز booking», all work in one project. Postgres tells the two
+  apart by script: words of plain ASCII letters are English. For languages
+  that share the Latin script (French and English, say), a project has one
+  stemmer: pick that language, or `simple`.
+
+### Arabic
+
+Arabic is written many ways for the same word, and people type the plain
+forms. Pagelore normalizes documents and queries the same way before
+indexing, whatever the project's language:
+
+- harakat (short vowel marks) and tatweel (ـ) are removed: «مَدْرَسَةٌ»
+  matches «مدرسة», «مـــدرسة» matches «مدرسة»;
+- أ, إ, آ and ٱ become ا: «أحمد» matches «احمد»;
+- final ى becomes ي: «مستشفى» matches «مستشفي»;
+- the Persian letters ی and ک become ي and ك;
+- Arabic punctuation (، ؛ ؟ ٪) and « » become their ASCII forms, so they
+  are never read as part of a word;
+- ة and ه: «مدرسة» matches «مدرسه» (see below for how).
+
+The Arabic stemmer of `arabic_english` (and `arabic`) also removes «ال», «و»,
+«ب» and suffixes, so «المدرسة» matches «مدرسة»; the other languages keep «ال»
+as part of the word. It doesn't join broken plurals («فندق», «فنادق»).
+`arabic` leaves English words as they are: prefer `arabic_english`.
+
+Both also drop common Arabic function words («في», «من», «التي», «ما»,
+«كيف», ...), as `english` drops "the" and "and". Postgres' `arabic` has no
+stop words, and in a project that is mostly English these words are rare
+enough for BM25 to weigh them heavily: an Arabic question about an English
+document, such as «ما هي فائدة caching في الـ API؟», would otherwise rank the
+Arabic documents first.
+
+How ة and ه are matched depends on the language:
+
+- `english`, `simple` and the others: ة becomes ه.
+- `arabic` and `arabic_english`: a word-final ه becomes ة, and the stemmer
+  removes it, so «المدرسه» matches «المدرسة» and «مدرسة». Turning ة into ه
+  instead would stop the stemmer from removing «ال» from such words. The
+  stemmer removes a pronoun ه too («كتابه» and «كتابة» both become «كتاب»),
+  and a few words whose root ends in ه, written with «ال» («الفقه»,
+  «الوجه»), no longer match the form without it.
+
+In `arabic` and `arabic_english`, accented Latin letters also lose their
+accents (é becomes e): Postgres sends only plain-ASCII words to the English
+stemmer, so «café» and «résumés» are stemmed too, and «resume» finds
+«résumé».
 
 ## Fusion
 

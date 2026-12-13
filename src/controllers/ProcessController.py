@@ -460,11 +460,11 @@ class ProcessController(BaseController):
             if document.collection_id is not None:
                 self.document_model.update_document(document.document_id, collection_id=None)
             self._cleanup(project, document)
+            # In the project's language as it is now (read under a lock).
             chunk_ids, parent_ids = self.chunk_model.insert_chunks_with_parents(
                 project_id=project.project_id, document_id=document.document_id, chunks=rows,
                 parents=[{"parent_index": p.parent_index, "parent_text": p.text,
-                          "parent_metadata": p.metadata} for p in parents],
-                text_search_language=project.text_search_language)
+                          "parent_metadata": p.metadata} for p in parents])
             parent_id_of = {p.parent_index: pid for p, pid in zip(parents, parent_ids)}
 
             records = []

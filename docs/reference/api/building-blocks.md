@@ -129,8 +129,9 @@ curl "$BASE/data/text-search-languages" -H "Authorization: Bearer $KEY"
 ```
 
 ```json
-{"default": "english",
- "languages": ["arabic", "danish", "dutch", "english", "french", "german", "simple", "spanish"]}
+{"default": "arabic_english",
+ "languages": ["arabic", "arabic_english", "danish", "dutch", "english", "french", "german",
+               "simple", "spanish"]}
 ```
 
 ## `POST /data/preview`

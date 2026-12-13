@@ -67,7 +67,7 @@ limited key gets 403).
 | `description` | string | no | up to 10000 characters | `null` | |
 | `collection_name` | string | no | 3 to 45 characters matching `^[A-Za-z0-9][A-Za-z0-9_-]{1,43}[A-Za-z0-9]$` | `pagelore_project_<id>` | The vector DB collection. Projects that name the same collection share it |
 | `chunking` | object | no | [Chunking options](common.md#chunking-options) | `null` | Defaults for this project's uploads |
-| `text_search_language` | string | no | 1 to 63 characters, lowercased; one of [`GET /data/text-search-languages`](building-blocks.md#get-datatext-search-languages) | `TEXT_SEARCH_LANGUAGE` (`english`) | Stemming for the keyword index: `english`, `arabic`, `french`, ..., or `simple` (no stemming, any language) |
+| `text_search_language` | string | no | 1 to 63 characters, lowercased; one of [`GET /data/text-search-languages`](building-blocks.md#get-datatext-search-languages) | `TEXT_SEARCH_LANGUAGE` (`arabic_english`) | Stemming for the keyword index: `english`, `arabic_english`, `arabic`, `french`, ..., or `simple` (no stemming, any language) |
 | `graph` | object | no | [Graph settings](#graph-settings) | off | |
 
 **Response:** 201 with the [project](#the-project-object).
