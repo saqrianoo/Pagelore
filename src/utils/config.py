@@ -215,9 +215,11 @@ class Settings(BaseSettings):
 
     # ========================= Retrieval Config =========================
     # Postgres text search configuration for new projects' keyword index
-    # (stemming and stop words): english, arabic, french, ..., or simple (no
-    # stemming, any language). A project can set its own.
-    TEXT_SEARCH_LANGUAGE: str = "english"
+    # (stemming and stop words): arabic_english (Arabic and English words each
+    # stemmed in their language: Arabic, English or mixed documents), english,
+    # arabic, french, ..., or simple (no stemming, any language). A project can
+    # set its own.
+    TEXT_SEARCH_LANGUAGE: str = "arabic_english"
 
     # OCR of images and scanned PDF pages (uv sync --extra ocr, plus tesseract):
     # tesseract language codes joined by '+', e.g. "eng+ara".

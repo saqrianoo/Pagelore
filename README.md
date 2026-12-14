@@ -770,12 +770,18 @@ others. The keyword index lives in Postgres and always matches the chunks,
 so the keyword mode keeps working while the vector index needs a reindex.
 
 A project's `text_search_language` (default `TEXT_SEARCH_LANGUAGE`,
-`english`) picks the stemmer. Set it when you create the project, or `PATCH`
+`arabic_english`) picks the stemmer. Set it when you create the project, or `PATCH`
 it later, which rebuilds the project's keyword index. Use `simple` for no
 stemming, or for languages Postgres has no stemmer for. `GET
-/api/v1/data/text-search-languages` lists the choices (english, arabic,
-german, french, ... on a standard install). Projects with different
+/api/v1/data/text-search-languages` lists the choices (arabic_english,
+english, arabic, german, french, ... on a standard install). Projects with different
 languages can be searched together; each is searched with its own language.
+
+The default, `arabic_english`, stems Arabic words as Arabic and English words
+as English, so Arabic, English and mixed documents (and queries) work in one
+project. Arabic is normalized before indexing, for documents and queries
+alike: harakat and tatweel are removed, أ/إ/آ become ا, final ى becomes ي,
+Persian ی/ک become ي/ك, and ة and ه match, so «مدرسه» finds «مَدْرَسَةٌ».
 
 ### Reranking
 

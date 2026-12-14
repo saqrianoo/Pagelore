@@ -5,7 +5,8 @@ from sqlalchemy import (Text, and_, bindparam, cast, delete, func, insert, or_, 
 from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
-from .db_schemes import DataChunk, Document, ParentChunk
+from .db_schemes import DataChunk, Document, ParentChunk, Project
+from .text_search import normalized, normalized_sql
 from .enums import DocumentStatusEnum
 
 # BM25 parameters: term frequency saturation and length normalization.
@@ -86,25 +87,27 @@ class ChunkModel(BaseDataModel):
         return instance
 
     def insert_many_chunks(self, project_id: int, document_id: int, chunks: List[dict],
-                                 text_search_language: str = "simple",
+                                 text_search_language: Optional[str] = None,
                                  batch_size: int = INSERT_BATCH_SIZE) -> List[int]:
         """Insert ``[{"chunk_index", "chunk_text", "chunk_metadata"}]`` in one
         transaction, with their full-text index built in
-        ``text_search_language``; returns the new ``chunk_id``s in the same
-        order."""
+        ``text_search_language`` (default: the project's); returns the new
+        ``chunk_id``s in the same order."""
         chunk_ids, _ = self.insert_chunks_with_parents(
             project_id, document_id, chunks, None, text_search_language, batch_size)
         return chunk_ids
 
     def insert_chunks_with_parents(self, project_id: int, document_id: int, chunks: List[dict],
                                          parents: Optional[List[dict]] = None,
-                                         text_search_language: str = "simple",
+                                         text_search_language: Optional[str] = None,
                                          batch_size: int = INSERT_BATCH_SIZE
                                          ) -> Tuple[List[int], List[int]]:
         """Insert ``parents`` (``[{"parent_index", "parent_text",
         "parent_metadata"}]``) and ``chunks`` in one transaction; a chunk's
         ``"parent_index"`` links it to its parent, and its optional
-        ``"chunk_context"`` is stored and keyword-indexed with its text. Returns the new
+        ``"chunk_context"`` is stored and keyword-indexed with its text, in
+        ``text_search_language`` or else the project's (read under a lock, so
+        a language being changed at the same time waits). Returns the new
         ``chunk_id``s and ``parent_id``s, in the order given."""
         parent_rows = [{
             "project_id": project_id,
@@ -116,24 +119,32 @@ class ChunkModel(BaseDataModel):
         parent_statement = insert(ParentChunk).returning(
             ParentChunk.parent_id, sort_by_parameter_order=True)
 
-        statement = insert(DataChunk).values(
-            project_id=bindparam("p_project_id"),
-            document_id=bindparam("p_document_id"),
-            parent_id=bindparam("p_parent_id", type_=DataChunk.__table__.c.parent_id.type),
-            chunk_index=bindparam("p_chunk_index"),
-            chunk_text=bindparam("p_chunk_text"),
-            chunk_metadata=bindparam("p_chunk_metadata", type_=DataChunk.__table__.c.chunk_metadata.type),
-            chunk_context=bindparam("p_chunk_context", type_=DataChunk.__table__.c.chunk_context.type),
-            search_vector=func.to_tsvector(
-                cast(bindparam("p_language"), REGCONFIG),
-                search_text(bindparam("p_chunk_context", type_=Text()),
-                            bindparam("p_chunk_text", type_=Text()))),
-        ).returning(DataChunk.chunk_id, sort_by_parameter_order=True)
+        def chunk_statement(language: str):
+            return insert(DataChunk).values(
+                project_id=bindparam("p_project_id"),
+                document_id=bindparam("p_document_id"),
+                parent_id=bindparam("p_parent_id", type_=DataChunk.__table__.c.parent_id.type),
+                chunk_index=bindparam("p_chunk_index"),
+                chunk_text=bindparam("p_chunk_text"),
+                chunk_metadata=bindparam("p_chunk_metadata", type_=DataChunk.__table__.c.chunk_metadata.type),
+                chunk_context=bindparam("p_chunk_context", type_=DataChunk.__table__.c.chunk_context.type),
+                search_vector=func.to_tsvector(
+                    cast(language, REGCONFIG),
+                    normalized(search_text(bindparam("p_chunk_context", type_=Text()),
+                                           bindparam("p_chunk_text", type_=Text())),
+                               language)),
+            ).returning(DataChunk.chunk_id, sort_by_parameter_order=True)
 
         chunk_ids: List[int] = []
         parent_ids: List[int] = []
         with self.db_client() as session:
             with session.begin():
+                language = session.execute(
+                    select(Project.text_search_language)
+                    .where(Project.project_id == project_id).with_for_update(read=True)
+                ).scalar_one_or_none()
+                language = text_search_language or language or "simple"
+                statement = chunk_statement(language)
                 for i in range(0, len(parent_rows), batch_size):
                     parent_ids.extend(session.execute(
                         parent_statement, parent_rows[i:i + batch_size]).scalars().all())
@@ -147,7 +158,6 @@ class ChunkModel(BaseDataModel):
                     "p_chunk_text": self.strip_nul(chunk["chunk_text"]),
                     "p_chunk_metadata": self.strip_nul(chunk.get("chunk_metadata")),
                     "p_chunk_context": self.strip_nul(chunk.get("chunk_context")) or None,
-                    "p_language": text_search_language,
                 } for chunk in chunks]
                 for i in range(0, len(rows), batch_size):
                     chunk_ids.extend(session.execute(
@@ -160,7 +170,8 @@ class ChunkModel(BaseDataModel):
         with self.db_client() as session:
             terms = session.execute(
                 select(func.tsvector_to_array(func.to_tsvector(
-                    cast(text_search_language, REGCONFIG), query)))
+                    cast(text_search_language, REGCONFIG),
+                    normalized(query, text_search_language))))
             ).scalar_one()
         return list(terms or [])
 
@@ -188,8 +199,9 @@ class ChunkModel(BaseDataModel):
             tsquery = "CAST(:tsquery AS tsquery)"
             params["tsquery"] = tsquery_any(terms)
         else:
-            tsquery = "websearch_to_tsquery(CAST(:language AS regconfig), :query)"
-            params["query"] = query
+            query_sql, norm_params = normalized_sql(":query", text_search_language)
+            tsquery = f"websearch_to_tsquery(CAST(:language AS regconfig), {query_sql})"
+            params.update(query=query, **norm_params)
 
         conditions, document_conditions = [], ""
         if document_ids is not None:

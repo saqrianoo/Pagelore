@@ -168,8 +168,9 @@ def test_keyword_mode_works_while_the_vector_index_is_not_usable(api, words, mak
 
 
 def test_project_language(api):
+    # The default stems English words as english does.
     english = api.create_project("en")
-    assert english["text_search_language"] == "english"
+    assert english["text_search_language"] == "arabic_english"
     simple = api.create_project("simple", text_search_language=" Simple ")
     assert simple["text_search_language"] == "simple"
     response = api.client.post("/api/v1/projects", json={"project_name": "bad",
@@ -204,8 +205,8 @@ def test_text_search_languages_endpoint(api):
     response = api.client.get("/api/v1/data/text-search-languages")
     assert response.status_code == 200
     body = response.json()
-    assert body["default"] == "english"
-    assert {"simple", "english", "german"} <= set(body["languages"])
+    assert body["default"] == "arabic_english"
+    assert {"simple", "english", "german", "arabic", "arabic_english"} <= set(body["languages"])
 
 
 @pytest.mark.parametrize("lexeme", ["o'brien", "a\\b", "x|y", "it's\\'", "-2041", "&!:*()"])
