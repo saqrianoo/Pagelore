@@ -51,7 +51,7 @@ class ProjectController(BaseController):
         super().__init__()
         self.project_model = project_model
         self.vectordb_controller = vectordb_controller
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.projects")
 
     def get_project_files_dir(self, project_id: int) -> str:
         """Where a project's uploaded files are kept."""

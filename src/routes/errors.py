@@ -34,7 +34,7 @@ from stores.rerankers.RerankerInterface import RerankerError
 from stores.sources.SourceErrors import (SourceError, SourceMissingError, SourceNotAllowedError,
                                         SourceTooLargeError, SourceUnavailableError)
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore.http")
 
 
 @contextmanager

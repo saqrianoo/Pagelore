@@ -132,6 +132,7 @@ nav:
       - Vector databases: configuration/vector-databases.md
       - Optional extras: configuration/extras.md
       - Database migrations: configuration/migrations.md
+      - Observability: configuration/observability.md
   - Reference:
       - reference/index.md
       - API reference:

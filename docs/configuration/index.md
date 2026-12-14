@@ -240,6 +240,25 @@ See [Docling](../ingestion/docling.md).
 | `DOCLING_DEVICE` | auto | `cpu`, `cuda`, `mps`, `xpu` or `auto` |
 | `DOCLING_ARTIFACTS_PATH` | empty | Pre-downloaded models, for offline servers |
 
+## Observability
+
+See [Observability](observability.md): metrics, logs, traces and the
+Grafana dashboards.
+
+| Setting | Default | |
+|---|---|---|
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `LOG_FORMAT` | `text` | `text` or `json` (one object per line, for Loki and other collectors) |
+| `LOG_ACCESS` | `true` | One log line per request |
+| `LOG_SLOW_REQUEST_SECONDS` | `5` | Slower requests are logged as warnings |
+| `LOG_QUERY_TEXT` | `false` | Put the query text in search logs (else only its length) |
+| `METRICS_ENABLED` | `true` | Serve Prometheus metrics at `GET /metrics` |
+| `METRICS_TOKEN` | empty | Require `Authorization: Bearer <token>` on `/metrics` |
+| `TRACING_ENABLED` | `false` | Send OpenTelemetry spans (needs the `tracing` extra) |
+| `TRACING_OTLP_ENDPOINT` | empty | OTLP gRPC endpoint, e.g. `http://tempo:4317` |
+| `TRACING_SERVICE_NAME` | `pagelore` | |
+| `TRACING_SAMPLE_RATIO` | `1.0` | Share of traces kept |
+
 ## Seeing the active configuration
 
 | Endpoint | Shows |

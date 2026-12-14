@@ -3,8 +3,12 @@ from typing import List, Optional, Sequence
 import logging
 import math
 import threading
+import time
 
+from utils import metrics, tracing
 from .EmbeddingEnums import EmbeddingProviderEnums, InputType
+
+logger = logging.getLogger("pagelore.embedding")
 
 
 class EmbeddingError(RuntimeError):
@@ -129,16 +133,26 @@ class EmbeddingInterface(ABC):
         texts = [prefix + text for text in texts]
 
         vectors: List[List[float]] = []
+        labels = {"provider": self.provider_name, "model": self.model_name,
+                  "input_type": input_type.value}
         for i in range(0, len(texts), self.batch_size):
             batch = texts[i:i + self.batch_size]
-            try:
-                result = self._embed(batch, input_type)
-            except (ValueError, EmbeddingError):
-                raise
-            except Exception as e:
-                raise EmbeddingError(
-                    f"{self.provider_name} embedding with model '{self.model_name}' failed: {e}"
-                ) from e
+            started = time.perf_counter()
+            with tracing.span("embedding", {"pagelore.provider": self.provider_name,
+                                            "pagelore.model": self.model_name,
+                                            "pagelore.input_type": input_type.value,
+                                            "pagelore.texts": len(batch)}) as current:
+                try:
+                    result = self._embed(batch, input_type)
+                except (ValueError, EmbeddingError) as e:
+                    self._observe(labels, started, len(batch), e, current)
+                    raise
+                except Exception as e:
+                    self._observe(labels, started, len(batch), e, current)
+                    raise EmbeddingError(
+                        f"{self.provider_name} embedding with model '{self.model_name}' "
+                        f"failed: {e}") from e
+                self._observe(labels, started, len(batch), None, current)
 
             result = [[float(v) for v in vector] for vector in result]
             if len(result) != len(batch):
@@ -151,6 +165,22 @@ class EmbeddingInterface(ABC):
         if self.normalize:
             vectors = [self._l2_normalize(v) for v in vectors]
         return vectors
+
+    @staticmethod
+    def _observe(labels: dict, started: float, count: int, error: Optional[BaseException],
+                 current) -> None:
+        elapsed = time.perf_counter() - started
+        metrics.EMBEDDING_REQUESTS.labels(**labels, outcome=metrics.outcome_of(error)).inc()
+        metrics.EMBEDDING_DURATION.labels(**labels).observe(elapsed)
+        if error is None:
+            metrics.EMBEDDING_TEXTS.labels(**labels).inc(count)
+        else:
+            tracing.mark_error(current, error)
+        logger.debug("Embedded %d %s text(s) with %s '%s' in %.0fms%s", count,
+                     labels["input_type"], labels["provider"], labels["model"], elapsed * 1000,
+                     f": {type(error).__name__}" if error else "",
+                     extra={"provider": labels["provider"], "texts": count,
+                            "duration_ms": round(elapsed * 1000, 1)})
 
     def _check_sizes(self, vectors: List[List[float]]):
         sizes = {len(v) for v in vectors}

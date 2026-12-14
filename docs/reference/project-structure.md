@@ -4,10 +4,13 @@
 Pagelore/
 ├── assets/                     # logo
 ├── docker/
-│   ├── docker-compose.yml      # API + Postgres (pgvector) + Qdrant + pgAdmin
+│   ├── docker-compose.yml      # API + Postgres (pgvector) + Qdrant + pgAdmin (+ monitoring profile)
 │   ├── pagelore/               # Dockerfile and entrypoint (migrates, then starts)
 │   ├── db/initdb/              # Postgres init: pgvector extension
-│   └── env/                    # .env.example.app, .env.example.postgres
+│   ├── prometheus/             # Scrape config and alert rules
+│   ├── grafana/                # Data sources, dashboards and build_dashboards.py
+│   ├── loki/ tempo/ alloy/     # Logs and traces
+│   └── env/                    # .env.example.* of each service
 ├── docs/                       # This documentation site (MkDocs Material)
 ├── src/
 │   ├── main.py                 # FastAPI app; shared clients created at startup
@@ -25,7 +28,11 @@ Pagelore/
 │   │   ├── rerankers/          # Reranker providers
 │   │   ├── llm/                # LLM providers (internal work)
 │   │   └── sources/            # Web crawler (SSRF-safe) and S3 reader
-│   ├── utils/config.py         # Settings (pydantic-settings)
+│   ├── utils/
+│   │   ├── config.py           # Settings (pydantic-settings)
+│   │   ├── metrics.py          # Prometheus metrics
+│   │   ├── logs.py, tracing.py # Log formats and request ids; OpenTelemetry
+│   │   └── telemetry.py        # Stage timing, context-keeping thread pool, SQL timing
 │   └── .env.example            # Every setting, documented
 ├── scripts/
 │   └── compare_extractors.py   # Native vs Docling retrieval on your documents

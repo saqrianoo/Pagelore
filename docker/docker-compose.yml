@@ -8,6 +8,14 @@
 # Only the databases, for running the app with uv (src/.env):
 #   docker compose -f docker/docker-compose.yml up -d postgres qdrant
 #
+# With monitoring (Prometheus, Grafana, Loki, Tempo, Alloy, postgres-exporter):
+#   cp docker/env/.env.example.grafana docker/env/.env.grafana
+#   cp docker/env/.env.example.postgres-exporter docker/env/.env.postgres-exporter
+#   docker compose -f docker/docker-compose.yml --profile observability up -d --build
+# Grafana: http://localhost:3000   Prometheus: http://localhost:9090
+# (set LOG_FORMAT=json and TRACING_ENABLED=true in env/.env.app; see
+# docs/configuration/observability.md)
+#
 # Build and host-port options come from the shell or docker/.env, e.g.
 #   PAGELORE_EXTRAS=fastembed,ollama,ocr  SYSTEM_PACKAGES="tesseract-ocr"
 #   PYTHON_VERSION=3.13  POSTGRES_HOST_PORT=5433
@@ -24,8 +32,9 @@ services:
         # Python of the image: 3.10 or newer
         PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
         # Optional dependencies (comma separated, or "all"): the clients of the
-        # vector DB and embedding provider set in env/.env.app
-        PAGELORE_EXTRAS: ${PAGELORE_EXTRAS:-sentence-transformers}
+        # vector DB and embedding provider set in env/.env.app; tracing sends
+        # spans to Tempo (TRACING_ENABLED)
+        PAGELORE_EXTRAS: ${PAGELORE_EXTRAS:-sentence-transformers,tracing}
         # Debian packages for OCR / legacy Office files, e.g.
         # "tesseract-ocr libreoffice-core" (see docker/pagelore/Dockerfile)
         SYSTEM_PACKAGES: ${SYSTEM_PACKAGES:-}
@@ -111,6 +120,126 @@ services:
       - backend
     restart: always
 
+  # ------------------------- observability (--profile observability) -------------------------
+
+  # Metrics: scrapes Pagelore's /metrics, Qdrant, postgres-exporter and itself.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    container_name: pagelore-prometheus
+    profiles: ["observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+      - --web.enable-remote-write-receiver   # Tempo's span metrics
+      - --enable-feature=exemplar-storage    # trace ids on latency histograms
+      # A counter's first increment counts in increase() / rate(): Prometheus
+      # adds a 0 at the series' start (Pagelore's _created timestamps).
+      - --enable-feature=created-timestamp-zero-ingestion
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      # With METRICS_TOKEN (see prometheus/prometheus.yml):
+      # - ./prometheus/metrics_token:/etc/prometheus/metrics_token:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Dashboards: data sources and the Pagelore dashboards are provisioned.
+  grafana:
+    image: grafana/grafana:13.4.0
+    container_name: pagelore-grafana
+    profiles: ["observability"]
+    env_file:
+      - ./env/.env.grafana
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Logs: stored by Loki, collected from the containers by Alloy.
+  loki:
+    image: grafana/loki:3.7.11
+    container_name: pagelore-loki
+    profiles: ["observability"]
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki_data:/loki
+    restart: unless-stopped
+    networks:
+      - backend
+
+  alloy:
+    image: grafana/alloy:v1.23.0
+    container_name: pagelore-alloy
+    profiles: ["observability"]
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+    environment:
+      # The Compose project whose containers' logs are collected.
+      COMPOSE_PROJECT: pagelore
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy_data:/var/lib/alloy/data
+    ports:
+      - "127.0.0.1:${ALLOY_HOST_PORT:-12345}:12345"
+    depends_on:
+      - loki
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Traces: Pagelore sends spans here (TRACING_OTLP_ENDPOINT=http://tempo:4317).
+  tempo:
+    image: grafana/tempo:3.1.2
+    container_name: pagelore-tempo
+    profiles: ["observability"]
+    command: ["-target=all", "-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ./tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo_data:/var/tempo
+    ports:
+      # For Pagelore running on the host: TRACING_OTLP_ENDPOINT=http://localhost:4317
+      - "127.0.0.1:${TEMPO_OTLP_HOST_PORT:-4317}:4317"
+    restart: unless-stopped
+    networks:
+      - backend
+
+  # Postgres server metrics (connections, transactions, cache, locks, tables).
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    container_name: pagelore-postgres-exporter
+    profiles: ["observability"]
+    # The database of env/.env.postgres (POSTGRES_DB); user and password come
+    # from env/.env.postgres-exporter.
+    command: ["--datasource.uri=postgres:5432/${POSTGRES_EXPORTER_DATABASE:-pagelore}?sslmode=disable"]
+    env_file:
+      - ./env/.env.postgres-exporter
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - backend
+
 networks:
   backend:
     driver: bridge
@@ -121,3 +250,8 @@ volumes:
   qdrant_data:
   fastapi_data:
   model_cache:
+  prometheus_data:
+  grafana_data:
+  loki_data:
+  tempo_data:
+  alloy_data:

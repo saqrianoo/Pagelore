@@ -2,8 +2,12 @@ from abc import ABC, abstractmethod
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 import logging
 import math
+import time
 
+from utils import metrics, tracing
 from .RerankerEnums import RerankerProviderEnums
+
+logger = logging.getLogger("pagelore.rerank")
 
 
 class RerankerError(RuntimeError):
@@ -90,19 +94,27 @@ class RerankerInterface(ABC):
                 raise ValueError("Every document must be a non-empty string.")
 
         scores: List[float] = []
+        labels = {"provider": self.provider_name, "model": self.model_name}
         for i in range(0, len(documents), self.batch_size):
             batch = list(documents[i:i + self.batch_size])
             # Input was validated above, so anything raised here (including a
             # ValueError from a client library or a score that is not a
             # number) is a provider failure.
-            try:
-                result = [float(s) for s in self._rerank(query, batch)]
-            except RerankerError:
-                raise
-            except Exception as e:
-                raise RerankerError(
-                    f"{self.provider_name} reranking with model '{self.model_name}' failed: {e}"
-                ) from e
+            started = time.perf_counter()
+            with tracing.span("rerank", {"pagelore.provider": self.provider_name,
+                                         "pagelore.model": self.model_name,
+                                         "pagelore.documents": len(batch)}) as current:
+                try:
+                    result = [float(s) for s in self._rerank(query, batch)]
+                except RerankerError as e:
+                    self._observe(labels, started, len(batch), e, current)
+                    raise
+                except Exception as e:
+                    self._observe(labels, started, len(batch), e, current)
+                    raise RerankerError(
+                        f"{self.provider_name} reranking with model '{self.model_name}' "
+                        f"failed: {e}") from e
+                self._observe(labels, started, len(batch), None, current)
             if len(result) != len(batch):
                 raise RerankerError(f"{self.provider_name} returned {len(result)} scores for "
                                     f"{len(batch)} documents.")
@@ -111,6 +123,22 @@ class RerankerInterface(ABC):
                                     "finite number.")
             scores.extend(result)
         return scores
+
+    @staticmethod
+    def _observe(labels: dict, started: float, count: int, error: Optional[BaseException],
+                 current) -> None:
+        elapsed = time.perf_counter() - started
+        metrics.RERANK_REQUESTS.labels(**labels, outcome=metrics.outcome_of(error)).inc()
+        metrics.RERANK_DURATION.labels(**labels).observe(elapsed)
+        if error is None:
+            metrics.RERANK_DOCUMENTS.labels(**labels).inc(count)
+        else:
+            tracing.mark_error(current, error)
+        logger.debug("Reranked %d passage(s) with %s '%s' in %.0fms%s", count,
+                     labels["provider"], labels["model"], elapsed * 1000,
+                     f": {type(error).__name__}" if error else "",
+                     extra={"provider": labels["provider"], "documents": count,
+                            "duration_ms": round(elapsed * 1000, 1)})
 
     def rerank(self, query: str, documents: List[str],
                top_n: Optional[int] = None) -> List[Tuple[int, float]]:

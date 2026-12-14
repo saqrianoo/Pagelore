@@ -133,6 +133,10 @@ configuration.
   user may see
 - Protection against server-side request forgery (SSRF) for URL imports,
   and S3 credentials kept on the server
+- **Observability:** Prometheus metrics (latency per search stage, job
+  queue depth, failures by loader, ...), JSON logs with request ids,
+  optional OpenTelemetry tracing, and a Compose profile with Grafana
+  dashboards for every part, Loki and Tempo
 - Docker Compose setup, Python 3.10 to 3.15, and a test suite that runs
   offline
 
@@ -333,6 +337,9 @@ follows `main`. See
 | PostgreSQL 18 + pgvector | `localhost:5432` | Metadata DB (and the vector DB if `VECTOR_DB_BACKEND=PGVECTOR`) |
 | Qdrant | http://localhost:6333 | Default vector DB |
 | pgAdmin | http://localhost:8080 | Server: host `postgres`, port `5432` |
+
+Add `--profile observability` for Prometheus, Grafana, Loki, Tempo and
+Alloy (see [Observability](#observability)).
 
 These build options can be set in the shell or in `docker/.env`:
 
@@ -1105,6 +1112,7 @@ them. These are the main groups:
 | Background jobs | `JOB_WORKERS`, `JOB_POLL_SECONDS`, `JOB_STALE_SECONDS`, `JOB_MAX_ATTEMPTS`, `JOB_RETENTION_DAYS` |
 | Retrieval | `TEXT_SEARCH_LANGUAGE` |
 | Optional file types | `OCR_LANGUAGES`, `TRANSCRIPTION_PROVIDER`, `TRANSCRIPTION_MODEL` |
+| Observability | `LOG_LEVEL`, `LOG_FORMAT`, `LOG_SLOW_REQUEST_SECONDS`, `LOG_QUERY_TEXT`, `METRICS_ENABLED`, `METRICS_TOKEN`, `TRACING_ENABLED`, `TRACING_OTLP_ENDPOINT`, `TRACING_SAMPLE_RATIO` |
 | Docling | `DOCUMENT_EXTRACTOR`, `DOCLING_EXTENSIONS`, `DOCLING_FALLBACK`, `DOCLING_OCR`, `DOCLING_TABLE_STRUCTURE`, `DOCLING_TIMEOUT`, `DOCLING_DEVICE`, `DOCLING_ARTIFACTS_PATH` |
 
 <details>
@@ -1243,6 +1251,40 @@ curl -X POST localhost:8000/api/v1/projects/1/retrieve -H "Authorization: Bearer
   handed to an end-user app.
 
 See [Document permissions](https://saqrianoo.github.io/Pagelore/configuration/permissions/).
+
+## Observability
+
+`/api/v1/health` says whether Pagelore can reach its databases; these show
+what it is doing:
+
+- **Metrics** at `GET /metrics` (Prometheus): requests per route, latency
+  **per search stage** (embed, vector and keyword search, rerank, graph,
+  ...), ingestion stages, **failures by loader** and file type, the **job
+  queue depth** and the oldest job's age, every embedding, reranker, LLM
+  (with tokens), vector DB and SQL call, MCP tools and refused API keys.
+  `METRICS_TOKEN` protects it.
+- **Logs:** a line per request, search, document and job, as text or JSON
+  (`LOG_FORMAT=json`), each with its `request_id` (`X-Request-ID`) and
+  `job_id`.
+- **Traces** (optional, `uv sync --extra tracing`, `TRACING_ENABLED=true`):
+  OpenTelemetry spans over OTLP for every request and job, down to each
+  stage and call.
+- Every search response has `stats.timings_ms`, the time of each stage.
+
+The `observability` Compose profile runs Prometheus (with alert rules),
+Grafana, Loki, Tempo, Grafana Alloy and postgres-exporter:
+
+```bash
+cp docker/env/.env.example.grafana docker/env/.env.grafana
+cp docker/env/.env.example.postgres-exporter docker/env/.env.postgres-exporter
+docker compose -f docker/docker-compose.yml --profile observability up -d --build
+```
+
+Grafana (<http://localhost:3000>) has a dashboard for each part: Overview,
+API, Retrieval (where search time goes, stage by stage), Ingestion &
+loaders, Background jobs, Embeddings & reranker, LLM, Vector DB & Qdrant,
+Postgres, Knowledge graph, MCP & authentication, Logs and Traces. See
+[Observability](https://saqrianoo.github.io/Pagelore/configuration/observability/).
 
 ## API reference
 

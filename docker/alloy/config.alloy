@@ -1,0 +1,87 @@
+// Grafana Alloy of the observability profile: reads the logs of this
+// Compose project's containers from Docker and sends them to Loki.
+//
+// Labels: service (the Compose service: fastapi, postgres, qdrant, ...),
+// container, stream (stdout / stderr) and, for Pagelore's JSON logs
+// (LOG_FORMAT=json), level and logger. request_id, trace_id, span_id and
+// job_id become structured metadata: searchable without making a series
+// per value, and trace_id links each line to its trace in Tempo.
+
+discovery.docker "compose" {
+  host = "unix:///var/run/docker.sock"
+
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=" + coalesce(sys.env("COMPOSE_PROJECT"), "pagelore")]
+  }
+}
+
+discovery.relabel "compose" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+loki.source.docker "compose" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.compose.targets
+  relabel_rules = discovery.relabel.compose.rules
+  labels        = {"project" = "pagelore"}
+  forward_to    = [loki.process.pagelore.receiver]
+}
+
+loki.process "pagelore" {
+  // Pagelore's JSON lines; text lines (LOG_FORMAT=text) pass unchanged.
+  stage.match {
+    selector = "{service=\"fastapi\"} |~ \"^\\\\{\""
+
+    stage.json {
+      expressions = {
+        level      = "level",
+        logger     = "logger",
+        request_id = "request_id",
+        trace_id   = "trace_id",
+        span_id    = "span_id",
+        job_id     = "job_id",
+      }
+    }
+
+    stage.labels {
+      values = {
+        level  = "",
+        logger = "",
+      }
+    }
+
+    stage.structured_metadata {
+      values = {
+        request_id = "",
+        trace_id   = "",
+        span_id    = "",
+        job_id     = "",
+      }
+    }
+  }
+
+  forward_to = [loki.write.loki.receiver]
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

@@ -27,7 +27,7 @@ from .schemas.vectordb import (
     SearchResponse,
 )
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore.vectordb")
 
 vectordb_router = APIRouter(
     prefix="/api/v1/vectordb",

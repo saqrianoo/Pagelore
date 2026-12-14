@@ -31,6 +31,8 @@ from stores.graph.ppr import personalized_pagerank
 from stores.graph.rules import RulesExtractor
 from stores.graph.settings import GraphRetrievalOptions, GraphSettings
 from stores.llm.LLMInterface import LLMInterface
+from utils import metrics, tracing
+from utils.telemetry import llm_purpose
 
 # Chunks extracted (and stored) at a time; progress is reported, and a stop
 # request noticed, after each batch.
@@ -94,7 +96,7 @@ class GraphController(BaseController):
         # Returns the GLiNER model; None loads GRAPH_GLINER_MODEL (tests
         # pass a fake one).
         self.gliner_loader = gliner_loader
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.graph")
 
     # ------------------------- building -------------------------
 
@@ -173,10 +175,15 @@ class GraphController(BaseController):
             if not batch:
                 break
             after = batch[-1][0].chunk_id
-            outcomes = self._extract(extractor, batch)
-            extracted = [(chunk, extraction) for chunk, extraction, _ in outcomes
-                         if extraction is not None]
-            errors = [error for _, _, error in outcomes if error is not None]
+            started = time.perf_counter()
+            with tracing.span("graph.extract", {"graph.extractor": extractor.name,
+                                                "graph.chunks": len(batch)}) as current, \
+                    llm_purpose("graph"):
+                outcomes = self._extract(extractor, batch)
+                extracted = [(chunk, extraction) for chunk, extraction, _ in outcomes
+                             if extraction is not None]
+                errors = [error for _, _, error in outcomes if error is not None]
+                self._observe_batch(extractor.name, started, extracted, errors, current)
             if errors and not extracted:
                 raise errors[0]
             for error in errors[:3]:
@@ -200,6 +207,30 @@ class GraphController(BaseController):
                 result["orphans_deleted"] = self.graph_model.delete_orphans(project_id)
         result["pending"] = self.graph_model.count_pending(project_id)
         return result
+
+    def _observe_batch(self, extractor: str, started: float, extracted, errors,
+                       current) -> None:
+        elapsed = time.perf_counter() - started
+        entities = sum(len(extraction.entities) for _, extraction in extracted)
+        relations = sum(len(extraction.relations) for _, extraction in extracted)
+        metrics.GRAPH_BATCH_DURATION.labels(extractor=extractor).observe(elapsed)
+        metrics.GRAPH_CHUNKS.labels(extractor=extractor, outcome="extracted").inc(len(extracted))
+        if errors:
+            metrics.GRAPH_CHUNKS.labels(extractor=extractor, outcome="failed").inc(len(errors))
+        metrics.GRAPH_ITEMS.labels(extractor=extractor, kind="entity").inc(entities)
+        metrics.GRAPH_ITEMS.labels(extractor=extractor, kind="relation").inc(relations)
+        tracing.set_attributes(current, {"graph.extracted": len(extracted),
+                                         "graph.failed": len(errors),
+                                         "graph.entities": entities,
+                                         "graph.relations": relations})
+        if errors and not extracted:
+            tracing.mark_error(current, errors[0])
+        self.logger.debug(f"Graph batch: {len(extracted)} chunks extracted, {len(errors)} "
+                          f"failed in {elapsed:.2f}s",
+                          extra={"extractor": extractor, "extracted": len(extracted),
+                                 "failed": len(errors), "entities": entities,
+                                 "relations": relations,
+                                 "duration_ms": round(elapsed * 1000, 1)})
 
     @staticmethod
     def _extract(extractor, batch) -> List[Tuple[Any, Optional[Extraction],

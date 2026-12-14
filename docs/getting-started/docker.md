@@ -93,6 +93,20 @@ The databases listen on `127.0.0.1` only. Data lives in named volumes, so
 | `model_cache` | Downloaded models (Hugging Face, FastEmbed) |
 | `pgadmin-data` | pgAdmin settings |
 
+### Monitoring
+
+The `observability` profile adds Prometheus, Grafana (with Pagelore's
+dashboards), Loki, Tempo, Grafana Alloy and postgres-exporter:
+
+```bash
+cp docker/env/.env.example.grafana docker/env/.env.grafana
+cp docker/env/.env.example.postgres-exporter docker/env/.env.postgres-exporter
+docker compose -f docker/docker-compose.yml --profile observability up -d --build
+```
+
+Grafana is at <http://localhost:3000>, Prometheus at <http://localhost:9090>.
+See [Observability](../configuration/observability.md).
+
 ## Build options
 
 Set these in the shell or in `docker/.env`:
@@ -106,7 +120,7 @@ APP_PORT=8000  POSTGRES_HOST_PORT=5433  QDRANT_HOST_PORT=6333  PGADMIN_HOST_PORT
 
 | Option | Default | |
 |---|---|---|
-| `PAGELORE_EXTRAS` | `sentence-transformers` | The [extras](../configuration/extras.md) baked into the image, comma separated, or `all` |
+| `PAGELORE_EXTRAS` | `sentence-transformers,tracing` | The [extras](../configuration/extras.md) baked into the image, comma separated, or `all` |
 | `SYSTEM_PACKAGES` | empty | Debian packages: `tesseract-ocr` (+ `tesseract-ocr-<lang>`) for OCR, `libreoffice-core` for legacy Office files (~400 MB) |
 | `PYTHON_VERSION` | `3.12` | Python of the image |
 | `APP_PORT` | `8000` | Host port of the API |

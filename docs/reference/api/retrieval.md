@@ -219,6 +219,7 @@ it) and `best_score`.
 | `reranked`, `rerank_ms` | Candidates the reranker scored, and how long it took |
 | `below_rerank_threshold` | Dropped by `rerank_threshold` |
 | `searches` | With `query_transform`: how many queries were searched. The counts above add them all up |
+| `timings_ms` | Milliseconds spent in each stage the search ran: `prepare`, `access`, `transform`, `embed`, `vector_search`, `keyword_search`, `fetch_chunks`, `rank`, `graph`, `parents`, `rerank`, `select`, `assemble`. See [Observability](../../configuration/observability.md#stage-timings-in-responses) |
 | `took_ms` | The whole request |
 
 ### `query_transform` (response)

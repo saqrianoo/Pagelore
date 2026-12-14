@@ -5,6 +5,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .BaseController import BaseController
 from stores.llm.LLMInterface import LLMError, LLMInterface
+from utils.telemetry import llm_purpose
 
 
 class LLMNotConfiguredError(Exception):
@@ -44,7 +45,8 @@ class LLMController(BaseController):
             # No max_tokens of its own: thinking models (qwen3, deepseek-r1)
             # spend hundreds of tokens before the reply, so a small cap made
             # the check fail on a healthy model. LLM_MAX_TOKENS applies.
-            response = client.generate_json(_CHECK_PROMPT, _CHECK_SCHEMA, temperature=None)
+            with llm_purpose("check"):
+                response = client.generate_json(_CHECK_PROMPT, _CHECK_SCHEMA, temperature=None)
         except LLMError as e:
             result["error"] = self._mask(str(e), client)
         else:

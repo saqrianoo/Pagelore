@@ -5,9 +5,12 @@ import copy
 import json
 import logging
 import re
+import time
 
 from pydantic import BaseModel, ValidationError
 
+from utils import metrics, tracing
+from utils.telemetry import llm_purpose_var
 from .LLMEnums import LLMProviderEnums, StructuredOutput
 
 
@@ -53,6 +56,7 @@ ROLES = ("user", "assistant")
 
 # Reasoning models served by Ollama, vLLM, llama.cpp, ... can put their
 # reasoning in the reply between these tags.
+_llm_logger = logging.getLogger("pagelore.llm")
 _THINKING = re.compile(r"<(think|thinking|reasoning)>.*?</\1>\s*", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```$", re.DOTALL)
 
@@ -256,6 +260,22 @@ class LLMInterface(ABC):
         )
 
     def _call(self, request: LLMRequest) -> LLMResponse:
+        labels = {"provider": self.provider_name, "model": self.model_name,
+                  "purpose": llm_purpose_var.get()}
+        started = time.perf_counter()
+        with tracing.span("llm", {"pagelore.provider": self.provider_name,
+                                  "pagelore.model": self.model_name,
+                                  "pagelore.purpose": labels["purpose"],
+                                  "pagelore.json": request.json_mode is not None}) as current:
+            try:
+                response = self._call_provider(request)
+            except Exception as error:
+                self._observe(labels, started, None, error, current)
+                raise
+            self._observe(labels, started, response, None, current)
+            return response
+
+    def _call_provider(self, request: LLMRequest) -> LLMResponse:
         # Input was validated, so anything raised here (including a
         # ValueError from a client library) is a provider failure.
         try:
@@ -272,6 +292,31 @@ class LLMInterface(ABC):
             raise LLMError(f"{self.provider_name} returned no reply.")
         response.text = strip_thinking(response.text)
         return response
+
+    @staticmethod
+    def _observe(labels: dict, started: float, response: Optional["LLMResponse"],
+                 error: Optional[BaseException], current) -> None:
+        elapsed = time.perf_counter() - started
+        metrics.LLM_REQUESTS.labels(**labels, outcome=metrics.outcome_of(error)).inc()
+        metrics.LLM_DURATION.labels(**labels).observe(elapsed)
+        tokens = {}
+        if response is not None:
+            for direction, value in (("input", response.input_tokens),
+                                     ("output", response.output_tokens)):
+                if value:
+                    metrics.LLM_TOKENS.labels(**labels, direction=direction).inc(value)
+                    tokens[f"{direction}_tokens"] = value
+            tracing.set_attributes(current, {
+                "gen_ai.usage.input_tokens": response.input_tokens,
+                "gen_ai.usage.output_tokens": response.output_tokens,
+                "gen_ai.response.finish_reasons": response.finish_reason})
+        else:
+            tracing.mark_error(current, error)
+        _llm_logger.debug("LLM %s '%s' (%s) answered in %.0fms%s", labels["provider"],
+                          labels["model"], labels["purpose"], elapsed * 1000,
+                          f": {type(error).__name__}" if error else "",
+                          extra={"provider": labels["provider"], "purpose": labels["purpose"],
+                                 "duration_ms": round(elapsed * 1000, 1), **tokens})
 
     def generate(self, prompt: Prompt, *, system: Optional[str] = None,
                  max_tokens: Optional[int] = None, temperature: Optional[float] = None,

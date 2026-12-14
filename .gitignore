@@ -230,3 +230,6 @@ src/assets/jobs/
 !docker/env/
 docker/env/.env.*
 !docker/env/.env.example.*
+
+# The token Prometheus sends to /metrics (METRICS_TOKEN)
+docker/prometheus/metrics_token

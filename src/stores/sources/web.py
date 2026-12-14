@@ -35,7 +35,7 @@ import httpx
 from .SourceErrors import (SourceError, SourceMissingError, SourceNotAllowedError,
                            SourceTooLargeError)
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore.sources")
 
 MAX_REDIRECTS = 10
 READ_BLOCK = 64 * 1024

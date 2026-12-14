@@ -3,11 +3,13 @@ import math
 import random
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from starlette.concurrency import run_in_threadpool
+
+# Threads that keep the request / job / trace context.
+from utils.telemetry import ContextThreadPoolExecutor as ThreadPoolExecutor, llm_purpose
 
 from .BaseController import BaseController
 from .LLMController import LLMNotConfiguredError
@@ -219,7 +221,7 @@ class EvaluationController(BaseController):
         self.project_model = retrieval_controller.project_model
         self.llm_client = llm_client
         self.settings = getattr(retrieval_controller.document_model, "app_settings", None)
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.evaluation")
 
     def _project(self, project_id: int):
         project = self.project_model.get_project(project_id)
@@ -240,10 +242,11 @@ class EvaluationController(BaseController):
         """The question, and the passage's words that answer it (None when
         the LLM did not copy them from the passage)."""
         extra = f"\n- {instructions.strip()}" if instructions and instructions.strip() else ""
-        response = self.llm_client.generate_json(
-            QUESTION_PROMPT.format(file_name=file_name, text=chunk.chunk_text,
-                                   instructions=extra),
-            QUESTION_SCHEMA, system=QUESTION_SYSTEM)
+        with llm_purpose("evaluation"):
+            response = self.llm_client.generate_json(
+                QUESTION_PROMPT.format(file_name=file_name, text=chunk.chunk_text,
+                                       instructions=extra),
+                QUESTION_SCHEMA, system=QUESTION_SYSTEM)
         question = " ".join(str(response.data.get("question") or "").split())
         answer = " ".join(str(response.data.get("answer") or "").split()) or None
         if answer and not contains_quote(normalize_text(chunk.chunk_text),

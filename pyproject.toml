@@ -25,6 +25,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "numpy>=2.2.6",
     "openpyxl>=3.1.5",
+    "prometheus-client>=0.21",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.15.0",
     "pypdf>=6.0",
@@ -165,6 +166,13 @@ gliner = [
 # downloads the encoding file on first use.
 tiktoken = [
     "tiktoken>=0.9",
+]
+# OpenTelemetry tracing (TRACING_ENABLED=true): spans for requests and each
+# search and ingestion stage, sent over OTLP (gRPC) to Tempo, Jaeger, an
+# OpenTelemetry Collector, ...
+tracing = [
+    "opentelemetry-exporter-otlp-proto-grpc>=1.30",
+    "opentelemetry-sdk>=1.30",
 ]
 
 # Linux (and so the Docker image) gets the CPU build of torch: the default

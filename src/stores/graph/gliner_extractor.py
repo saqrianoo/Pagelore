@@ -25,7 +25,7 @@ INFERENCE_BATCH = 8
 # Entities related within one sentence (pairs grow as the square).
 MAX_PAIRED_PER_SENTENCE = 8
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore.graph")
 
 
 class GlinerNotInstalledError(Exception):
