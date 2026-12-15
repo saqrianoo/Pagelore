@@ -1,0 +1,92 @@
+# Alerts on Pagelore's metrics. Prometheus evaluates them (Status > Alerts at
+# http://localhost:9090/alerts, and Grafana's alert list); add an
+# Alertmanager to send them somewhere.
+groups:
+  - name: pagelore
+    rules:
+      - alert: PageloreDown
+        expr: up{job="pagelore"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Prometheus can't scrape Pagelore's /metrics.
+
+      - alert: PageloreHighErrorRate
+        expr: |
+          sum(rate(pagelore_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(pagelore_http_requests_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of requests fail with a 5xx ({{ $value | humanizePercentage }})."
+
+      - alert: PageloreSlowSearches
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(pagelore_retrieval_duration_seconds_bucket[5m]))) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "95% of searches take under {{ $value | humanizeDuration }}: over 2s."
+
+      - alert: PageloreMetadataDatabaseDown
+        expr: pagelore_db_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Pagelore can't read its Postgres database.
+
+      - alert: PageloreHealthCheckFailing
+        expr: pagelore_health_check_ok == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "/health reports {{ $labels.component }} as failing."
+
+      - alert: PageloreJobQueueStuck
+        expr: pagelore_jobs_oldest_age_seconds{status="queued"} > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A {{ $labels.kind }} job has waited in the queue for {{ $value | humanizeDuration }}."
+
+      - alert: PageloreJobsFailing
+        expr: sum by (kind) (increase(pagelore_jobs_finished_total{status="failed"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} {{ $labels.kind }} job(s) failed in the last 30 minutes."
+
+      - alert: PageloreIngestionFailures
+        expr: |
+          sum(rate(pagelore_ingestion_documents_total{outcome="failed"}[15m]))
+            / clamp_min(sum(rate(pagelore_ingestion_documents_total[15m])), 1e-9) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Over 20% of documents fail to ingest ({{ $value | humanizePercentage }})."
+
+      - alert: PageloreProviderErrors
+        expr: |
+          sum by (provider) (rate(pagelore_embedding_requests_total{outcome="error"}[5m])) > 0
+            or sum by (provider) (rate(pagelore_rerank_requests_total{outcome="error"}[5m])) > 0
+            or sum by (provider) (rate(pagelore_llm_requests_total{outcome="error"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Calls to {{ $labels.provider }} keep failing."
+
+      - alert: PageloreVectorDBErrors
+        expr: sum by (backend) (rate(pagelore_vectordb_requests_total{outcome="error"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Operations on the {{ $labels.backend }} vector DB keep failing."

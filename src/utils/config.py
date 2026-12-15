@@ -23,6 +23,32 @@ class Settings(BaseSettings):
     # while AUTH_ENABLED=false (against DNS rebinding), any host when it is on.
     MCP_ALLOWED_HOSTS: str = ""
 
+    # ========================= Observability =========================
+    # Logs: DEBUG | INFO | WARNING | ERROR; json (one object per line, for
+    # Loki and other collectors) or text. LOG_ACCESS: a line per request.
+    LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "text"
+    LOG_ACCESS: bool = True
+    # Requests slower than this are logged as warnings.
+    LOG_SLOW_REQUEST_SECONDS: float = 5.0
+    # Log the text of search queries (they may hold personal data); off: only
+    # their length.
+    LOG_QUERY_TEXT: bool = False
+    # Prometheus metrics at GET /metrics; with METRICS_TOKEN set, scrapes need
+    # `Authorization: Bearer <token>` (set it when /metrics is reachable from
+    # outside).
+    METRICS_ENABLED: bool = True
+    METRICS_TOKEN: Optional[str] = None
+    # OpenTelemetry tracing (uv sync --extra tracing): spans sent over OTLP
+    # gRPC to TRACING_OTLP_ENDPOINT, e.g. http://tempo:4317 (empty: the
+    # OTEL_EXPORTER_OTLP_ENDPOINT variable, else localhost:4317).
+    TRACING_ENABLED: bool = False
+    TRACING_OTLP_ENDPOINT: Optional[str] = None
+    TRACING_SERVICE_NAME: str = "pagelore"
+    # Share of traces kept (0 to 1); a request that is part of a sampled
+    # trace (its traceparent says so) is always kept.
+    TRACING_SAMPLE_RATIO: float = 1.0
+
     # ========================= Vector DB Config =========================
     # One of: QDRANT, CHROMA, PINECONE, WEAVIATE, MILVUS, PGVECTOR, FAISS, LANCEDB, ELASTICSEARCH
     VECTOR_DB_BACKEND: str = "QDRANT"

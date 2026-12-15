@@ -1,9 +1,57 @@
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Sequence, Union
+import functools
 import logging
+import time
 import uuid
 
+from utils import metrics, tracing
 from .VectorDBEnums import DistanceMethodEnums
+
+_logger = logging.getLogger("pagelore.vectordb")
+
+# The operations timed (pagelore_vectordb_*) and traced, in every provider.
+TIMED_OPERATIONS = ("is_collection_existed", "list_all_collections", "get_collection_info",
+                    "delete_collection", "create_collection", "insert_one", "insert_many",
+                    "search_by_vector", "delete_by_ids", "delete_by_filter")
+
+
+def backend_name(cls) -> str:
+    """QdrantDBProvider -> qdrant, PGVectorDBProvider -> pgvector."""
+    name = cls.__name__
+    for suffix in ("DBProvider", "Provider"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    return name.lower() or cls.__name__.lower()
+
+
+def _timed(operation: str, function):
+    @functools.wraps(function)
+    def timed(self, *args, **kwargs):
+        backend = backend_name(type(self))
+        started = time.perf_counter()
+        error = None
+        with tracing.span(f"vectordb.{operation}", {"db.system": backend,
+                                                    "db.operation": operation}) as current:
+            try:
+                return function(self, *args, **kwargs)
+            except Exception as raised:
+                error = raised
+                tracing.mark_error(current, raised)
+                raise
+            finally:
+                elapsed = time.perf_counter() - started
+                metrics.VECTORDB_REQUESTS.labels(backend=backend, operation=operation,
+                                                 outcome=metrics.outcome_of(error)).inc()
+                metrics.VECTORDB_DURATION.labels(backend=backend,
+                                                 operation=operation).observe(elapsed)
+                _logger.debug("Vector DB %s %s in %.1fms%s", backend, operation,
+                              elapsed * 1000, f": {type(error).__name__}" if error else "",
+                              extra={"backend": backend, "operation": operation,
+                                     "duration_ms": round(elapsed * 1000, 1)})
+    timed._pagelore_timed = True
+    return timed
 
 # {"project_id": "p1", "document_id": ["d1", "d2"]}: fields are ANDed, a list
 # matches any of its values.
@@ -30,6 +78,15 @@ class VectorDBInterface(ABC):
     Adding a field to ``FILTERABLE_FIELDS`` changes the stored schema:
     existing collections must be recreated and re-indexed.
     """
+
+    def __init_subclass__(cls, **kwargs):
+        """Each provider's operations are timed and traced, without the
+        providers doing anything."""
+        super().__init_subclass__(**kwargs)
+        for operation in TIMED_OPERATIONS:
+            function = cls.__dict__.get(operation)
+            if callable(function) and not getattr(function, "_pagelore_timed", False):
+                setattr(cls, operation, _timed(operation, function))
 
     FILTERABLE_FIELDS = ("project_id", "document_id")
     # Longest value accepted for a filterable field (Milvus needs a max length).

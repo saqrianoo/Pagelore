@@ -8,6 +8,7 @@ the endpoint is marked with ``@access(...)`` or its router asks for more
 use paths with one of its ``project_id``s, and endpoints that check it
 themselves (``POST /retrieve``, ``GET/POST /projects``).
 """
+import logging
 from datetime import datetime, timezone
 from typing import Annotated, Optional
 
@@ -16,6 +17,7 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 
 from controllers import ANONYMOUS, AuthController, Principal
 from models.enums import ApiKeyScopeEnum
+from utils import metrics
 from utils.config import get_settings
 from .dependencies import get_auth_controller
 from .errors import ingestion_http_errors
@@ -48,6 +50,19 @@ def required_scope(request: Request, minimum: ApiKeyScopeEnum) -> ApiKeyScopeEnu
     return scope if scope.level >= minimum.level else minimum
 
 
+auth_logger = logging.getLogger("pagelore.auth")
+
+
+def auth_failed(reason: str, principal: Optional[Principal] = None) -> None:
+    """Count (pagelore_auth_failures_total) and log a refused request; the
+    key itself is never logged, only its id once known."""
+    metrics.AUTH_FAILURES.labels(reason=reason).inc()
+    extra = {"auth_failure": reason}
+    if principal is not None:
+        extra.update(api_key_id=principal.key_id, user_id=principal.user_id)
+    auth_logger.info(f"Request refused: {reason}", extra=extra)
+
+
 def _unauthorized(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail,
                          headers={"WWW-Authenticate": "Bearer"})
@@ -73,14 +88,17 @@ class Authorize:
 
         key = (api_key or (bearer.credentials if bearer else "") or "").strip()
         if not key:
+            auth_failed("missing_key")
             raise _unauthorized("An API key is required: send `Authorization: Bearer <key>` "
                                 "or `X-API-Key: <key>`.")
         principal = get_auth_controller(request).authenticate(key, settings.ADMIN_API_KEY)
         if principal is None:
+            auth_failed("invalid_key")
             raise _unauthorized("Invalid or expired API key.")
 
         required = required_scope(request, self.minimum)
         if not principal.allows(required):
+            auth_failed("insufficient_scope", principal)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"This key has the '{principal.scope.value}' scope; this endpoint "
@@ -98,6 +116,7 @@ def check_project_access(principal: Principal, project_ids) -> None:
     """403 unless the caller may use every project in ``project_ids``."""
     denied = sorted(p for p in set(project_ids) if not principal.can_use_project(p))
     if denied:
+        auth_failed("project_denied", principal)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"This key can't use project{'s' if len(denied) > 1 else ''} "
@@ -119,6 +138,7 @@ def deny_user_keys(principal: CurrentPrincipal) -> None:
     """403 for keys bound to a user, on routes that can't hide the
     documents that user may not see (e.g. jobs, whose results name files)."""
     if principal.user_id is not None:
+        auth_failed("user_key_denied", principal)
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="This key is bound to a user; it can't use this endpoint.")
 

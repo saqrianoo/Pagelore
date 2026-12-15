@@ -15,6 +15,9 @@ The server is stateless: every request stands on its own, so any replica can
 answer it. It runs with the app (started and stopped by its lifespan).
 """
 import contextvars
+import functools
+import logging
+import time
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
@@ -30,7 +33,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
+from utils import metrics, tracing
 from utils.config import get_settings
+from .auth import auth_failed
 from .dependencies import get_auth_controller
 
 MCP_PATH = "/mcp"
@@ -105,12 +110,14 @@ class MCPEndpoint:
             key = _api_key(request)
             unauthorized = {"WWW-Authenticate": "Bearer"}
             if not key:
+                auth_failed("missing_key")
                 return await _error(401, "An API key is required: send `Authorization: Bearer "
                                          "<key>` or `X-API-Key: <key>`.",
                                     **unauthorized)(scope, receive, send)
             principal = await run_in_threadpool(get_auth_controller(request).authenticate, key,
                                                 settings.ADMIN_API_KEY)
             if principal is None:
+                auth_failed("invalid_key")
                 return await _error(401, "Invalid or expired API key.",
                                     **unauthorized)(scope, receive, send)
         credentials = {name: request.headers[name] for name in CREDENTIAL_HEADERS
@@ -419,6 +426,40 @@ TOOLS = (
 )
 
 
+mcp_logger = logging.getLogger("pagelore.mcp")
+
+
+def observed(function):
+    """The tool, counted and timed (pagelore_mcp_tool_*), in a span, and
+    logged with its outcome (never its arguments: they hold queries and
+    documents). The SDK reads the signature through ``__wrapped__``."""
+    name = function.__name__
+
+    @functools.wraps(function)
+    async def tool(*args, **kwargs):
+        started = time.perf_counter()
+        error: Optional[BaseException] = None
+        with tracing.span(f"mcp.tool {name}", {"mcp.tool": name}) as current:
+            try:
+                return await function(*args, **kwargs)
+            except BaseException as raised:
+                error = raised
+                tracing.mark_error(current, raised)
+                raise
+            finally:
+                elapsed = time.perf_counter() - started
+                outcome = metrics.outcome_of(error)
+                metrics.MCP_TOOL_CALLS.labels(tool=name, outcome=outcome).inc()
+                metrics.MCP_TOOL_DURATION.labels(tool=name).observe(elapsed)
+                extra = {"mcp_tool": name, "outcome": outcome,
+                         "duration_ms": round(elapsed * 1000, 1)}
+                if error is not None:
+                    extra["error_type"] = type(error).__name__
+                mcp_logger.info(f"MCP tool {name}: {outcome}", extra=extra)
+
+    return tool
+
+
 def build_server(settings=None) -> MCPServer:
     settings = settings or get_settings()
     server = MCPServer(name="pagelore", title="Pagelore", version=settings.APP_VERSION,
@@ -427,6 +468,6 @@ def build_server(settings=None) -> MCPServer:
     for function, title, annotations in TOOLS:
         # Results as JSON text only: structured copies would double what the
         # model reads.
-        server.add_tool(function, title=title, annotations=annotations,
+        server.add_tool(observed(function), title=title, annotations=annotations,
                         structured_output=False)
     return server

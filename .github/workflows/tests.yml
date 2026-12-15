@@ -19,7 +19,7 @@ env:
   TEST_EXTRAS: >-
     --extra openai --extra anthropic --extra bedrock --extra cohere
     --extra ollama --extra mistral --extra gemini --extra voyage
-    --extra huggingface --extra fastembed --extra s3
+    --extra huggingface --extra fastembed --extra s3 --extra tracing
 
 jobs:
   unit:

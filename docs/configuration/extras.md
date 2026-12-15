@@ -10,7 +10,7 @@ uv sync --all-extras          # everything
 ```
 
 In Docker, set `PAGELORE_EXTRAS` when building the image (comma or space
-separated, or `all`). The default is `sentence-transformers`:
+separated, or `all`). The default is `sentence-transformers,tracing`:
 
 ```bash
 PAGELORE_EXTRAS=fastembed,ocr SYSTEM_PACKAGES="tesseract-ocr" \
@@ -81,6 +81,13 @@ Some file types need a program, not a Python package:
 | LibreOffice (`soffice`) | Legacy `.doc`, `.xls`, `.ppt` | `brew install --cask libreoffice` / `apt install libreoffice-core` |
 
 In Docker, add Debian packages with `SYSTEM_PACKAGES` at build time.
+
+## Observability
+
+| Extra | Installs | For |
+|---|---|---|
+| *(none)* | `prometheus-client` | Metrics at `GET /metrics` |
+| `tracing` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-grpc` | `TRACING_ENABLED=true`: spans sent over OTLP. See [Observability](observability.md) |
 
 ## Development
 

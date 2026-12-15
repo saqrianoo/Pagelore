@@ -76,7 +76,7 @@ class IngestController(BaseController):
         # Injected in tests: an httpx transport, a fake S3 client.
         self.web_transport = web_transport
         self.s3_client = s3_client
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.ingest")
 
     @property
     def max_file_size(self) -> int:

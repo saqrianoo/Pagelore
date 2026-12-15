@@ -10,7 +10,7 @@ from .auth import Authorize, access
 from .dependencies import get_embedding_controller
 from .schemas.embeddings import EmbeddingModelResponse, EmbedRequest, EmbedResponse
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore.embedding")
 
 embeddings_router = APIRouter(
     prefix="/api/v1/embeddings",

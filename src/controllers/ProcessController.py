@@ -25,6 +25,8 @@ from stores.llm.chunk_context import ChunkContextWriter
 from stores.loaders.LoaderEnums import ExtractorEnums
 from stores.loaders.LoaderFactory import LoaderFactory
 from stores.loaders.LoaderInterface import LoadedDocument, Section
+from utils import metrics, tracing
+from utils.telemetry import llm_purpose, stage
 
 
 class DocumentNotFoundError(LookupError):
@@ -190,7 +192,7 @@ class ProcessController(BaseController):
         self.settings = document_model.app_settings
         self.loader_factory = LoaderFactory(self.settings)
         self.chunker_factory = ChunkerFactory(vectordb_controller.embedding_client)
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.ingest")
 
     # ------------------------- lookups -------------------------
 
@@ -254,16 +256,39 @@ class ProcessController(BaseController):
         document, previous_status = claimed
 
         started = time.monotonic()
-        progress = {"written": False, "collection_id": None}
-        try:
-            loaded = self._load(document, file_path, reload, config.extractor)
-            chunks, strategy = self._chunk(loaded, config)
-            count = self._index(project, document, loaded, chunks, config, progress)
-        except JobLostError:
-            raise  # the document is another worker's now
-        except Exception as error:
-            self._record_failure(project, document, previous_status, progress, error)
-            raise
+        progress = {"written": False, "collection_id": None, "stage": "load", "timings": {}}
+        fields = {"document_id": document.document_id, "project_id": project.project_id}
+        with tracing.span("ingest.document", {"pagelore.document_id": document.document_id,
+                                              "pagelore.project_id": project.project_id,
+                                              "pagelore.file_extension":
+                                                  document.file_extension}) as current:
+            try:
+                with self._stage("load", progress):
+                    loaded = self._load(document, file_path, reload, config.extractor)
+                with self._stage("chunk", progress):
+                    chunks, strategy = self._chunk(loaded, config)
+                count = self._index(project, document, loaded, chunks, config, progress)
+            except JobLostError:
+                raise  # the document is another worker's now
+            except Exception as error:
+                elapsed = time.monotonic() - started
+                metrics.INGEST_DOCUMENTS.labels(outcome="failed").inc()
+                metrics.INGEST_FAILURES.labels(stage=progress["stage"],
+                                               error=type(error).__name__).inc()
+                metrics.INGEST_DURATION.observe(elapsed)
+                tracing.mark_error(current, error)
+                self.logger.warning(
+                    f"Document {document.document_id} ('{document.file_name}') failed at the "
+                    f"{progress['stage']} stage after {elapsed:.1f}s: "
+                    f"{type(error).__name__}: {error}",
+                    extra={**fields, "stage": progress["stage"],
+                           "error_type": type(error).__name__,
+                           "duration_ms": round(elapsed * 1000, 1),
+                           "timings_ms": progress["timings"]})
+                self._record_failure(project, document, previous_status, progress, error)
+                raise
+            tracing.set_attributes(current, {"pagelore.chunks": count,
+                                             "pagelore.loader": loaded.loader})
 
         with self._job_write():
             document = self.document_model.update_document(
@@ -272,8 +297,15 @@ class ProcessController(BaseController):
                 chunking={**config.to_dict(), "resolved_strategy": strategy},
                 collection_id=progress["collection_id"],
             )
+        elapsed = time.monotonic() - started
+        metrics.INGEST_DOCUMENTS.labels(outcome="indexed").inc()
+        metrics.INGEST_DURATION.observe(elapsed)
+        metrics.INGEST_CHUNKS.observe(count)
         self.logger.info(f"Indexed document {document.document_id} ('{document.file_name}'): "
-                         f"{count} {strategy} chunks in {time.monotonic() - started:.1f}s")
+                         f"{count} {strategy} chunks in {elapsed:.1f}s",
+                         extra={**fields, "loader": loaded.loader, "chunks": count,
+                                "strategy": strategy, "duration_ms": round(elapsed * 1000, 1),
+                                "timings_ms": progress["timings"]})
         self.retire_older_versions(project, document)
         return document
 
@@ -368,6 +400,16 @@ class ProcessController(BaseController):
         self.logger.exception(f"Document {document.document_id}: processing failed: {error}")
         return f"Processing failed ({type(error).__name__}); see the server logs."
 
+    @staticmethod
+    @contextmanager
+    def _stage(name: str, progress: dict) -> Iterator[None]:
+        """An ingestion stage: timed (metrics, trace, ``progress["timings"]``)
+        and remembered, so a failure says where it happened."""
+        progress["stage"] = name
+        with stage(metrics.INGEST_STAGE, name, progress.setdefault("timings", {}),
+                   span_prefix="ingest."):
+            yield
+
     def _load(self, document: Document, file_path: Optional[str], reload: bool,
                     extractor: Optional[str] = None) -> LoadedDocument:
         """The document's stored text, unless ``reload`` or it was extracted
@@ -425,11 +467,15 @@ class ProcessController(BaseController):
                      chunks: List[Chunk], config: ChunkingConfig, progress: dict) -> int:
         collection_name = project.collection_name
         # Before anything is written: the collection exists and fits the model.
-        entry = self.vectordb_controller._ensure_collection(collection_name)
+        with self._stage("write", progress):
+            entry = self.vectordb_controller._ensure_collection(collection_name)
         progress["collection_id"] = entry.id
         # Also before: the LLM contexts (a failure keeps the previous index).
-        contexts = self._chunk_contexts(document, loaded, chunks) if config.llm_context \
-            else [None] * len(chunks)
+        if config.llm_context:
+            with self._stage("context", progress), llm_purpose("chunk_context"):
+                contexts = self._chunk_contexts(document, loaded, chunks)
+        else:
+            contexts = [None] * len(chunks)
         parents = self._parents(loaded, chunks, config)
         parent_of = assign_parents(parents)
         rows = [{
@@ -449,13 +495,14 @@ class ProcessController(BaseController):
             embedding_texts = [f"{context}\n\n{chunk.text}" if context else chunk.text
                                for chunk, context in zip(chunks, contexts)]
         # Also before: the vectors (an embedding failure keeps the previous index).
-        vectors = self.vectordb_controller.embed_texts(collection_name, embedding_texts)
+        with self._stage("embed", progress):
+            vectors = self.vectordb_controller.embed_texts(collection_name, embedding_texts)
 
         # The writes, while the job (if any) stays this worker's. Re-processing
         # drops the previous chunks and vectors first. The document stops
         # counting as indexed into the collection before they go, so a job
         # interrupted from here on does not keep it ``indexed``.
-        with self._job_write():
+        with self._stage("write", progress), self._job_write():
             progress["written"] = True
             if document.collection_id is not None:
                 self.document_model.update_document(document.document_id, collection_id=None)

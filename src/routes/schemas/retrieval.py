@@ -425,6 +425,11 @@ class RetrievalStats(BaseModel):
     searches: Optional[int] = Field(
         None, description="Several queries (query_transform): how many were searched. The "
                           "counts above add up all of them.")
+    timings_ms: Dict[str, float] = Field(
+        default_factory=dict,
+        description="Milliseconds spent in each stage that ran: prepare, access, transform, "
+                    "embed, vector_search, keyword_search, fetch_chunks, rank, graph, parents, "
+                    "rerank, select, assemble.")
     took_ms: float
 
 

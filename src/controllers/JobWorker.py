@@ -25,7 +25,7 @@ import socket
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterator, List, Optional
 
@@ -33,6 +33,7 @@ from .JobController import JobController, JobFailed, JobRun, JobStopped
 from .ProcessController import JobLostError
 from models import JobModel, current_job_hold, current_job_id
 from models.enums import JobKindEnum, JobStatusEnum
+from utils import metrics, tracing
 
 MAINTENANCE_SECONDS = 3600
 # Jobs that add or change documents: when one finishes, a project with the
@@ -65,7 +66,7 @@ class JobWorker:
         self.max_attempts = max(1, settings.JOB_MAX_ATTEMPTS)
         self.retention_days = settings.JOB_RETENTION_DAYS
         self.name = f"{socket.gethostname()}:{os.getpid()}"
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.jobs")
         self._runs: Dict[int, _Run] = {}
         self._lock = threading.Lock()
         self._stopping = threading.Event()
@@ -182,8 +183,10 @@ class JobWorker:
         recovered = self.job_model.recover_stale(self.stale_seconds, self.max_attempts)
         controller = None
         for job_id, status, payload in recovered:
+            metrics.JOBS_RECOVERED.labels(status=status).inc()
             self.logger.warning(f"Job {job_id} had no heartbeat for {self.stale_seconds:g}s "
-                                f"(its worker died): {status}.")
+                                f"(its worker died): {status}.",
+                                extra={"job_id": job_id, "job_status": status})
             if JobStatusEnum(status).finished:
                 controller = controller or self.make_controller()
                 controller.discard_files(job_id, payload)
@@ -242,10 +245,25 @@ class JobWorker:
         token = current_job_id.set(job.job_id)
         hold_token = current_job_hold.set(lambda: self._hold(run))
         started = time.monotonic()
+        fields = {"job_id": job.job_id, "job_kind": job.kind, "project_id": job.project_id,
+                  "attempt": job.attempts}
+        metrics.JOBS_STARTED.labels(kind=job.kind).inc()
+        metrics.JOBS_RUNNING.labels(kind=job.kind).inc()
+        if job.attempts == 1 and job.started_at is not None and job.created_at is not None:
+            metrics.JOB_WAIT.labels(kind=job.kind).observe(
+                max(0.0, (job.started_at - job.created_at).total_seconds()))
+        # Each job run is a trace of its own (its documents, LLM calls, SQL).
+        spans = ExitStack()
+        current = spans.enter_context(tracing.span("job.run", {
+            "job.id": job.job_id, "job.kind": job.kind, "job.project_id": job.project_id,
+            "job.attempt": job.attempts}))
         self.logger.info(f"Job {job.job_id} ({job.kind}, project {job.project_id}) started "
-                         f"(attempt {job.attempts})")
+                         f"(attempt {job.attempts})", extra=fields)
         controller: Optional[JobController] = None
         finished = False
+        # succeeded, failed, cancelled, requeued (back in the queue) or lost
+        # (given to another worker, or its outcome not stored).
+        outcome = "lost"
         job_run = JobRun(job_id=job.job_id, project_id=job.project_id, kind=job.kind,
                          payload=job.payload or {}, attempts=job.attempts,
                          should_stop=lambda: self._should_stop(run),
@@ -256,41 +274,66 @@ class JobWorker:
             if run.cancel:  # cancelled while running, then released by a shutdown
                 raise JobStopped()
             result = controller.run(job_run)
-            if not (job_run.broken and self._release_at_shutdown(run)):
+            if job_run.broken and self._release_at_shutdown(run):
+                outcome = "requeued"
+            else:
                 finished = self._finish(run, JobStatusEnum.SUCCEEDED, result=result)
+                outcome = "succeeded" if finished else "lost"
         except JobStopped as stopped:
             if run.lost:
-                self.logger.warning(f"Job {job.job_id}: {LOST}")
+                self.logger.warning(f"Job {job.job_id}: {LOST}", extra=fields)
             elif run.cancel:
                 finished = self._finish(run, JobStatusEnum.CANCELLED, result=stopped.result)
+                outcome = "cancelled" if finished else "lost"
             elif self.job_model.release(job.job_id, worker_id):
-                self.logger.info(f"Job {job.job_id} stopped by the shutdown; queued again.")
+                outcome = "requeued"
+                self.logger.info(f"Job {job.job_id} stopped by the shutdown; queued again.",
+                                 extra=fields)
         except Exception as error:
+            tracing.mark_error(current, error)
             if run.lost or isinstance(error, JobLostError):
-                self.logger.warning(f"Job {job.job_id}: {LOST}")
-            elif controller is None or not self._release_at_shutdown(run):
+                self.logger.warning(f"Job {job.job_id}: {LOST}", extra=fields)
+            elif controller is not None and self._release_at_shutdown(run):
+                outcome = "requeued"
+            else:
                 message = controller.error_message(job.job_id, error) if controller else \
                     f"The job could not start ({type(error).__name__}); see the server logs."
                 if controller is None:
-                    self.logger.exception(f"Job {job.job_id} could not start: {error}")
+                    self.logger.exception(f"Job {job.job_id} could not start: {error}",
+                                          extra=fields)
                 result = error.result if isinstance(error, JobFailed) else None
                 finished = self._finish(run, JobStatusEnum.FAILED, result=result,
                                         error=message)
+                outcome = "failed" if finished else "lost"
+                fields["error_type"] = type(error).__name__
         finally:
+            elapsed = time.monotonic() - started
+            metrics.JOBS_RUNNING.labels(kind=job.kind).dec()
+            metrics.JOBS_FINISHED.labels(kind=job.kind, status=outcome).inc()
+            metrics.JOB_DURATION.labels(kind=job.kind).observe(elapsed,
+                                                               exemplar=tracing.exemplar())
+            tracing.set_attributes(current, {"job.status": outcome})
             current_job_hold.reset(hold_token)
             current_job_id.reset(token)
-            with self._lock:
-                self._runs.pop(job.job_id, None)
-            if finished and controller is not None:
-                controller.discard_files(job.job_id, job.payload)
-                if job.kind in INGESTION_KINDS:
-                    controller.queue_auto_graph_build(job.project_id)
-        self.logger.info(f"Job {job.job_id} ended after {time.monotonic() - started:.1f}s")
+            try:
+                with self._lock:
+                    self._runs.pop(job.job_id, None)
+                if finished and controller is not None:
+                    controller.discard_files(job.job_id, job.payload)
+                    if job.kind in INGESTION_KINDS:
+                        controller.queue_auto_graph_build(job.project_id)
+            finally:
+                spans.close()
+        level = logging.WARNING if outcome in ("failed", "lost") else logging.INFO
+        self.logger.log(level, f"Job {job.job_id} ended ({outcome}) after {elapsed:.1f}s",
+                        extra={**fields, "job_status": outcome,
+                               "duration_ms": round(elapsed * 1000, 1)})
         return job.job_id
 
     def _finish(self, run: _Run, status: JobStatusEnum, result=None, error=None) -> bool:
         done = self.job_model.finish(run.job_id, run.worker_id, status, result=result,
                                      error=error)
         if not done:
-            self.logger.warning(f"Job {run.job_id}: {LOST} Its outcome was not stored.")
+            self.logger.warning(f"Job {run.job_id}: {LOST} Its outcome was not stored.",
+                                extra={"job_id": run.job_id})
         return done

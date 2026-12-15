@@ -2,11 +2,13 @@
 in its document ("This section of ACME's 2024 annual report covers Q3
 revenue..."). The context is embedded and keyword-indexed with the chunk, so
 a chunk that never names its subject can still be found by it."""
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_EXCEPTION, wait
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 import logging
 
+# Threads that keep the request / job / trace context.
+from utils.telemetry import ContextThreadPoolExecutor as ThreadPoolExecutor
 from .LLMInterface import LLMInterface
 
 # The start of a long document is sent with the part around each chunk (it
@@ -94,7 +96,7 @@ class ChunkContextWriter:
         self.llm = llm
         self.concurrency = max(1, int(concurrency or 1))
         self.max_document_chars = max(5000, int(max_document_chars or 60000))
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.chunk_context")
 
     def _write_one(self, document_text: str, file_name: str, chunk_text: str,
                    start: int, end: int) -> Tuple[str, int, int]:

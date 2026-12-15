@@ -18,6 +18,22 @@ ADMIN_API_KEY=
 MCP_ENABLED=true
 MCP_ALLOWED_HOSTS=
 
+# ========================= Observability =========================
+# JSON logs for Loki (Alloy turns level, logger, request_id, trace_id and
+# job_id into labels and metadata); text is easier to read with docker logs.
+LOG_LEVEL="INFO"
+LOG_FORMAT="json"
+# Prometheus scrapes /metrics over the compose network. Port 8000 is
+# published, so set a token when the host is reachable from outside (and
+# give it to Prometheus: docker/prometheus/prometheus.yml).
+METRICS_ENABLED=true
+METRICS_TOKEN=
+# Traces to the Tempo of the observability profile (the image needs the
+# tracing extra, in PAGELORE_EXTRAS by default).
+TRACING_ENABLED=false
+TRACING_OTLP_ENDPOINT=http://tempo:4317
+TRACING_SAMPLE_RATIO=1.0
+
 # ========================= Metadata DB Config =========================
 # Same credentials as docker/env/.env.postgres
 POSTGRES_USERNAME="admin"

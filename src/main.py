@@ -2,8 +2,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 import uvicorn
+from utils import metrics, tracing
 from utils.config import get_settings
+from utils.logs import configure_logging
 from utils.openapi import openapi_with_file_pickers
+from utils.telemetry import instrument_engine
 from controllers import AuthController, JobWorker
 from models import ApiKeyModel, JobModel, ProjectModel
 from contextlib import ExitStack, asynccontextmanager
@@ -12,6 +15,7 @@ from routes import (access_router, auth_router, base_router, data_router, embedd
                     projects_router, rerank_router, retrieval_router, vectordb_router)
 from routes.dependencies import build_job_controller
 from routes.mcp_server import MCP_PATH, MCPEndpoint, run_mcp
+from routes.observability import ObservabilityMiddleware, metrics_router
 from stores.embeddings.EmbeddingProviderFactory import EmbeddingProviderFactory
 from stores.llm.LLMProviderFactory import LLMProviderFactory
 from stores.rerankers.RerankerProviderFactory import RerankerProviderFactory
@@ -24,7 +28,7 @@ import logging
 import os
 import sys
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore")
 
 
 def check_metadata_db(engine):
@@ -101,11 +105,14 @@ async def lifespan(app: FastAPI):
     # request. Misconfiguration, an unreachable service or a missing model
     # fails startup instead of the first request.
     settings = get_settings()
+    configure_logging(settings)
     limit_openmp_on_macos(settings)
 
     # ExitStack disconnects whatever was connected, in reverse order, on
     # shutdown or when a later step fails during startup.
     with ExitStack() as stack:
+        # Tracing first (off by default), so startup's own calls are traced.
+        stack.callback(tracing.setup_tracing(settings))
         # Metadata DB: one engine (connection pool) for the app; models open
         # their sessions from db_client. Tables come from the Alembic
         # migrations (models/db_schemes/pagelore/README).
@@ -120,6 +127,10 @@ async def lifespan(app: FastAPI):
         # pre_ping replaces connections dropped by a Postgres restart.
         db_engine = create_engine(postgres_conn, pool_pre_ping=True)
         stack.callback(db_engine.dispose)
+        # Every SQL statement is timed (and traced); /metrics reads the pool,
+        # the job queue and the document counts from it.
+        instrument_engine(db_engine)
+        stack.callback(metrics.register_collector(metrics.DatabaseCollector(db_engine)))
         check_metadata_db(db_engine)
         app.state.db_engine = db_engine
         app.state.db_client = sessionmaker(db_engine, expire_on_commit=False)
@@ -181,6 +192,10 @@ async def lifespan(app: FastAPI):
             app.state.llm_client = llm_client
             logger.info(f"LLM: {llm_client.provider_name} '{llm_client.model_name}'")
 
+        metrics.set_build_info(settings, embedding=embedding_client,
+                               reranker=app.state.reranker_client, llm=app.state.llm_client)
+        metrics.JOB_WORKERS.set(max(0, settings.JOB_WORKERS))
+
         # Background jobs (JOB_WORKERS=0: this process only queues them).
         # Stopped first at shutdown, while the clients are still connected.
         app.state.job_worker = None
@@ -214,7 +229,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
+# Outermost: request ids, metrics, traces and the access log cover everything.
+app.add_middleware(ObservabilityMiddleware)
 
 app.include_router(base_router)
 app.include_router(auth_router)
@@ -230,6 +248,8 @@ app.include_router(llm_router)
 app.include_router(evaluation_router)
 app.include_router(jobs_router)
 app.include_router(graph_router)
+# Prometheus metrics (not in the OpenAPI schema).
+app.include_router(metrics_router)
 # MCP for AI agents (Streamable HTTP); not in the OpenAPI schema.
 app.add_route(MCP_PATH, MCPEndpoint(), methods=["GET", "POST", "DELETE"],
               include_in_schema=False)

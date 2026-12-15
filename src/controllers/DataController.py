@@ -134,7 +134,7 @@ class DataController(BaseController):
         super().__init__()
         self.document_model = document_model
         self.loader_factory = LoaderFactory(self.app_settings)
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.data")
 
     @property
     def app_settings(self):

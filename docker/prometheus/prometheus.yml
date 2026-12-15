@@ -1,0 +1,60 @@
+# Prometheus of the observability profile (docker/docker-compose.yml):
+# scrapes Pagelore, Qdrant, Postgres (through postgres-exporter) and the
+# monitoring services themselves. Tempo writes its span metrics here too
+# (remote write).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  - job_name: pagelore
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["fastapi:8000"]
+        labels:
+          service: pagelore
+    # With METRICS_TOKEN set in env/.env.app, put the same token in
+    # docker/prometheus/metrics_token, uncomment its volume in
+    # docker-compose.yml, and uncomment:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/metrics_token
+
+  # Pagelore running on the host with uv (./run.sh, port 8000; stop the
+  # fastapi container first, or use another --port):
+  # - job_name: pagelore-host
+  #   static_configs:
+  #     - targets: ["host.docker.internal:8000"]
+  #       labels:
+  #         service: pagelore
+
+  - job_name: qdrant
+    static_configs:
+      - targets: ["qdrant:6333"]
+        labels:
+          service: qdrant
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+        labels:
+          service: postgres
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]

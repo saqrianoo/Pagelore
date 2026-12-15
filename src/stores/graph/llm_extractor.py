@@ -3,10 +3,11 @@ entities (name, type, what the chunk says about it) and the relations the
 chunk states between them, as JSON (the GraphRAG / LightRAG / HippoRAG
 OpenIE step). One call per chunk, ``concurrency`` at a time."""
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+# Threads that keep the request / job / trace context.
+from utils.telemetry import ContextThreadPoolExecutor as ThreadPoolExecutor
 from ..llm.LLMInterface import LLMInterface
 from .extraction import Extraction, ExtractionBuilder
 
@@ -122,7 +123,7 @@ class LLMExtractor:
         self.concurrency = max(1, int(concurrency or 1))
         self.system = SYSTEM_PROMPT.format(
             types=", ".join(f'"{t}"' for t in self.entity_types), max_entities=max_entities)
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.graph")
 
     def extract_one(self, chunk: ChunkText) -> Extraction:
         text = chunk.text[:MAX_CHUNK_CHARS]

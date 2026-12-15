@@ -44,7 +44,7 @@ from .schemas.data import (
 from .schemas.access import ACCESS_DESCRIPTION, SetAccessRequest, SetAccessResponse
 from .schemas.ingest import ON_CONFLICT_DESCRIPTION, OnConflict, UpdateDocumentRequest
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("pagelore.projects")
 
 projects_router = APIRouter(
     prefix="/api/v1/projects",

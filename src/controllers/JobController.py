@@ -164,7 +164,7 @@ class JobController(BaseController):
         # Tells this process's worker that a job is waiting (None: no worker here).
         self.wake = wake
         self.graph = graph_controller
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.jobs")
 
     # ------------------------- staging folders -------------------------
 

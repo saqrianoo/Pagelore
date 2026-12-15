@@ -26,6 +26,15 @@ from stores.llm.query_transform import (KEYWORD_ONLY_KINDS, VECTOR_ONLY_KINDS,
                                         QueryTransformer, QueryTransformOptions,
                                         TransformedQuery, TransformResult)
 from stores.rerankers.RerankerInterface import RerankerInterface
+from utils import metrics, tracing
+from utils.logs import log_query_text
+from utils.telemetry import llm_purpose, stage
+
+# One log line per search (the summary and stage timings).
+search_logger = logging.getLogger("pagelore.retrieval")
+# Errors from the caller's input or setup, logged at INFO, not WARNING.
+CLIENT_ERRORS = (LookupError, ValueError, LLMNotConfiguredError, RerankerNotConfiguredError,
+                 CollectionNotFoundError)
 
 # Most records asked from the vector DB per collection and query.
 MAX_CANDIDATES = 500
@@ -532,7 +541,7 @@ class RetrievalController(BaseController):
         self.document_model = process_controller.document_model
         self.chunk_model = process_controller.chunk_model
         self.vectordb_controller = process_controller.vectordb_controller
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.retrieval")
 
     async def retrieve(self, project_ids: Sequence[int], query: Optional[str] = None,
                              vector: Optional[List[float]] = None,
@@ -697,8 +706,9 @@ class RetrievalController(BaseController):
             raise LLMNotConfiguredError()
         started = time.perf_counter()
         try:
-            return QueryTransformer(self.llm_client).transform(query, options.query_transform,
-                                                               options.mode)
+            with llm_purpose("query_transform"):
+                return QueryTransformer(self.llm_client).transform(
+                    query, options.query_transform, options.mode)
         except LLMError as error:
             if not options.query_transform.fallback:
                 raise
@@ -732,13 +742,100 @@ class RetrievalController(BaseController):
         return searches
 
     def retrieve_sync(self, project_ids: Sequence[int], query: Optional[str],
-                            vector: Optional[List[float]], options: RetrievalOptions,
-                            viewer: Optional[Viewer] = None) -> dict:
+                      vector: Optional[List[float]], options: RetrievalOptions,
+                      viewer: Optional[Viewer] = None) -> dict:
+        """Search, timed: the metrics, a ``retrieval`` span with a child per
+        stage, ``stats["timings_ms"]`` and one log line per search."""
+        timings: Dict[str, float] = {}
         started = time.perf_counter()
-        projects = self._projects(project_ids)
-        project_ids = [p.project_id for p in projects]
+        features = self._features(options)
+        with tracing.span("retrieval", {
+                "retrieval.mode": options.mode, "retrieval.top_k": options.top_k,
+                "retrieval.project_count": len(project_ids)}) as current:
+            try:
+                result = self._retrieve(project_ids, query, vector, options, viewer, timings)
+            except Exception as error:
+                elapsed = time.perf_counter() - started
+                metrics.RETRIEVAL_REQUESTS.labels(mode=options.mode, outcome="error").inc()
+                metrics.RETRIEVAL_DURATION.labels(mode=options.mode).observe(elapsed)
+                tracing.mark_error(current, error)
+                level = logging.INFO if isinstance(error, CLIENT_ERRORS + (IndexNotReadyError,)) \
+                    else logging.WARNING
+                search_logger.log(level, f"Search failed: {type(error).__name__}: {error}",
+                                extra={**self._log_fields(query, options, project_ids,
+                                                          features),
+                                       "error_type": type(error).__name__,
+                                       "duration_ms": round(elapsed * 1000, 1),
+                                       "timings_ms": dict(timings)})
+                raise
+            elapsed = time.perf_counter() - started
+            stats = result["stats"]
+            count = len(result["results"])
+            # Known only now: the reranker may be on by default, and parents
+            # are used only when the documents have them.
+            if result["reranker"] is not None:
+                features.append("rerank")
+            if "parent_merged" in stats:
+                features.append("parents")
+            metrics.RETRIEVAL_REQUESTS.labels(
+                mode=options.mode, outcome="results" if count else "empty").inc()
+            metrics.RETRIEVAL_DURATION.labels(mode=options.mode).observe(
+                elapsed, exemplar=tracing.exemplar())
+            metrics.RETRIEVAL_RESULTS.labels(mode=options.mode).observe(count)
+            metrics.RETRIEVAL_CANDIDATES.labels(mode=options.mode).observe(stats["candidates"])
+            for feature in features:
+                metrics.RETRIEVAL_FEATURES.labels(feature=feature).inc()
+            tracing.set_attributes(current, {"retrieval.results": count,
+                                             "retrieval.candidates": stats["candidates"],
+                                             "retrieval.features": ",".join(features)})
+            search_logger.info(
+                f"Search ({options.mode}): {count} results from {stats['candidates']} "
+                f"candidates in {stats['took_ms']} ms",
+                extra={**self._log_fields(query, options, project_ids, features),
+                       "results": count, "candidates": stats["candidates"],
+                       "duration_ms": stats["took_ms"], "timings_ms": dict(timings),
+                       "warnings": len(result["warnings"])})
+            return result
+
+    @staticmethod
+    def _features(options: RetrievalOptions) -> List[str]:
+        """The options a search asked for, for pagelore_retrieval_features_total
+        (rerank and parents are added once known to be used)."""
+        features = []
+        if options.query_transform is not None:
+            features.append("query_transform")
+        if options.graph is not None:
+            features.append("graph")
+        if options.diversity > 0:
+            features.append("diversity")
+        if options.filters.filters_documents or options.filters.filters_pages:
+            features.append("filters")
+        if options.neighbors:
+            features.append("neighbors")
+        return features
+
+    def _log_fields(self, query: Optional[str], options: RetrievalOptions,
+                    project_ids: Sequence[int], features: List[str]) -> Dict[str, Any]:
+        fields: Dict[str, Any] = {"mode": options.mode, "top_k": options.top_k,
+                                  "project_ids": list(project_ids), "features": features,
+                                  "query_chars": len(query or "")}
+        if query and log_query_text():
+            fields["query"] = query[:500]
+        return fields
+
+    def _retrieve(self, project_ids: Sequence[int], query: Optional[str],
+                  vector: Optional[List[float]], options: RetrievalOptions,
+                  viewer: Optional[Viewer], timings: Dict[str, float]) -> dict:
+        started = time.perf_counter()
+
+        def timed(name: str):
+            return stage(metrics.RETRIEVAL_STAGE, name, timings, span_prefix="retrieval.")
+
+        with timed("prepare"):
+            projects = self._projects(project_ids)
+            project_ids = [p.project_id for p in projects]
+            warnings = self._check_indexes(projects, options.uses_vectors)
         filters = options.filters
-        warnings = self._check_indexes(projects, options.uses_vectors)
         stats: Dict[str, Any] = {"candidates": 0, "missing_chunk": 0, "filtered": 0,
                                  "below_threshold": 0, "duplicate": 0}
 
@@ -750,6 +847,7 @@ class RetrievalController(BaseController):
 
         def response(results, documents):
             stats["took_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            stats["timings_ms"] = timings
             return {"query": query, "mode": options.mode, "project_ids": project_ids,
                     "reranker": reranked_by,
                     "query_transform": self._transform_info(options, transform, searches),
@@ -760,32 +858,34 @@ class RetrievalController(BaseController):
         # A restricted caller: only when some document is hidden from it does
         # the search need a document filter (the common all-public case
         # costs one indexed query).
-        principals = None
-        if viewer is not None and self.document_model.has_hidden_documents(
-                project_ids, viewer.principals):
-            principals = viewer.principals
-        allowed = None
-        if filters.filters_documents or principals is not None:
-            allowed = set(self.document_model.find_document_ids(
-                project_ids,
-                document_ids=filters.document_ids,
-                exclude_document_ids=filters.exclude_document_ids,
-                file_extensions=filters.file_extensions,
-                created_after=filters.created_after,
-                created_before=filters.created_before,
-                metadata=filters.metadata,
-                sources=filters.sources,
-                external_ids=filters.external_ids,
-                principals=principals,
-            ))
-            if not allowed:
-                return response([], [])
+        with timed("access"):
+            principals = None
+            if viewer is not None and self.document_model.has_hidden_documents(
+                    project_ids, viewer.principals):
+                principals = viewer.principals
+            allowed = None
+            if filters.filters_documents or principals is not None:
+                allowed = set(self.document_model.find_document_ids(
+                    project_ids,
+                    document_ids=filters.document_ids,
+                    exclude_document_ids=filters.exclude_document_ids,
+                    file_extensions=filters.file_extensions,
+                    created_after=filters.created_after,
+                    created_before=filters.created_before,
+                    metadata=filters.metadata,
+                    sources=filters.sources,
+                    external_ids=filters.external_ids,
+                    principals=principals,
+                ))
+                if not allowed:
+                    return response([], [])
 
         reranker = self._reranker(options, query, warnings)
         if options.query_transform is not None:
             if not query:
                 raise ValueError("Query transformations need a text query.")
-            transform = self._transform(query, options)
+            with timed("transform"):
+                transform = self._transform(query, options)
             warnings.extend(transform.warnings)
             queries = transform.queries
         else:
@@ -800,19 +900,22 @@ class RetrievalController(BaseController):
             (allowed is not None and len(allowed) > MAX_PUSHED_DOCUMENT_IDS)
         limit = self._candidate_count(options, post_filtered, reranked=reranker is not None)
 
-        searches = self._searches(queries, vector, options)
+        with timed("embed"):
+            searches = self._searches(queries, vector, options)
         multi = len(searches) > 1
         terms: Dict[str, set] = defaultdict(set)
         for search in searches:
             if search.vector is not None:
-                search.vector_hits = self._vector_hits(
-                    projects, search.vector, limit, allowed,
-                    with_vectors=diversify and options.mode == "vector", stats=stats)
+                with timed("vector_search"):
+                    search.vector_hits = self._vector_hits(
+                        projects, search.vector, limit, allowed,
+                        with_vectors=diversify and options.mode == "vector", stats=stats)
             if search.keyword:
                 # Expansion terms are alternatives: any of them may match.
                 match = "any" if search.query.keyword_only else None
-                search.keyword_hits, found_terms = self._keyword_hits(
-                    projects, search.query.text, limit, allowed, options, stats, match)
+                with timed("keyword_search"):
+                    search.keyword_hits, found_terms = self._keyword_hits(
+                        projects, search.query.text, limit, allowed, options, stats, match)
                 for language, words in found_terms.items():
                     terms[language].update(words)
             stats["candidates"] += len(search.vector_hits) + len(search.keyword_hits)
@@ -822,11 +925,12 @@ class RetrievalController(BaseController):
         if multi:
             stats["searches"] = len(searches)
 
-        chunks = {c.chunk_id: c for c in self.chunk_model.get_chunks(
-            list(dict.fromkeys(hit[0] for search in searches
-                               for hits in (search.vector_hits, search.keyword_hits)
-                               for hit in hits)),
-            project_ids=project_ids, indexed_only=True)}
+        with timed("fetch_chunks"):
+            chunks = {c.chunk_id: c for c in self.chunk_model.get_chunks(
+                list(dict.fromkeys(hit[0] for search in searches
+                                   for hits in (search.vector_hits, search.keyword_hits)
+                                   for hit in hits)),
+                project_ids=project_ids, indexed_only=True)}
 
         def usable(chunk_id: int, seen: set) -> Optional[DataChunk]:
             """The hit's chunk, unless it is gone, repeated or filtered out."""
@@ -861,20 +965,23 @@ class RetrievalController(BaseController):
                 ranked = kept
             return ranked
 
-        lists = [ranked_list(search) for search in searches]
-        ranked = fuse_queries(lists, options.rrf_k) if multi else lists[0]
+        with timed("rank"):
+            lists = [ranked_list(search) for search in searches]
+            ranked = fuse_queries(lists, options.rrf_k) if multi else lists[0]
         if options.graph is not None:
-            ranking = self._graph_controller().rank(
-                project_ids, query, [c.chunk.chunk_id for c in ranked], options.graph,
-                principals, allowed, limit, warnings)
-            if ranking is not None:
-                ranked, graph_info = self._fuse_graph(ranked, ranking, options, project_ids,
-                                                      allowed)
-                graph_entities = ranking.entities
+            with timed("graph"):
+                ranking = self._graph_controller().rank(
+                    project_ids, query, [c.chunk.chunk_id for c in ranked], options.graph,
+                    principals, allowed, limit, warnings)
+                if ranking is not None:
+                    ranked, graph_info = self._fuse_graph(ranked, ranking, options, project_ids,
+                                                          allowed)
+                    graph_entities = ranking.entities
         if use_parents:
-            ranked, stats["parent_merged"] = collapse_to_parents(
-                ranked, self.chunk_model.get_parents(
-                    c.chunk.parent_id for c in ranked if c.chunk.parent_id is not None))
+            with timed("parents"):
+                ranked, stats["parent_merged"] = collapse_to_parents(
+                    ranked, self.chunk_model.get_parents(
+                        c.chunk.parent_id for c in ranked if c.chunk.parent_id is not None))
 
         candidates: List[Candidate] = []
         seen_texts = set()
@@ -889,115 +996,118 @@ class RetrievalController(BaseController):
 
         if reranker is not None and candidates:
             rerank_query = transform.primary if transform is not None else query
-            candidates = self._rerank(reranker, rerank_query, candidates, options, stats)
+            with timed("rerank"):
+                candidates = self._rerank(reranker, rerank_query, candidates, options, stats)
             reranked_by = {"provider": reranker.provider_name, "model": reranker.model_name}
 
-        groups = [c.chunk.document_id for c in candidates]
-        if diversify and candidates and (reranked_by is not None or multi or
-                                         graph_info is not None):
-            # Relevance from the reranker or the fused rank (several queries:
-            # no single query vector); similarity from the stored vectors
-            # when the vector DB returned them, else from the words.
-            if options.mode == "vector" and all(c.vector is not None for c in candidates):
-                similarity_to = cosine_similarity_to([c.vector for c in candidates])
-            else:
-                similarity_to = jaccard_similarity_to([c.text for c in candidates])
-            order = mmr_order(min_max_scale([c.score for c in candidates]), similarity_to,
-                              options.top_k, lambda_mult=1.0 - options.diversity, groups=groups,
-                              max_per_group=options.max_per_document)
-            selected = [candidates[i] for i in order]
-        elif diversify and candidates and options.mode == "vector":
-            if all(c.vector is not None for c in candidates):
-                order = mmr_select(searches[0].vector, [c.vector for c in candidates],
-                                   options.top_k,
-                                   lambda_mult=1.0 - options.diversity, groups=groups,
-                                   max_per_group=options.max_per_document)
+        with timed("select"):
+            groups = [c.chunk.document_id for c in candidates]
+            if diversify and candidates and (reranked_by is not None or multi or
+                                             graph_info is not None):
+                # Relevance from the reranker or the fused rank (several queries:
+                # no single query vector); similarity from the stored vectors
+                # when the vector DB returned them, else from the words.
+                if options.mode == "vector" and all(c.vector is not None for c in candidates):
+                    similarity_to = cosine_similarity_to([c.vector for c in candidates])
+                else:
+                    similarity_to = jaccard_similarity_to([c.text for c in candidates])
+                order = mmr_order(min_max_scale([c.score for c in candidates]), similarity_to,
+                                  options.top_k, lambda_mult=1.0 - options.diversity, groups=groups,
+                                  max_per_group=options.max_per_document)
                 selected = [candidates[i] for i in order]
-            else:
-                warnings.append("The vector DB did not return stored vectors, so the results "
-                                "are ranked by score only (diversity ignored).")
-                selected = top_by_score(candidates, options.top_k, options.max_per_document)
-        elif diversify and candidates:
-            order = mmr_select_lexical([c.score for c in candidates],
-                                       [c.text for c in candidates], options.top_k,
+            elif diversify and candidates and options.mode == "vector":
+                if all(c.vector is not None for c in candidates):
+                    order = mmr_select(searches[0].vector, [c.vector for c in candidates],
+                                       options.top_k,
                                        lambda_mult=1.0 - options.diversity, groups=groups,
                                        max_per_group=options.max_per_document)
-            selected = [candidates[i] for i in order]
-        else:
-            selected = top_by_score(candidates, options.top_k, options.max_per_document)
+                    selected = [candidates[i] for i in order]
+                else:
+                    warnings.append("The vector DB did not return stored vectors, so the results "
+                                    "are ranked by score only (diversity ignored).")
+                    selected = top_by_score(candidates, options.top_k, options.max_per_document)
+            elif diversify and candidates:
+                order = mmr_select_lexical([c.score for c in candidates],
+                                           [c.text for c in candidates], options.top_k,
+                                           lambda_mult=1.0 - options.diversity, groups=groups,
+                                           max_per_group=options.max_per_document)
+                selected = [candidates[i] for i in order]
+            else:
+                selected = top_by_score(candidates, options.top_k, options.max_per_document)
 
-        documents = {d.document_id: d for d in self.document_model.get_documents(
-            sorted({c.chunk.document_id for c in selected}))}
-        contexts = self._contexts(selected, options.neighbors) if options.neighbors else {}
+        with timed("assemble"):
+            documents = {d.document_id: d for d in self.document_model.get_documents(
+                sorted({c.chunk.document_id for c in selected}))}
+            contexts = self._contexts(selected, options.neighbors) if options.neighbors else {}
 
-        results, summaries = [], {}
-        for rank, candidate in enumerate(selected, start=1):
-            chunk = candidate.chunk
-            document = documents.get(chunk.document_id)
-            file_name = document.file_name if document is not None else ""
-            metadata = candidate.metadata
-            result = {
-                "rank": rank,
-                "score": candidate.score,
-                "chunk_id": chunk.chunk_id,
-                "project_id": chunk.project_id,
-                "document_id": chunk.document_id,
-                "file_name": file_name,
-                "chunk_index": chunk.chunk_index,
-                "text": candidate.text,
-                "metadata": metadata,
-                "citation": format_citation(file_name, metadata),
-            }
-            if candidate.parent is not None:
-                result.update(
-                    parent_id=candidate.parent.parent_id,
-                    parent_index=candidate.parent.parent_index,
-                    matches=[{"chunk_id": match.chunk_id, "chunk_index": match.chunk_index,
-                              "score": score, "text": match.chunk_text,
-                              "metadata": match.chunk_metadata or {}}
-                             for match, score in candidate.matches])
-            if candidate.retrieval_rank is not None:
-                result.update(retrieval_score=candidate.retrieval_score,
-                              retrieval_rank=candidate.retrieval_rank)
-            if graph_info is not None:
-                result["graph"] = {
-                    "score": candidate.graph_score, "rank": candidate.graph_rank,
-                    "base_score": candidate.base_score, "base_rank": candidate.base_rank,
-                    "entities": [graph_entities[e] for e in candidate.graph_entities
-                                 if e in graph_entities]}
-            if multi:
-                result["query_ranks"] = [{"query": index, "rank": rank, "score": score}
-                                         for index, rank, score in candidate.query_ranks]
-            elif options.mode == "hybrid":
-                result.update(vector_score=candidate.vector_score,
-                              vector_rank=candidate.vector_rank,
-                              keyword_score=candidate.keyword_score,
-                              keyword_rank=candidate.keyword_rank)
-            if chunk.chunk_id in contexts:
-                result["context"], result["context_chunks"] = contexts[chunk.chunk_id]
-            results.append(result)
-
-            summary = summaries.get(chunk.document_id)
-            if summary is None and document is not None:
-                summary = summaries[chunk.document_id] = {
-                    "document_id": document.document_id,
-                    "project_id": document.project_id,
-                    "file_name": document.file_name,
-                    "file_extension": document.file_extension,
-                    "mime_type": document.mime_type,
-                    "metadata": document.user_metadata or {},
-                    "document_metadata": document.document_metadata or {},
-                    "source": document.source,
-                    "source_uri": document.source_uri,
-                    "external_id": document.external_id,
-                    "version": document.version,
-                    "created_at": document.created_at,
-                    "hits": 0,
-                    "best_score": candidate.score,
+            results, summaries = [], {}
+            for rank, candidate in enumerate(selected, start=1):
+                chunk = candidate.chunk
+                document = documents.get(chunk.document_id)
+                file_name = document.file_name if document is not None else ""
+                metadata = candidate.metadata
+                result = {
+                    "rank": rank,
+                    "score": candidate.score,
+                    "chunk_id": chunk.chunk_id,
+                    "project_id": chunk.project_id,
+                    "document_id": chunk.document_id,
+                    "file_name": file_name,
+                    "chunk_index": chunk.chunk_index,
+                    "text": candidate.text,
+                    "metadata": metadata,
+                    "citation": format_citation(file_name, metadata),
                 }
-            if summary is not None:
-                summary["hits"] += 1
-                summary["best_score"] = max(summary["best_score"], candidate.score)
+                if candidate.parent is not None:
+                    result.update(
+                        parent_id=candidate.parent.parent_id,
+                        parent_index=candidate.parent.parent_index,
+                        matches=[{"chunk_id": match.chunk_id, "chunk_index": match.chunk_index,
+                                  "score": score, "text": match.chunk_text,
+                                  "metadata": match.chunk_metadata or {}}
+                                 for match, score in candidate.matches])
+                if candidate.retrieval_rank is not None:
+                    result.update(retrieval_score=candidate.retrieval_score,
+                                  retrieval_rank=candidate.retrieval_rank)
+                if graph_info is not None:
+                    result["graph"] = {
+                        "score": candidate.graph_score, "rank": candidate.graph_rank,
+                        "base_score": candidate.base_score, "base_rank": candidate.base_rank,
+                        "entities": [graph_entities[e] for e in candidate.graph_entities
+                                     if e in graph_entities]}
+                if multi:
+                    result["query_ranks"] = [{"query": index, "rank": rank, "score": score}
+                                             for index, rank, score in candidate.query_ranks]
+                elif options.mode == "hybrid":
+                    result.update(vector_score=candidate.vector_score,
+                                  vector_rank=candidate.vector_rank,
+                                  keyword_score=candidate.keyword_score,
+                                  keyword_rank=candidate.keyword_rank)
+                if chunk.chunk_id in contexts:
+                    result["context"], result["context_chunks"] = contexts[chunk.chunk_id]
+                results.append(result)
+
+                summary = summaries.get(chunk.document_id)
+                if summary is None and document is not None:
+                    summary = summaries[chunk.document_id] = {
+                        "document_id": document.document_id,
+                        "project_id": document.project_id,
+                        "file_name": document.file_name,
+                        "file_extension": document.file_extension,
+                        "mime_type": document.mime_type,
+                        "metadata": document.user_metadata or {},
+                        "document_metadata": document.document_metadata or {},
+                        "source": document.source,
+                        "source_uri": document.source_uri,
+                        "external_id": document.external_id,
+                        "version": document.version,
+                        "created_at": document.created_at,
+                        "hits": 0,
+                        "best_score": candidate.score,
+                    }
+                if summary is not None:
+                    summary["hits"] += 1
+                    summary["best_score"] = max(summary["best_score"], candidate.score)
 
         return response(results, list(summaries.values()))
 

@@ -1,7 +1,10 @@
 import logging
 import mimetypes
 import os
+import time
 from typing import Dict, FrozenSet, List, Optional, Type
+
+from utils import metrics, tracing
 
 from .LoaderEnums import ExtractorEnums
 from .LoaderInterface import (LoaderError, LoaderInterface, LoadedDocument,
@@ -80,7 +83,7 @@ class LoaderFactory:
 
     def __init__(self, config=None):
         self.config = config
-        self.logger = logging.getLogger("uvicorn.error")
+        self.logger = logging.getLogger("pagelore.loaders")
 
     def _setting(self, name: str, default=None):
         value = getattr(self.config, name, None) if self.config is not None else None
@@ -165,13 +168,63 @@ class LoaderFactory:
         DOCLING_FALLBACK is on, the native loader reads it instead and
         ``metadata["docling_error"]`` says why."""
         chosen = self.extractor_for(file_name, extractor)
-        if chosen == ExtractorEnums.NATIVE.value:
-            loaded = self.create(file_name, file_path, ExtractorEnums.NATIVE.value) \
-                .load(file_path, file_name)
-        else:
-            loaded = self._load_with_docling(file_path, file_name)
+        extension = self._extension_label(file_name)
+        started = time.perf_counter()
+        with tracing.span("load", {"pagelore.extractor": chosen,
+                                   "pagelore.extension": extension}) as current:
+            try:
+                if chosen == ExtractorEnums.NATIVE.value:
+                    loaded = self.create(file_name, file_path, ExtractorEnums.NATIVE.value) \
+                        .load(file_path, file_name)
+                else:
+                    loaded = self._load_with_docling(file_path, file_name)
+            except Exception as error:
+                loader = self._loader_label(file_name, file_path, chosen)
+                elapsed = time.perf_counter() - started
+                metrics.LOADER_DOCUMENTS.labels(loader=loader, extension=extension,
+                                                outcome="failed").inc()
+                metrics.LOADER_FAILURES.labels(loader=loader, extension=extension,
+                                               error=type(error).__name__).inc()
+                metrics.LOADER_DURATION.labels(loader=loader).observe(elapsed)
+                tracing.mark_error(current, error)
+                self.logger.warning(
+                    f"'{file_name}': the {loader} loader failed after {elapsed * 1000:.0f}ms: "
+                    f"{type(error).__name__}: {error}",
+                    extra={"loader": loader, "extension": extension,
+                           "duration_ms": round(elapsed * 1000, 1),
+                           "error_type": type(error).__name__})
+                raise
+            elapsed = time.perf_counter() - started
+            loader = loaded.loader or chosen
+            metrics.LOADER_DOCUMENTS.labels(loader=loader, extension=extension,
+                                            outcome="extracted").inc()
+            metrics.LOADER_DURATION.labels(loader=loader).observe(elapsed)
+            tracing.set_attributes(current, {"pagelore.loader": loader,
+                                             "pagelore.sections": len(loaded.sections)})
+            self.logger.debug(
+                f"'{file_name}': {len(loaded.sections)} section(s) extracted by the {loader} "
+                f"loader in {elapsed * 1000:.0f}ms",
+                extra={"loader": loader, "extension": extension,
+                       "sections": len(loaded.sections),
+                       "duration_ms": round(elapsed * 1000, 1)})
         loaded.metadata = {**(loaded.metadata or {}), "extractor": chosen}
         return loaded
+
+    @staticmethod
+    def _extension_label(file_name: str) -> str:
+        """The file type as a metrics label: known types only (any other
+        extension would make a series of its own)."""
+        extension = file_extension(file_name)
+        return extension if extension in _BY_EXTENSION or extension in DOCLING_EXTENSIONS \
+            else "other"
+
+    def _loader_label(self, file_name: str, file_path: Optional[str], chosen: str) -> str:
+        if chosen != ExtractorEnums.NATIVE.value:
+            return chosen
+        try:
+            return self.native_loader_class(file_name, file_path).LOADER.value
+        except Exception:
+            return "unsupported"
 
     def _load_with_docling(self, file_path: str, file_name: str) -> LoadedDocument:
         try:
