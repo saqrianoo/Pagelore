@@ -1,7 +1,7 @@
 [project]
 name = "pagelore"
 version = "0.2.0"
-description = "Add your description here"
+description = "Self-hosted retrieval layer for any AI app: graph RAG, hybrid search and reranking over your documents, returning cited passages."
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [

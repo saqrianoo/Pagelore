@@ -26,6 +26,7 @@ you choose.
 <p>
   <a href="#quick-start">Quick start</a> &bull;
   <a href="#features">Features</a> &bull;
+  <a href="#why-not-just-use">Why Pagelore</a> &bull;
   <a href="#how-it-works">How it works</a> &bull;
   <a href="#ingestion">Ingestion</a> &bull;
   <a href="#retrieval">Retrieval</a> &bull;
@@ -33,6 +34,8 @@ you choose.
   <a href="#api-reference">API</a> &bull;
   <a href="https://saqrianoo.github.io/Pagelore/"><b>Documentation</b></a>
 </p>
+
+<img src="assets/demo.gif" alt="Pagelore demo: create a project, upload a PDF, ask a question and get passages back with page citations" width="100%">
 
 </div>
 
@@ -143,6 +146,26 @@ configuration.
 </td>
 </tr>
 </table>
+
+## Why not just use…?
+
+| | Pagelore | LangChain / LlamaIndex (DIY) | LightRAG | Microsoft GraphRAG | R2R |
+|---|---|---|---|---|---|
+| **What you get** | A running retrieval service: REST API, MCP server, jobs, API keys | Libraries; you build and run the service yourself | A graph RAG server with a web UI | An indexing pipeline and query library / CLI | A RAG service with a REST API |
+| **What a query returns** | Ranked passages with citations (file, page, section); your LLM writes the answer | Whatever you build | A generated answer, or the retrieved context | A generated answer | Search results, or a generated answer |
+| **Graph approach** | Entity graph walked with Personalized PageRank (HippoRAG); results are still cited chunks | Graph modules you assemble | Entities and relations, searched at a local and a global level | Entity communities with LLM-written summaries; local and global search | LLM-extracted entities and relations |
+| **LLM needed to build the index** | No: graph entities can come from GLiNER or rules; an LLM is optional | Depends on what you build | Yes | Yes, and indexing is LLM-heavy | For the knowledge graph |
+| **Vector store** | Any of 9 (Qdrant, pgvector, Chroma, Pinecone, Weaviate, Milvus, FAISS, LanceDB, Elasticsearch) | Any | Several storage backends | LanceDB or Azure AI Search, among others | Postgres + pgvector |
+
+In short: pick **Pagelore** when you want a self-hosted retrieval backend
+that any model, agent or chatbot can call, with citations, permissions,
+evaluation on your own data and a graph that does not need an LLM to build. Pick **Microsoft
+GraphRAG** for corpus-wide "summarize everything" questions, where its
+community summaries shine and the indexing cost is worth it. Pick
+**LightRAG** or **R2R** if you want the service to write the answers too.
+Pick **LangChain** or **LlamaIndex** when you need a custom pipeline more
+than a ready service. Comparison as of December 2026;
+[corrections are welcome](https://github.com/saqrianoo/Pagelore/issues).
 
 ## How it works
 
