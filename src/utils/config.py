@@ -246,6 +246,11 @@ class Settings(BaseSettings):
     # arabic, french, ..., or simple (no stemming, any language). A project can
     # set its own.
     TEXT_SEARCH_LANGUAGE: str = "arabic_english"
+    # Compact keyword index: keeps keyword search fast in large projects. A
+    # project's new chunks are merged into it, in the background, by the
+    # processes that run jobs, once this many are waiting; until then they are
+    # searched directly (about 25 ms per 1,000). 0 = don't use it.
+    KEYWORD_INDEX_MERGE_CHUNKS: int = 2000
 
     # OCR of images and scanned PDF pages (uv sync --extra ocr, plus tesseract):
     # tesseract language codes joined by '+', e.g. "eng+ara".

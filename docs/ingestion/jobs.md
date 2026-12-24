@@ -170,7 +170,9 @@ flowchart LR
 
 With `JOB_WORKERS=0`, an API process only queues jobs, and another process
 on the same database must run them. That process needs the same
-`src/assets/` folder, for the uploaded files.
+`src/assets/` folder, for the uploaded files. The processes that run jobs
+also keep the [compact keyword index](../retrieval/hybrid.md#large-projects)
+up to date.
 
 ## Settings
 

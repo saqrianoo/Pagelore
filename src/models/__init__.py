@@ -1,4 +1,5 @@
 from .ChunkModel import ChunkModel
+from .KeywordIndexModel import KeywordIndexModel
 from .CollectionModel import CollectionModel
 from .DocumentModel import DocumentModel
 from .ProjectModel import ProjectModel

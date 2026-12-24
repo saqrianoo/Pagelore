@@ -195,7 +195,9 @@ documents a filter allows, inside the vector DB itself.
 Every chunk gets a Postgres full-text vector (`tsvector`, GIN index), stemmed
 for the project's language. Postgres' own `ts_rank` has no document
 frequency, so Pagelore computes **Okapi BM25** in SQL (k1 1.2, b 0.75): rare
-words weigh more, and repeats in a long chunk weigh less. Matching can be
+words weigh more, and repeats in a long chunk weigh less. Large projects are
+scored from a compact index of the same weights, also in Postgres, to stay
+fast ([Large projects](../retrieval/hybrid.md#large-projects)). Matching can be
 `any` word, or `all` with web search syntax (`"phrases"`, `-word`, `or`).
 → `mode: "keyword"`, [Hybrid search](../retrieval/hybrid.md)
 

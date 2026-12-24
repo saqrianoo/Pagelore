@@ -8,7 +8,7 @@ from utils.logs import configure_logging
 from utils.openapi import openapi_with_file_pickers
 from utils.telemetry import instrument_engine
 from controllers import AuthController, JobWorker
-from models import ApiKeyModel, JobModel, ProjectModel
+from models import ApiKeyModel, JobModel, KeywordIndexModel, ProjectModel
 from contextlib import ExitStack, asynccontextmanager
 from routes import (access_router, auth_router, base_router, data_router, embeddings_router,
                     evaluation_router, graph_router, ingest_router, jobs_router, llm_router,
@@ -67,9 +67,12 @@ def check_authentication(settings, db_client):
 
 def make_job_worker(app: FastAPI, settings=None) -> JobWorker:
     """The background job worker, running jobs with the app's clients."""
+    settings = settings or get_settings()
     return JobWorker(job_model=JobModel.create_instance(db_client=app.state.db_client),
                      make_controller=lambda: build_job_controller(app.state),
-                     settings=settings or get_settings())
+                     settings=settings,
+                     keyword_index=KeywordIndexModel.create_instance(
+                         app.state.db_client, settings.KEYWORD_INDEX_MERGE_CHUNKS))
 
 
 async def stop_job_worker(app: FastAPI) -> None:

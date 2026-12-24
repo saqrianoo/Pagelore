@@ -5,13 +5,10 @@ from sqlalchemy import (Text, and_, bindparam, cast, delete, func, insert, or_, 
 from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
+from .KeywordIndexModel import BM25_B, BM25_K1, KeywordIndexModel
 from .db_schemes import DataChunk, Document, ParentChunk, Project
 from .text_search import normalized, normalized_sql
 from .enums import DocumentStatusEnum
-
-# BM25 parameters: term frequency saturation and length normalization.
-BM25_K1 = 1.2
-BM25_B = 0.75
 
 
 def search_text(context, chunk_text):
@@ -31,6 +28,7 @@ def tsquery_any(lexemes: Sequence[str]) -> str:
 # the chunks' tsvectors, document frequencies from the matching chunks (every
 # chunk holding a query term matches), N from the documents' chunk counts.
 # Chunk length is its number of distinct lexemes, averaged over the matches.
+# For projects without a compact keyword index (KeywordIndexModel).
 KEYWORD_SEARCH_SQL = """
 WITH matched AS (
     SELECT c.chunk_id, c.search_vector AS sv, length(c.search_vector) AS dl
@@ -80,6 +78,7 @@ class ChunkModel(BaseDataModel):
     def __init__(self, db_client: object):
         super().__init__(db_client=db_client)
         self.db_client = db_client
+        self.keyword_index = KeywordIndexModel.create_instance(db_client)
 
     @classmethod
     def create_instance(cls, db_client: object):
@@ -144,6 +143,7 @@ class ChunkModel(BaseDataModel):
                     .where(Project.project_id == project_id).with_for_update(read=True)
                 ).scalar_one_or_none()
                 language = text_search_language or language or "simple"
+                KeywordIndexModel.document_changed(session, document_id)
                 statement = chunk_statement(language)
                 for i in range(0, len(parent_rows), batch_size):
                     parent_ids.extend(session.execute(
@@ -186,7 +186,11 @@ class ChunkModel(BaseDataModel):
 
         ``match`` "any": chunks holding at least one query term. "all": web
         search syntax (``websearch_to_tsquery``): every word, "quoted phrases",
-        ``or``, ``-excluded``."""
+        ``or``, ``-excluded``.
+
+        Large projects are searched in their compact keyword index: the same
+        ranking, but for weights rounded to 8 bits and the average chunk
+        length being the project's, not the matches'."""
         if match not in ("any", "all"):
             raise ValueError(f"Unknown keyword match '{match}'; use any or all.")
         terms = self.query_terms(query, text_search_language)
@@ -204,10 +208,6 @@ class ChunkModel(BaseDataModel):
             params.update(query=query, **norm_params)
 
         conditions, document_conditions = [], ""
-        if document_ids is not None:
-            conditions.append("AND c.document_id = ANY(:document_ids)")
-            document_conditions = "AND d.document_id = ANY(:document_ids)"
-            params["document_ids"] = list(document_ids)
         # Chunks whose pages overlap the range (as RetrievalFilters.page_matches).
         if page_from is not None or page_to is not None:
             conditions.append("AND c.chunk_metadata ? 'page_start'")
@@ -219,6 +219,15 @@ class ChunkModel(BaseDataModel):
             conditions.append("AND (c.chunk_metadata->>'page_start')::int <= :page_to")
             params["page_to"] = page_to
 
+        hits = self.keyword_index.search(project_ids, terms, limit, tsquery, params, match,
+                                         conditions, document_ids)
+        if hits is not None:
+            return hits, terms
+
+        if document_ids is not None:
+            conditions.append("AND c.document_id = ANY(:document_ids)")
+            document_conditions = "AND d.document_id = ANY(:document_ids)"
+            params["document_ids"] = list(document_ids)
         sql = KEYWORD_SEARCH_SQL.format(tsquery=tsquery, conditions="\n      ".join(conditions),
                                         document_conditions=document_conditions)
         with self.db_client() as session:
@@ -230,6 +239,7 @@ class ChunkModel(BaseDataModel):
         of chunks deleted."""
         with self.db_client() as session:
             with session.begin():
+                KeywordIndexModel.document_changed(session, document_id)
                 result = session.execute(
                     delete(DataChunk).where(DataChunk.document_id == document_id)
                 )

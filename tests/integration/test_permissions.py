@@ -2,10 +2,12 @@
 bulk), who sees what in retrieval and the document endpoints, stored
 groups, and keys bound to a user."""
 import json
+import sys
 
 import pytest
 
 from fakes import FakeS3
+from models import KeywordIndexModel
 
 V1 = "/api/v1"
 ADMIN_API_KEY = "pl_test-admin-key-0123456789abcdefghijklmnop"
@@ -141,6 +143,27 @@ def test_retrieval_sees_only_what_the_user_may(api, corpus, mode):
     assert search(api, pid, {"id": "ana@acme.com"}, mode,
                   filters={"external_ids": ["ana.txt", "legal.txt"]}) == ["ana.txt"]
 
+
+def test_the_compact_keyword_index_keeps_permissions(api, corpus, monkeypatch):
+    pid, ids = corpus
+    index = KeywordIndexModel.create_instance(api.env.app.state.db_client, merge_chunks=1)
+    assert index.merge_waiting() == 4
+    # Not the short way for filters of a few chunks: read the merged index.
+    monkeypatch.setattr(sys.modules["models.KeywordIndexModel"], "SCAN_CHUNKS", 0)
+
+    everyone = ["ana.txt", "hidden.txt", "legal.txt", "public.txt"]
+    for mode in ("keyword", "hybrid"):
+        assert search(api, pid, mode=mode) == everyone
+        assert search(api, pid, {"id": "ana@acme.com"}, mode) == ["ana.txt", "public.txt"]
+        assert search(api, pid, {"id": "bob", "groups": ["legal"]}, mode) == \
+            ["legal.txt", "public.txt"]
+        assert search(api, pid, {"id": "stranger"}, mode) == ["public.txt"]
+
+    # Access changes apply at once: they are not part of the index.
+    call(api, "PATCH", f"/projects/{pid}/documents/{ids['public']}",
+         json={"access": {"public": False}})
+    assert search(api, pid, {"id": "stranger"}, "keyword") == []
+    assert api.sql("select bool_and(keyword_merged) from documents") is True
 
 
 def test_evaluation_searches_as_each_configs_user(api, corpus):

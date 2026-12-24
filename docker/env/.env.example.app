@@ -107,6 +107,8 @@ CHUNK_LLM_CONTEXT=false
 # Keyword index language of new projects: arabic_english (Arabic and English
 # words each stemmed in their language), english, arabic, ..., simple.
 TEXT_SEARCH_LANGUAGE="arabic_english"
+# New chunks merged into a project's compact keyword index at a time (0 = off).
+KEYWORD_INDEX_MERGE_CHUNKS=2000
 # OCR (images, scanned PDFs) needs the ocr extra and tesseract in the image;
 # legacy .doc/.xls/.ppt need LibreOffice (see docker/pagelore/Dockerfile).
 OCR_LANGUAGES="eng"

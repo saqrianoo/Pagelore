@@ -6,6 +6,9 @@
   jobs (so a long document never looks dead), notices cancel requests,
   requeues jobs whose worker died (no heartbeat for ``JOB_STALE_SECONDS``)
   and, hourly, deletes old finished jobs and orphaned staging folders.
+- One thread merges new chunks into the compact keyword index of large
+  projects and, hourly, rebuilds its segments with many deleted chunks
+  (``KeywordIndexModel``; one process at a time per project).
 - ``stop`` lets each running job finish its current document, then puts
   the job back in the queue (that run does not count as an attempt). A
   document still running when ``stop`` gives up fails as the app closes its
@@ -31,11 +34,13 @@ from typing import Callable, Dict, Iterator, List, Optional
 
 from .JobController import JobController, JobFailed, JobRun, JobStopped
 from .ProcessController import JobLostError
-from models import JobModel, current_job_hold, current_job_id
+from models import JobModel, KeywordIndexModel, current_job_hold, current_job_id
 from models.enums import JobKindEnum, JobStatusEnum
 from utils import metrics, tracing
 
 MAINTENANCE_SECONDS = 3600
+# Between looks for documents to merge into the keyword index.
+KEYWORD_INDEX_SECONDS = 15
 # Jobs that add or change documents: when one finishes, a project with the
 # graph's auto_build on gets a build of the new chunks queued.
 INGESTION_KINDS = frozenset(kind.value for kind in JobKindEnum if kind != JobKindEnum.GRAPH)
@@ -56,8 +61,10 @@ class _Run:
 class JobWorker:
 
     def __init__(self, job_model: JobModel, make_controller: Callable[[], JobController],
-                       settings, threads: Optional[int] = None):
+                       settings, threads: Optional[int] = None,
+                       keyword_index: Optional[KeywordIndexModel] = None):
         self.job_model = job_model
+        self.keyword_index = keyword_index
         # A controller per job, made from the app's current clients.
         self.make_controller = make_controller
         self.threads = settings.JOB_WORKERS if threads is None else threads
@@ -87,6 +94,11 @@ class JobWorker:
                                   daemon=True)
         thread.start()
         self._threads.append(thread)
+        if self.keyword_index is not None and self.keyword_index.enabled:
+            thread = threading.Thread(target=self._index_keywords,
+                                      name="pagelore-keyword-index", daemon=True)
+            thread.start()
+            self._threads.append(thread)
         self.logger.info(f"Background jobs: {self.threads} worker thread(s) ({self.name})")
 
     def stop(self, timeout: float = 8.0) -> None:
@@ -162,6 +174,20 @@ class JobWorker:
             except Exception as error:
                 self.logger.error(f"Background jobs heartbeat: {error}")
             if self._stopping.wait(interval):
+                return
+
+    def _index_keywords(self) -> None:
+        cleaned: Optional[float] = None
+        while True:
+            try:
+                self.keyword_index.merge_waiting(self._stopping.is_set)
+                now = time.monotonic()
+                if cleaned is None or now - cleaned >= MAINTENANCE_SECONDS:
+                    cleaned = now
+                    self.keyword_index.clean(self._stopping.is_set)
+            except Exception as error:
+                self.logger.error(f"Keyword index: {error}")
+            if self._stopping.wait(KEYWORD_INDEX_SECONDS):
                 return
 
     def beat(self) -> None:

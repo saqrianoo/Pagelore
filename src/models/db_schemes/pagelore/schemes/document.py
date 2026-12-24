@@ -1,6 +1,6 @@
 from .pagelore_base import SQLAlchemyBase
-from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Index, Integer, String, Text,
-                        UniqueConstraint, func, text)
+from sqlalchemy import (BigInteger, Boolean, Column, DateTime, ForeignKey, Index, Integer, String,
+                        Text, UniqueConstraint, func, text)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import relationship
 
@@ -83,6 +83,10 @@ class Document(SQLAlchemyBase):
     # Who may see it: ``user:<id>`` and ``group:<name>`` entries (models.access).
     # NULL = public (every caller); an empty list = only unrestricted callers.
     acl = Column(ARRAY(Text), nullable=True)
+    # Whether its chunks are in the compact keyword index (KeywordPosting);
+    # until then keyword search reads the chunks themselves. Set to false by
+    # everything that adds or deletes chunks.
+    keyword_merged = Column(Boolean, nullable=False, server_default=text("false"))
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
@@ -98,6 +102,9 @@ class Document(SQLAlchemyBase):
         Index("ix_documents_user_metadata", user_metadata, postgresql_using="gin"),
         # ``acl && :principals`` (what a restricted caller may see).
         Index("ix_documents_acl", acl, postgresql_using="gin"),
+        # Documents waiting to be merged into the compact keyword index.
+        Index("ix_documents_keyword_pending", project_id,
+              postgresql_where=text("NOT keyword_merged AND status = 'indexed'")),
     )
 
     def to_dict(self, with_sections: bool = False) -> dict:

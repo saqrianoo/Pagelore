@@ -132,6 +132,7 @@ erDiagram
 | `documents` | File name, type, size and SHA-256 hash, status (`pending`, `processing`, `indexed`, `failed`), error, extracted sections, your metadata, extraction details, source (`upload`, `text`, `url`, `s3`) and source info (ETag, Last-Modified), external id, version, the chunking it was processed with, and the collection it went into |
 | `chunks` | Text, location metadata, LLM-written context, the full-text `tsvector` (GIN index), and the parent |
 | `parent_chunks` | The text and combined location of each parent |
+| `keyword_postings`, `keyword_segments` | The compact keyword index of large projects: each word's chunks and weights, packed, in segments of 131,072 chunk ids ([Large projects](../retrieval/hybrid.md#large-projects)) |
 | `collections` | Each vector collection's backend, name, embedding provider, model, dimension and distance |
 
 Each vector's payload holds `chunk_id`, `document_id`, `file_name` and

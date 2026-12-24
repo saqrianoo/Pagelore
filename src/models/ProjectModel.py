@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import REGCONFIG
 
 from .BaseDataModel import BaseDataModel
 from .ChunkModel import search_text
+from .KeywordIndexModel import KeywordIndexModel
 from .db_schemes import DataChunk, Project
 from .text_search import normalized
 
@@ -116,6 +117,7 @@ class ProjectModel(BaseDataModel):
 
     @staticmethod
     def _rebuild_search_vectors(session, project_id: int, language: str) -> None:
+        KeywordIndexModel.drop(session, project_id)
         session.execute(
             update(DataChunk).where(DataChunk.project_id == project_id).values(
                 search_vector=func.to_tsvector(
