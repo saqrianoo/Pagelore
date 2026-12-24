@@ -2,6 +2,7 @@
 (no server). Skipped for a backend whose package is not installed."""
 import importlib
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,3 +94,24 @@ def test_search_with_vectors_and_filters(store):
 
 def test_search_missing_collection(store):
     assert store.search_by_vector("no_such_collection", [1.0, 0, 0, 0], with_vectors=True) is None
+
+
+def test_qdrant_hnsw_ef(tmp_path):
+    from stores.vectordb.providers.QdrantDBProvider import QdrantDBProvider
+
+    class Client:
+        def collection_exists(self, collection_name):
+            return True
+
+        def query_points(self, **kwargs):
+            self.kwargs = kwargs
+            return SimpleNamespace(points=[])
+
+    for hnsw_ef in (None, 256):
+        store = QdrantDBProvider("cosine", url="http://qdrant.test", hnsw_ef=hnsw_ef)
+        store.client = Client()
+        assert store.search_by_vector("c", [1.0], limit=3) == []
+        params = store.client.kwargs["search_params"]
+        assert (params and params.hnsw_ef) == hnsw_ef
+    with pytest.raises(ValueError, match="QDRANT_HNSW_EF"):
+        QdrantDBProvider("cosine", url="http://qdrant.test", hnsw_ef=0)

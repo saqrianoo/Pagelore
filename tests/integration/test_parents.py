@@ -103,7 +103,8 @@ def test_the_reranker_scores_parents(api, fruit, make_reranker):
     api.env.app.state.reranker_client = reranker
     response = api.retrieve(pid, query="kiwis", mode="keyword", top_k=1, rerank=True)
     (top,) = response["results"]
-    assert reranker.calls[0][1][0] == top["text"] and top["parent_id"] is not None
+    # Under the document's title.
+    assert reranker.calls[0][1][0].endswith("\n\n" + top["text"]) and top["parent_id"] is not None
     assert top["matches"][0]["score"] == top["retrieval_score"]
 
 

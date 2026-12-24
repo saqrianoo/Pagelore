@@ -177,7 +177,7 @@ Each config:
 | Field | Type | |
 |---|---|---|
 | `name` | string, 1 to 100 characters | Unique |
-| `options` | object | Any [retrieve option](retrieval.md#request-body) except `query`, `vector` and `top_k`: `mode`, `alpha`, `fusion`, `rrf_k`, `keyword_match`, `rerank`, `rerank_candidates`, `filters`, `neighbors`, `diversity`, `return_parents`, `candidates`, `query_transform` (without `history`), `graph`, ... Validated like a retrieve request. `user` (`{id, groups}`) searches as that user; each config can name a different one |
+| `options` | object | Any [retrieve option](retrieval.md#request-body) except `query`, `vector` and `top_k`: `mode`, `alpha`, `fusion`, `rrf_k`, `keyword_match`, `rerank`, `rerank_candidates`, `rerank_neighbors`, `filters`, `neighbors`, `diversity`, `return_parents`, `candidates`, `query_transform` (without `history`), `graph`, ... Validated like a retrieve request. `user` (`{id, groups}`) searches as that user; each config can name a different one |
 
 **Response:** 200. Fields that don't apply are left out.
 

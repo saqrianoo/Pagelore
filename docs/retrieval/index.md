@@ -51,7 +51,7 @@ off unless asked for (except `dedupe` and `return_parents`, which are on).
 | `candidates` | derived | How many records to fetch from each list before filtering (at most 500) |
 | `alpha`, `fusion`, `rrf_k` | `0.5`, `rrf`, `60` | Hybrid fusion; see [Hybrid search](hybrid.md) |
 | `keyword_match` | `any` | `any` or `all` (web search syntax); see [Hybrid search](hybrid.md) |
-| `rerank`, `rerank_candidates`, `rerank_threshold` | | See [Reranking](reranking.md) |
+| `rerank`, `rerank_candidates`, `rerank_threshold`, `rerank_neighbors` | | See [Reranking](reranking.md) |
 | `query_transform` | none | Have the LLM write better queries (rewrite, multi-query, HyDE, ...), search them all and fuse the results; see [Query transformations](query-transformations.md) |
 | `graph` | none | Add the chunks a walk over the project's knowledge graph reaches from the query's entities and the best results; see [Knowledge graph](graph.md) |
 

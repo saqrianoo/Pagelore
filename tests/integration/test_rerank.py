@@ -61,6 +61,33 @@ def test_rerank_candidates_limits_the_pool(api, fruit, make_reranker):
     assert all(r["retrieval_rank"] <= 3 for r in response["results"])
 
 
+def test_the_reranker_reads_the_title(api, fruit, make_reranker):
+    reranker = make_reranker()
+    api.env.app.state.reranker_client = reranker
+    api.retrieve(fruit, query="engine", mode="keyword", rerank=True)
+    assert reranker.calls[0][1] == ["engine\n\n" + DOCS["engine.txt"]]
+
+
+def test_rerank_neighbors(api, make_reranker):
+    pid = api.create_project("long", chunking={"strategy": "recursive", "chunk_size": 60,
+                                               "chunk_overlap": 0})["project_id"]
+    text = "\n\n".join(f"Part {word} of the long report has its own text." for word in
+                       ("one", "two", "three", "four", "five"))
+    api.upload_one(pid, raw=("report.txt", text.encode()))
+    reranker = make_reranker()
+    api.env.app.state.reranker_client = reranker
+    options = dict(query="three", mode="keyword", rerank=True)
+    plain = api.retrieve(pid, **options)
+    wide = api.retrieve(pid, **options, rerank_neighbors=1)
+    parts = text.split("\n\n")
+    assert reranker.calls[0][1] == ["report\n\n" + parts[2]]
+    assert reranker.calls[1][1] == ["report\n\n" + "\n\n".join(parts[1:4])]
+    # Only the reranker reads the neighbours.
+    assert [r["text"] for r in wide["results"]] == [r["text"] for r in plain["results"]]
+    assert "context" not in wide["results"][0]
+    api.retrieve(pid, query="three", rerank=False, rerank_neighbors=1, expect=422)
+
+
 def test_rerank_threshold(api, fruit, make_reranker):
     api.env.app.state.reranker_client = make_reranker(favour("banana"))
     response = api.retrieve(fruit, query="banana", top_k=5, rerank=True, rerank_threshold=0.5)

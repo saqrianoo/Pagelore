@@ -699,7 +699,7 @@ The response also has:
 | `dedupe` | Drop results whose text repeats a better one (default on) |
 | `return_parents` | Return the parent chunk of each match, for documents chunked with `parent_chunk_size` (default on) |
 | `candidates` | How many records to fetch from each list (vector DB, keyword index) before filtering (default: derived from the other options, at most 500) |
-| `rerank`, `rerank_candidates`, `rerank_threshold` | Rescore the best candidates with the reranker; see [Reranking](#reranking) |
+| `rerank`, `rerank_candidates`, `rerank_threshold`, `rerank_neighbors` | Rescore the best candidates with the reranker; see [Reranking](#reranking) |
 | `query_transform` | Have the LLM write better queries first (`rewrite`, `multi_query`, `hyde`, `decompose`, `step_back`, `expand`); see [Query transformations](#query-transformations) |
 | `graph` | Fuse in a knowledge graph ranking (`{}` for the defaults); see [Knowledge graph](#knowledge-graph) |
 | `user` | Search only what this user may see: `{"id": ..., "groups": [...]}`; see [Document permissions](#document-permissions) |
@@ -860,11 +860,20 @@ Retrieve options:
 - **`rerank_threshold`**: drop results that the reranker scores below this
   value. The scale is the model's: 0-1 for the hosted APIs, raw logits for
   some local cross-encoders.
+- **`rerank_neighbors`**: the reranker reads each candidate with this many
+  chunks before and after it (0-10, default 0). This is more accurate on long
+  documents, and slower. The results keep their own text.
+
+The default model is small. On a GPU, `Alibaba-NLP/gte-reranker-modernbert-base`
+(English) finds clearly more: see [Choosing a
+model](docs/retrieval/reranking.md#choosing-a-model) for the setup, quality and
+time.
 
 Reranked results carry the reranker's `score`, plus the `retrieval_score`
 and `retrieval_rank` they had before reranking. The response names the
-`reranker`, and `stats` reports `reranked` and `rerank_ms`. `diversity`
-still works: MMR then uses the reranker's scores for relevance. A request
+`reranker`, and `stats` reports `reranked` and `rerank_ms`. The reranker
+reads each text under its document's title (the file name without its
+extension). `diversity` still works: MMR then uses the reranker's scores for relevance. A request
 with only a `vector` has no text to rerank against, so it is not reranked.
 That is an error if `rerank` was `true`, and a warning if reranking came
 from `RERANK_BY_DEFAULT`.
@@ -1123,7 +1132,7 @@ them. These are the main groups:
 |---|---|
 | Authentication | `AUTH_ENABLED`, `ADMIN_API_KEY` |
 | MCP server | `MCP_ENABLED`, `MCP_ALLOWED_HOSTS` |
-| Vector DB | `VECTOR_DB_BACKEND`, `VECTOR_DB_URL`, `VECTOR_DB_API_KEY`, `VECTOR_DB_PATH`, `VECTOR_DB_DISTANCE_METHOD` |
+| Vector DB | `VECTOR_DB_BACKEND`, `VECTOR_DB_URL`, `VECTOR_DB_API_KEY`, `VECTOR_DB_PATH`, `VECTOR_DB_DISTANCE_METHOD`, `QDRANT_HNSW_EF` |
 | Embeddings | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_URL`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_QUERY_PREFIX` / `EMBEDDING_DOCUMENT_PREFIX` |
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
 | LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_URL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_STRUCTURED_OUTPUT`, `LLM_CONCURRENCY`, `LLM_CONTEXT_MAX_DOCUMENT_CHARS` |

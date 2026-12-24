@@ -52,6 +52,7 @@ on the first rerank (502).
 | `rerank` | `RERANK_BY_DEFAULT` (off) | `true` reranks this request, `false` skips it |
 | `rerank_candidates` | `4 x top_k`, at least 20, at most 100 | How many of the best candidates (after filters and de-duplication) the reranker scores, from `top_k` to 200. Candidates outside the pool are dropped |
 | `rerank_threshold` | none | Drop results the reranker scores below this. The scale is the model's: 0-1 for the hosted APIs, raw logits for some local cross-encoders |
+| `rerank_neighbors` | `0` | The reranker reads each candidate with this many chunks before and after it (0 to 10). More accurate on long documents, and slower. The results keep their own text |
 
 - Asking for `rerank` with no reranker configured returns **409**, and a
   reranker that fails returns **502**.
@@ -61,10 +62,57 @@ on the first rerank (502).
   `rerank_ms`.
 - `diversity` still works: MMR then uses the reranker's scores for
   relevance.
+- The reranker reads each text under its document's title (the file name
+  without its extension), which a chunk often doesn't repeat.
 - With parents, the reranker scores the parent text.
 - A request with only a `vector` has no text to rerank against. That is an
   error if `rerank` was `true`, and a warning if reranking came from
   `RERANK_BY_DEFAULT`.
+
+## Choosing a model
+
+The default MiniLM model is small and runs on a CPU. On a GPU, a larger
+model finds clearly more. For English documents we recommend
+[`Alibaba-NLP/gte-reranker-modernbert-base`](https://huggingface.co/Alibaba-NLP/gte-reranker-modernbert-base)
+(150 million parameters, Apache 2.0):
+
+```ini
+RERANKER_PROVIDER="SENTENCE_TRANSFORMERS"
+RERANKER_MODEL="Alibaba-NLP/gte-reranker-modernbert-base"
+```
+
+```json
+{"query": "...", "mode": "hybrid", "alpha": 0.4, "candidates": 100,
+ "rerank": true, "rerank_candidates": 100, "rerank_neighbors": 1}
+```
+
+Recall@10, in percent (how many of the right documents are in the first 10):
+
+| Search | EnterpriseRAG-Bench | HotpotQA | Reranking time |
+|---|---|---|---|
+| Keyword | 66.8 | 74.7 | |
+| Hybrid | 63.2 | 86.7 | |
+| Hybrid + MiniLM, 50 candidates | 66.9 | 87.7 | 0.1 s |
+| Hybrid + gte, 50 candidates | 72.2 | 92.0 | 0.7 s |
+| Hybrid + gte, 100 candidates, `alpha` 0.4 | 76.5 | **92.3** | 1.4 s |
+| The same with `rerank_neighbors: 1` | **77.6** | | 3.4 s |
+
+- EnterpriseRAG-Bench has 512,000 company documents. The numbers are for 282
+  questions that were not used to choose the setup. The gain of the last row
+  over keyword search is 10.8 points (95% range: 7.0 to 14.9). HotpotQA: 1,000
+  questions on 66,581 paragraphs of one chunk each, so without neighbors.
+- The time is per query, on one NVIDIA T4 in half precision, with queries
+  scored together in large batches. Pagelore loads models in their default
+  precision, so expect it to be slower. On a CPU, stay with MiniLM or rerank
+  fewer candidates.
+- The rankings were computed from saved search results with Pagelore's fusion,
+  not through the API.
+- gte reads **English only**. For Arabic and other languages use
+  `BAAI/bge-reranker-v2-m3` (568 million parameters). On the English
+  development questions it found 78 to 79, where gte found 80 to 83. We have
+  not measured it on Arabic.
+- Without a reranker, keep `alpha` at 0.5: on HotpotQA, 0.4 found 85.4 instead
+  of 86.7.
 
 ## Rerank any texts
 

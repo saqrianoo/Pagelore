@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import time
 from collections import defaultdict
@@ -176,6 +177,8 @@ class RetrievalOptions:
     rerank_candidates: Optional[int] = None
     # Drop reranked results scoring below this (on the reranker's scale).
     rerank_threshold: Optional[float] = None
+    # The reranker reads each candidate with this many chunks around it.
+    rerank_neighbors: int = 0
     # Search LLM-written queries too (rewrite, multi_query, hyde, ...) and
     # fuse their result lists.
     query_transform: Optional[QueryTransformOptions] = None
@@ -253,6 +256,13 @@ def format_citation(file_name: str, metadata: Optional[dict]) -> str:
 
 def dedupe_key(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def rerank_text(file_name: Optional[str], text: str) -> str:
+    """What the reranker reads: the text under its document's title (the
+    file name without its extension), which a chunk alone often lacks."""
+    title = os.path.splitext(file_name or "")[0].strip()
+    return f"{title}\n\n{text}" if title else text
 
 
 def _is_verbatim(chunk: DataChunk) -> bool:
@@ -1178,14 +1188,21 @@ class RetrievalController(BaseController):
             "error": transform.error,
         }
 
-    @staticmethod
-    def _rerank(reranker: RerankerInterface, query: str, candidates: List[Candidate],
+    def _rerank(self, reranker: RerankerInterface, query: str, candidates: List[Candidate],
                 options: RetrievalOptions, stats: dict) -> List[Candidate]:
         """The best ``rerank_count`` candidates, scored and ordered by the
-        reranker (the rest are dropped), above ``rerank_threshold``."""
+        reranker (the rest are dropped), above ``rerank_threshold``. The
+        reranker reads each text (with ``rerank_neighbors`` chunks on each
+        side) under its document's title."""
         pool = candidates[:options.rerank_count]
+        names = {d.document_id: d.file_name for d in self.document_model.get_documents(
+            sorted({c.chunk.document_id for c in pool}))}
+        contexts = self._contexts(pool, options.rerank_neighbors) \
+            if options.rerank_neighbors else {}
         started = time.perf_counter()
-        scores = reranker.score(query, [c.text for c in pool])
+        scores = reranker.score(query, [
+            rerank_text(names.get(c.chunk.document_id),
+                        contexts.get(c.chunk.chunk_id, (c.text,))[0]) for c in pool])
         stats["reranked"] = len(pool)
         stats["rerank_ms"] = round((time.perf_counter() - started) * 1000, 1)
         for rank, (candidate, score) in enumerate(zip(pool, scores), start=1):

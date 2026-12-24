@@ -8,7 +8,7 @@ from controllers.RetrievalController import (Candidate, RetrievalController, Ret
                                              RetrievalOptions, dedupe_key, format_citation,
                                              format_time, fuse_relative, fuse_rrf, has_gap,
                                              merge_chunks, min_max_scale, mmr_select,
-                                             mmr_select_lexical, top_by_score)
+                                             mmr_select_lexical, rerank_text, top_by_score)
 from controllers.RerankController import RerankerNotConfiguredError
 from models.ChunkModel import tsquery_any
 from routes.schemas.retrieval import MultiRetrieveRequest, RetrieveRequest
@@ -200,6 +200,11 @@ def test_candidate_count():
     assert count(RetrievalOptions(top_k=5), post_filtered=False, reranked=True) == 30
     assert count(RetrievalOptions(top_k=5, rerank_candidates=200), post_filtered=False,
                  reranked=True) == 210
+
+
+def test_rerank_text():
+    assert rerank_text("Refund policy.v2.pdf", "30 days.") == "Refund policy.v2\n\n30 days."
+    assert rerank_text("", "30 days.") == rerank_text(None, "30 days.") == "30 days."
 
 
 # ------------------------- reranking -------------------------

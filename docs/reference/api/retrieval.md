@@ -75,9 +75,10 @@ JSON. All fields are optional except as noted under [Rules](#rules).
 
 | Field | Type | Allowed values | Default | |
 |---|---|---|---|---|
-| `rerank` | boolean | | `RERANK_BY_DEFAULT` (`false`) | Rescore the best candidates with the configured reranker (a cross-encoder) and order the results by its score. Needs a text query and a reranker (`RERANKER_PROVIDER`) |
+| `rerank` | boolean | | `RERANK_BY_DEFAULT` (`false`) | Rescore the best candidates with the configured reranker (a cross-encoder) and order the results by its score. It reads each text under its document's title. Needs a text query and a reranker (`RERANKER_PROVIDER`) |
 | `rerank_candidates` | integer | 1 to 200, at least `top_k` | `4 x top_k`, at least 20, at most 100 | How many of the best candidates the reranker scores. The rest are dropped |
 | `rerank_threshold` | number | | none | Drop reranked results scoring below it, on the reranker's scale (0 to 1 for most rerank APIs) |
+| `rerank_neighbors` | integer | 0 to 10 | `0` | The reranker reads each candidate with this many chunks before and after it. The results keep their own text |
 
 ### `query_transform`
 
@@ -151,7 +152,8 @@ The request is refused (422) when:
   refuses a `vector`.
 - `candidates` or `rerank_candidates` is less than `top_k`.
 - `rerank: true` is sent with a vector and no query.
-- `rerank: false` is sent with `rerank_candidates` or `rerank_threshold`.
+- `rerank: false` is sent with `rerank_candidates`, `rerank_threshold` or
+  `rerank_neighbors`.
 - `query_transform` is sent without a `query`, `hyde` is used in keyword
   mode, or `expand` in vector mode.
 - `filters` has `page_from` greater than `page_to`, or `created_after` not
