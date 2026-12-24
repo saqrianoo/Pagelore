@@ -63,6 +63,7 @@ workingDir: /app/src/models/db_schemes/pagelore
 | `e5a2c94f1b37` | The LLM-written chunk context |
 | `f7c2b9d41a86` | API keys ([Authentication](authentication.md)) |
 | `a3d9e6c27f14` | Background jobs: the `jobs` table, and the job that processed each document ([Background jobs](../ingestion/jobs.md)) |
+| `b4d7f2a9c630` | The compact keyword index of large projects ([Large projects](../retrieval/hybrid.md#large-projects)). Filled in the background after the upgrade |
 
 ## Writing a migration
 
@@ -77,3 +78,7 @@ Read the generated file before committing it: autogenerate misses some
 changes (server defaults, some index types, data migrations). Then run
 `alembic upgrade head`, and the integration tests, which migrate a test
 database from scratch.
+
+A migration that changes the chunks' `search_vector` must also empty
+`keyword_postings` and `keyword_segments`, and set `documents.keyword_merged`
+to false: the compact keyword index is made from those vectors.

@@ -776,7 +776,9 @@ curl -X POST localhost:8000/api/v1/projects/1/retrieve -H 'Content-Type: applica
   less. Postgres' own `ts_rank` has no document frequency, so Pagelore
   computes BM25 in SQL from the matching chunks' vectors. Words are stemmed
   and stop words dropped according to the project's language.
-  `stats.keyword_terms` shows what was searched.
+  `stats.keyword_terms` shows what was searched. Large projects are scored
+  from a compact index, also in Postgres and kept up to date in the
+  background: about 0.1 s with 2.1 million chunks.
 - **`keyword_match`** chooses how words match:
   - `any` (the default) matches chunks with any query word, best first.
   - `all` uses web search syntax: every word must appear,
@@ -1142,7 +1144,7 @@ them. These are the main groups:
 | Web pages | `URL_MAX_PAGES`, `URL_CRAWL_DELAY_MS`, `URL_FETCH_TIMEOUT_SECONDS`, `URL_ALLOW_PRIVATE_NETWORKS`, `URL_USER_AGENT` |
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |
 | Background jobs | `JOB_WORKERS`, `JOB_POLL_SECONDS`, `JOB_STALE_SECONDS`, `JOB_MAX_ATTEMPTS`, `JOB_RETENTION_DAYS` |
-| Retrieval | `TEXT_SEARCH_LANGUAGE` |
+| Retrieval | `TEXT_SEARCH_LANGUAGE`, `KEYWORD_INDEX_MERGE_CHUNKS` |
 | Optional file types | `OCR_LANGUAGES`, `TRANSCRIPTION_PROVIDER`, `TRANSCRIPTION_MODEL` |
 | Observability | `LOG_LEVEL`, `LOG_FORMAT`, `LOG_SLOW_REQUEST_SECONDS`, `LOG_QUERY_TEXT`, `METRICS_ENABLED`, `METRICS_TOKEN`, `TRACING_ENABLED`, `TRACING_OTLP_ENDPOINT`, `TRACING_SAMPLE_RATIO` |
 | Docling | `DOCUMENT_EXTRACTOR`, `DOCLING_EXTENSIONS`, `DOCLING_FALLBACK`, `DOCLING_OCR`, `DOCLING_TABLE_STRUCTURE`, `DOCLING_TIMEOUT`, `DOCLING_DEVICE`, `DOCLING_ARTIFACTS_PATH` |

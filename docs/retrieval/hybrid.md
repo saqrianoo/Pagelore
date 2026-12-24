@@ -31,6 +31,35 @@ BM25 in SQL from the matching chunks' vectors. Words are stemmed and stop
 words dropped according to the project's language.
 `stats.keyword_terms` shows what was searched.
 
+### Large projects
+
+Computing BM25 from every matching chunk gets slow as a project grows: with
+2 million chunks, a question took over a minute. So Pagelore also keeps a
+**compact keyword index** in Postgres: for each word, the chunks that hold it
+and its weight in each, 4 bytes per chunk. With it, the same questions take
+about 0.1 s (measured on a laptop with 2.1 million chunks), and find
+practically the same chunks.
+
+There is nothing to set up:
+
+- New documents are found at once. They are searched directly until a
+  background job merges them into the compact index, which it does once
+  `KEYWORD_INDEX_MERGE_CHUNKS` (default 2,000) chunks of a project are
+  waiting. Smaller projects never need it.
+- Filters, permissions, deleted documents and new versions apply at once.
+  They are checked on every search, not stored in the index.
+- The merge runs in the processes that run [background
+  jobs](../ingestion/jobs.md): with `JOB_WORKERS=0` everywhere, nothing is
+  merged.
+- After upgrading, existing projects are merged in the background, about
+  3,500 chunks per second. A project is searched the old way while more than
+  50,000 of its chunks are waiting.
+- The index took about 1 KB per chunk.
+- In a very large project, a page filter that few chunks meet, without a
+  document filter, can still take several seconds.
+
+`KEYWORD_INDEX_MERGE_CHUNKS=0` turns it off.
+
 ### Matching
 
 | `keyword_match` | |

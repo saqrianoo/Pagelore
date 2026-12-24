@@ -211,6 +211,7 @@ See [Background jobs](../ingestion/jobs.md).
 | Setting | Default | |
 |---|---|---|
 | `TEXT_SEARCH_LANGUAGE` | `arabic_english` | Keyword index language of new projects: `arabic_english` stems Arabic and English words each in their language ([Arabic](../retrieval/hybrid.md#arabic)). `simple` for no stemming |
+| `KEYWORD_INDEX_MERGE_CHUNKS` | `2000` | New chunks of a project are merged into its compact keyword index, in the background, once this many are waiting ([Large projects](../retrieval/hybrid.md#large-projects)). `0` turns the index off |
 
 ## File types
 
