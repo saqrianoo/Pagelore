@@ -218,6 +218,10 @@ class RetrieveRequest(BaseModel):
     rerank_threshold: Optional[float] = Field(
         None, description="Drop reranked results scoring below this, on the reranker's "
                           "scale (0-1 for most rerank APIs).")
+    rerank_neighbors: int = Field(
+        0, ge=0, le=10, description="The reranker reads each candidate with this many chunks "
+                                    "before and after it (more accurate, slower). The results' "
+                                    "text stays the same.")
     filters: Optional[RetrievalFiltersModel] = None
     user: Optional[RequestIdentity] = Field(
         None, description="Search as this user (and / or groups): only documents they may see "
@@ -265,8 +269,10 @@ class RetrieveRequest(BaseModel):
         if self.rerank and self.query is None:
             raise ValueError("Reranking needs a text query, not only a vector.")
         if self.rerank is False and (self.rerank_candidates is not None or
-                                     self.rerank_threshold is not None):
-            raise ValueError("rerank_candidates and rerank_threshold need reranking.")
+                                     self.rerank_threshold is not None or
+                                     self.rerank_neighbors):
+            raise ValueError("rerank_candidates, rerank_threshold and rerank_neighbors need "
+                             "reranking.")
         if self.query_transform is not None:
             kinds = self.query_transform.kinds
             if self.query is None:
@@ -297,6 +303,7 @@ class RetrieveRequest(BaseModel):
             rerank=self.rerank,
             rerank_candidates=self.rerank_candidates,
             rerank_threshold=self.rerank_threshold,
+            rerank_neighbors=self.rerank_neighbors,
             filters=self.filters.to_filters() if self.filters else RetrievalFilters(),
             query_transform=self.query_transform.to_options()
             if self.query_transform is not None else None,

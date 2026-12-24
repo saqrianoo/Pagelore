@@ -133,6 +133,10 @@ The `hybrid` mode runs both searches and fuses the two lists.
 reports its `vector_score` / `vector_rank` and `keyword_score` /
 `keyword_rank`; a field is absent when the chunk was not in that list.
 
+The best `alpha` depends on the documents and on what follows: with a strong
+reranker, a little more keyword weight (`0.4`) worked best in
+[our measurements](reranking.md#choosing-a-model).
+
 ## Notes
 
 - Filters, `dedupe`, `neighbors`, `max_per_document`, parents and

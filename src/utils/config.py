@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     # Server / cloud connection (leave empty to use embedded mode where supported)
     VECTOR_DB_URL: Optional[str] = None
     VECTOR_DB_API_KEY: Optional[str] = None
+    # Qdrant server: candidates its index visits per search (hnsw_ef).
+    # Higher finds more of the true nearest chunks, slower. Empty = Qdrant's.
+    QDRANT_HNSW_EF: Optional[int] = None
     # Pinecone serverless index location
     PINECONE_CLOUD: str = "aws"
     PINECONE_REGION: str = "us-east-1"

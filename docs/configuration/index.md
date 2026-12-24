@@ -49,6 +49,7 @@ See [Vector databases](vector-databases.md).
 | `VECTOR_DB_DISTANCE_METHOD` | `cosine` | `cosine` or `dot` |
 | `VECTOR_DB_URL` | empty | Server or cloud URL. Empty: embedded mode |
 | `VECTOR_DB_API_KEY` | empty | For cloud services |
+| `QDRANT_HNSW_EF` | empty | Qdrant server: candidates its index visits per search. Empty: Qdrant's default. See [Vector databases](vector-databases.md) |
 | `PINECONE_CLOUD` | `aws` | Pinecone serverless index location |
 | `PINECONE_REGION` | `us-east-1` | |
 

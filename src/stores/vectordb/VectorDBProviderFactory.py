@@ -35,6 +35,9 @@ class VectorDBProviderFactory:
         c = self.config
         url, api_key = c.VECTOR_DB_URL or None, c.VECTOR_DB_API_KEY or None
 
+        if provider == VectorDBEnums.QDRANT and url:
+            return {"url": url, "api_key": api_key, "hnsw_ef": c.QDRANT_HNSW_EF}
+
         if provider in (VectorDBEnums.QDRANT, VectorDBEnums.CHROMA):
             if url:
                 return {"url": url, "api_key": api_key}

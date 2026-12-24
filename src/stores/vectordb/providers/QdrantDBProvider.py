@@ -16,16 +16,20 @@ class QdrantDBProvider(VectorDBInterface):
     RECORD_ID_KEY = "_record_id"
 
     def __init__(self, distance_method: str, db_path: Optional[str] = None,
-                       url: Optional[str] = None, api_key: Optional[str] = None):
+                       url: Optional[str] = None, api_key: Optional[str] = None,
+                       hnsw_ef: Optional[int] = None):
         super().__init__(distance_method)
 
         if not db_path and not url:
             raise ValueError("Qdrant needs either db_path or url.")
+        if hnsw_ef is not None and hnsw_ef <= 0:
+            raise ValueError("QDRANT_HNSW_EF must be a positive integer.")
 
         self.client = None
         self.db_path = db_path
         self.url = url
         self.api_key = api_key
+        self.search_params = models.SearchParams(hnsw_ef=hnsw_ef) if hnsw_ef else None
 
         self.qdrant_distance = {
             DistanceMethodEnums.COSINE: models.Distance.COSINE,
@@ -191,6 +195,7 @@ class QdrantDBProvider(VectorDBInterface):
             collection_name=collection_name,
             query=vector,
             query_filter=query_filter,
+            search_params=self.search_params,
             limit=limit,
             with_payload=True,
             with_vectors=with_vectors,
