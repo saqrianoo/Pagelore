@@ -61,8 +61,12 @@ it themselves. For the others, set the prefixes:
 | Model | `EMBEDDING_QUERY_PREFIX` | `EMBEDDING_DOCUMENT_PREFIX` |
 |---|---|---|
 | `nomic-embed-text` | `"search_query: "` | `"search_document: "` |
-| E5 models | `"query: "` | `"passage: "` |
+| E5 models, such as `intfloat/multilingual-e5-small` | `"query: "` | `"passage: "` |
 | `bge-*-en-v1.5` | `"Represent this sentence for searching relevant passages: "` | `""` |
+
+`google/embeddinggemma-2` and other models that come with their own prompts
+need no prefixes with `SENTENCE_TRANSFORMERS`: setting them would add them
+twice.
 
 ## Other settings
 
@@ -91,13 +95,24 @@ See [Reindexing](../ingestion/reindexing.md).
 
 - **Getting started, CPU only:** `FASTEMBED` with `BAAI/bge-small-en-v1.5`
   is small and fast, and needs no PyTorch.
-- **Better local quality:** `SENTENCE_TRANSFORMERS` with a larger model
-  such as `BAAI/bge-m3` (multilingual), on a GPU if you have one.
+- **Better local quality, any language:** `SENTENCE_TRANSFORMERS` with
+  `google/embeddinggemma-2` (768 dimensions, Apache 2.0). It was the best of
+  the 8 local models we compared, in English and in Arabic. On 512,000
+  company documents, vector search found 61% of the right documents in the
+  first 10 instead of 38% with `bge-small-en-v1.5`, and
+  [hybrid search with a reranker](../retrieval/reranking.md#choosing-a-model)
+  80.5% instead of 77.6%. Use a GPU for more than a few thousand documents.
+- **Any language, small and fast:** `SENTENCE_TRANSFORMERS` with
+  `intfloat/multilingual-e5-small` (384 dimensions) and the E5 prefixes above.
 - **No local compute:** a hosted provider. `text-embedding-3-small`,
   `embed-v4.0` and `voyage-3.5` are common choices.
-- **Many languages:** pick a multilingual model, and set the project's
+- **Many languages:** pick a multilingual model: `all-MiniLM-L6-v2` and
+  `bge-*-en` are for English only. Also set the project's
   [`text_search_language`](../retrieval/hybrid.md#language) for keyword
   search.
+
+Larger vectors take more memory. With Qdrant you can
+[compress them](vector-databases.md#compressed-vectors).
 
 Measure candidates with [Evaluation](../evaluation/index.md) on your own
 documents. Each model needs its own project, or a reindex.

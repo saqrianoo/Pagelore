@@ -28,10 +28,10 @@ def first_chunks(vector, keyword):
                               for c in rank.fuse(vector, keyword, alpha)[:depth]))
 
 
-def enterprise(caches):
+def enterprise(caches, parts=("dev", "extra", "test")):
     data = rank.load(*caches)
     pool = {}
-    for question in (q for part in ("dev", "extra", "test") for q in rank.split(part)):
+    for question in (q for part in parts for q in rank.split(part)):
         found = data["found"][question]
         pool[question] = first_chunks([c for c, _ in found["vector100"]],
                                       [c for c, _ in found["keyword"][:100]])

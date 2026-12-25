@@ -43,6 +43,7 @@ Pick one with `VECTOR_DB_BACKEND`, install its extra, and set
     VECTOR_DB_URL="http://localhost:6333"
     VECTOR_DB_API_KEY=            # Qdrant Cloud
     QDRANT_HNSW_EF=               # empty: Qdrant's default
+    QDRANT_QUANTIZATION_BITS=     # empty: no compression
     ```
 
     Qdrant's index is approximate, and on large collections it misses some of
@@ -95,6 +96,24 @@ keeps the distance it was created with: the setting applies to new
 collections. To move an existing project over, delete its collection
 (`DELETE /api/v1/vectordb/collections/{name}`), then
 [reindex](../ingestion/reindexing.md) the project, which creates it again.
+
+## Compressed vectors
+
+On a Qdrant server, `QDRANT_QUANTIZATION_BITS` keeps the vectors in memory
+at `1`, `2`, `4` or `8` bits per number instead of 32, and moves the
+originals to disk. A search picks twice as many candidates as it needs from
+the compressed vectors, then ranks them again with the originals, so scores
+are exact. It needs Qdrant 1.18 or newer, and 1.20 or newer for `8`.
+
+Start with `4`: vectors take an eighth of the memory. On a test with 100,000
+vectors of 384 numbers it found as many of the true nearest chunks as no
+compression did. `1` found fewer of them (88% of the nearest 100, instead
+of 96%). With 2 million vectors of 768 numbers, `4` and `QDRANT_HNSW_EF=1024`
+found 98% of the true nearest 100 in about 10 ms.
+
+The setting applies to new collections. To compress an existing project,
+delete its collection, then [reindex](../ingestion/reindexing.md) the
+project. Embedded Qdrant and the other backends ignore it.
 
 ## What is stored
 

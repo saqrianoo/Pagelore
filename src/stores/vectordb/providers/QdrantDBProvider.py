@@ -14,22 +14,38 @@ class QdrantDBProvider(VectorDBInterface):
     """
 
     RECORD_ID_KEY = "_record_id"
+    QUANTIZATION_BITS = {bits: models.TurboQuantBitSize(f"bits{bits}") for bits in (1, 2, 4, 8)}
+    # Compressed search keeps this many times more candidates, then ranks them
+    # again with the original vectors.
+    OVERSAMPLING = 2.0
 
     def __init__(self, distance_method: str, db_path: Optional[str] = None,
                        url: Optional[str] = None, api_key: Optional[str] = None,
-                       hnsw_ef: Optional[int] = None):
+                       hnsw_ef: Optional[int] = None,
+                       quantization_bits: Optional[int] = None):
         super().__init__(distance_method)
 
         if not db_path and not url:
             raise ValueError("Qdrant needs either db_path or url.")
         if hnsw_ef is not None and hnsw_ef <= 0:
             raise ValueError("QDRANT_HNSW_EF must be a positive integer.")
+        if quantization_bits is not None and quantization_bits not in self.QUANTIZATION_BITS:
+            raise ValueError("QDRANT_QUANTIZATION_BITS must be 1, 2, 4 or 8.")
 
         self.client = None
         self.db_path = db_path
         self.url = url
         self.api_key = api_key
-        self.search_params = models.SearchParams(hnsw_ef=hnsw_ef) if hnsw_ef else None
+        self.quantization_bits = quantization_bits
+        self.search_params = None
+        if hnsw_ef or quantization_bits:
+            # Collections made without compression ignore the quantization part.
+            self.search_params = models.SearchParams(
+                hnsw_ef=hnsw_ef,
+                quantization=models.QuantizationSearchParams(
+                    rescore=True, oversampling=self.OVERSAMPLING,
+                ) if quantization_bits else None,
+            )
 
         self.qdrant_distance = {
             DistanceMethodEnums.COSINE: models.Distance.COSINE,
@@ -63,6 +79,19 @@ class QdrantDBProvider(VectorDBInterface):
             for field, values in self._normalize_filters(filters).items()
         ]
         return models.Filter(must=conditions) if conditions else None
+
+    def _compression(self) -> dict:
+        """Compressed vectors in memory, the originals on disk for rescoring."""
+        if not self.quantization_bits:
+            return {}
+        return {
+            "on_disk": True,
+            "quantization_config": models.TurboQuantization(
+                turbo=models.TurboQuantQuantizationConfig(
+                    bits=self.QUANTIZATION_BITS[self.quantization_bits], always_ram=True,
+                ),
+            ),
+        }
 
     def is_collection_existed(self, collection_name: str) -> bool:
         return self.client.collection_exists(collection_name=collection_name)
@@ -100,6 +129,7 @@ class QdrantDBProvider(VectorDBInterface):
             vectors_config=models.VectorParams(
                 size=embedding_size,
                 distance=self.qdrant_distance,
+                **self._compression(),
             ),
         )
 

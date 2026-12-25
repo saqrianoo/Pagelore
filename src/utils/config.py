@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # Qdrant server: candidates its index visits per search (hnsw_ef).
     # Higher finds more of the true nearest chunks, slower. Empty = Qdrant's.
     QDRANT_HNSW_EF: Optional[int] = None
+    # Qdrant server: keep vectors compressed in memory (1, 2, 4 or 8 bits per
+    # number instead of 32) and the originals on disk. New collections only.
+    QDRANT_QUANTIZATION_BITS: Optional[int] = None
     # Pinecone serverless index location
     PINECONE_CLOUD: str = "aws"
     PINECONE_REGION: str = "us-east-1"
