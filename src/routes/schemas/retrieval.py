@@ -404,7 +404,8 @@ class RetrievedDocument(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Your metadata.")
     document_metadata: Dict[str, Any] = Field(
         default_factory=dict, description="Metadata extracted from the file (title, author, "
-                                          "...).")
+                                          "...), and the typed fields of an email, chat or "
+                                          "ticket.")
     source: Optional[str] = None
     source_uri: Optional[str] = None
     external_id: Optional[str] = None

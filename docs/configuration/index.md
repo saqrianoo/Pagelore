@@ -149,6 +149,8 @@ See [Ingestion](../ingestion/index.md).
 | `FILE_MAX_FILES_PER_REQUEST` | `50` | Files per upload request |
 | `ARCHIVE_MAX_FILES` | `1000` | Files read from one archive |
 | `ARCHIVE_MAX_TOTAL_SIZE_MB` | `1024` | Total unpacked size of one archive |
+| `SPLIT_EXPORTS` | `true` | Make a document of each conversation or ticket of an uploaded Slack, mailbox, Jira, Linear or GitHub [export](../ingestion/records.md) |
+| `EXPORT_MAX_DOCUMENTS` | `10000` | Most conversations and tickets per request |
 | `FILE_KEEP_ORIGINALS` | `true` | Keep originals under `src/assets/files/<project_id>/` so documents can be re-extracted (`reload`) |
 
 ## Chunking

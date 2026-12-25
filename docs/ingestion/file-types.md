@@ -17,6 +17,7 @@ this server, with the strategies, defaults and limits.
 | Source code | About 60 languages | Language, class and function boundaries (with the `code` strategy) |
 | Structured data | Excel (`.xlsx`, `.xls`), CSV / TSV, JSON / JSON Lines, SQLite databases, Jupyter notebooks | Sheet, table, rows, JSON path, cell |
 | Mail | `.eml`, `.mbox` | Message |
+| Exports | Slack (ZIP), Jira and Linear (CSV), Jira, Linear and GitHub issues (JSON): a document per conversation or ticket, with [typed fields](records.md) | Message |
 | Archives | ZIP, TAR (also compressed) | Each file inside is its own document |
 
 Files with an unknown extension are sniffed and read as text if they are

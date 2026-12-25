@@ -39,7 +39,7 @@ expanded, and each file in them becomes a document.
 | `process` | boolean | `true` | See [Common options](#common-options) |
 | `background` | boolean | `false` | |
 | `metadata` | string | none | A JSON object, for example `{"team": "legal", "year": 2025}` |
-| `external_id` | string | the file name | Your id for the file, up to 2048 characters. Only with exactly one file that is not an archive; otherwise 400 |
+| `external_id` | string | the file name | Your id for the file, up to 2048 characters. Only with exactly one file that is not an archive; otherwise 400. For a mailbox or ticket [export](../../ingestion/records.md#external-ids), what the ids of its documents start with |
 | `access` | string | none | A JSON [access](common.md#document-access) object |
 | `on_conflict` | string | `new_version` | `new_version`, `skip` or `keep_both` |
 | *chunking fields* | | the project's | Each [chunking option](common.md#chunking-options) as a field of its own: `strategy`, `chunk_size`, `chunk_overlap`, `extractor`, `length_unit`, `token_encoding`, `separators` (repeated), `separators_regex`, `language`, `rows_per_chunk`, `table_format`, `semantic_threshold_type`, `semantic_threshold_amount`, `semantic_buffer_size`, `contextual_header`, `llm_context`, `parent_chunk_size` |
@@ -52,6 +52,7 @@ Limits (from the settings):
 | `FILE_MAX_FILES_PER_REQUEST` | 50 | Files per request |
 | `ARCHIVE_MAX_FILES` | 1000 | Files expanded from one archive |
 | `ARCHIVE_MAX_TOTAL_SIZE_MB` | 1024 | Total expanded size of one archive |
+| `EXPORT_MAX_DOCUMENTS` | 10000 | Conversations and tickets read from [exports](../../ingestion/records.md) per request |
 
 Archive entries with unsafe paths, and archives inside archives, are
 `rejected`.
@@ -100,7 +101,7 @@ Each item (unknown fields refused):
 | Field | Type | Default | |
 |---|---|---|---|
 | `text` | string | | The content: plain text, Markdown or HTML. Can't be blank |
-| `json` | any JSON value | | Instead of `text`: stored as a `.json` document and split by the `json` strategy |
+| `json` | any JSON value | | Instead of `text`: stored as a `.json` document and split by the `json` strategy, or read as an [email, chat or ticket](../../ingestion/records.md#your-own-records) |
 | `format` | string | from `file_name`'s extension, else `text` | `text`, `markdown` or `html`. Only with `text` |
 | `file_name` | string, 1 to 512 characters | `text-<hash>.<ext>` | Shown in results and citations |
 | `external_id` | string, 1 to 2048 characters | the file name | Your id. Sending it again makes a new version |

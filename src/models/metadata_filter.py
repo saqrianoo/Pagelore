@@ -17,14 +17,21 @@ A filter is a dict of conditions, all of which must hold::
 Operators: $eq, $ne, $in, $nin, $gt, $gte, $lt, $lte, $exists; and $and,
 $or, $not to combine filters. $ne, $nin and $not also match documents
 without the key.
+
+The typed fields of emails, chats and tickets (``utils.record_fields``) are
+filtered the same way, from ``documents.document_metadata``. A key of that
+name in the user's metadata wins.
 """
 import json
 import math
 import re
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import Text, and_, cast, false, func, literal, not_, or_, true
+from sqlalchemy import (Text, and_, case, cast, false, func, literal, literal_column, not_, or_,
+                        true)
 from sqlalchemy.dialects.postgresql import JSONB
+
+from utils.record_fields import RECORD_FIELDS, RECORD_TYPE
 
 from .db_schemes import Document
 
@@ -179,18 +186,52 @@ def validate_metadata_filter(expression: Any) -> Dict[str, Any]:
     return expression
 
 
-def _equals(key: str, value: Any):
+def is_record():
+    """Whether a document has typed fields. As the partial index
+    ``ix_documents_record_fields`` says it (no bound value), so that it is
+    used. NULL for a document without any metadata of its own."""
+    return Document.document_metadata.has_key(literal_column(f"'{RECORD_TYPE}'"))
+
+
+def metadata_element(key: str):
+    """The value of a metadata key: the user's, or else the typed field's."""
+    if key not in RECORD_FIELDS:
+        return Document.user_metadata[key]
+    return case((Document.user_metadata.has_key(key), Document.user_metadata[key]),
+                (is_record(), Document.document_metadata[key]))
+
+
+def _not(condition):
+    """The condition does not hold; also when it is NULL."""
+    return not_(func.coalesce(condition, false()))
+
+
+def _holds(column: Any, key: str, value: Any):
     """The key's value is ``value``, or a list holding it (GIN indexed)."""
-    column = Document.user_metadata
     if value is None:
         return column.contains({key: None})
     return or_(column.contains({key: value}), column.contains({key: [value]}))
 
 
+def _equals(key: str, value: Any):
+    own = _holds(Document.user_metadata, key, value)
+    if key not in RECORD_FIELDS:
+        return own
+    return or_(own, and_(is_record(), _holds(Document.document_metadata, key, value),
+                         not_(Document.user_metadata.has_key(key))))
+
+
+def _exists(key: str):
+    own = Document.user_metadata.has_key(key)
+    if key not in RECORD_FIELDS:
+        return own
+    return or_(own, and_(is_record(), Document.document_metadata.has_key(key)))
+
+
 def _compare(key: str, operator: str, value: Any):
     """``key <op> value`` for keys holding the same JSON type (numbers compare
     as numbers, strings by the database collation); false otherwise."""
-    element = Document.user_metadata[key]
+    element = metadata_element(key)
     operand = cast(literal(json.dumps(value), Text), JSONB)
     condition = and_(func.jsonb_typeof(element) == _json_type(value),
                      getattr(element, COMPARISONS[operator])(operand))
@@ -206,14 +247,13 @@ def _condition(key: str, value: Any):
         if operator == "$eq":
             parts.append(_equals(key, operand))
         elif operator == "$ne":
-            parts.append(not_(_equals(key, operand)))
+            parts.append(_not(_equals(key, operand)))
         elif operator == "$in":
             parts.append(or_(*[_equals(key, item) for item in operand]))
         elif operator == "$nin":
-            parts.append(not_(or_(*[_equals(key, item) for item in operand])))
+            parts.append(_not(or_(*[_equals(key, item) for item in operand])))
         elif operator == "$exists":
-            exists = Document.user_metadata.has_key(key)
-            parts.append(exists if operand else not_(exists))
+            parts.append(_exists(key) if operand else _not(_exists(key)))
         else:
             parts.append(_compare(key, operator, operand))
     return and_(*parts)
@@ -228,7 +268,7 @@ def metadata_filter_condition(expression: Dict[str, Any]):
         elif key == "$or":
             parts.append(or_(*[metadata_filter_condition(item) for item in value]))
         elif key == "$not":
-            parts.append(not_(metadata_filter_condition(value)))
+            parts.append(_not(metadata_filter_condition(value)))
         else:
             parts.append(_condition(key, value))
     return and_(true(), *parts) if len(parts) != 1 else parts[0]

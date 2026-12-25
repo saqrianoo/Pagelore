@@ -111,7 +111,9 @@ versions](../../ingestion/metadata.md).
 
 A metadata filter selects documents by their metadata. It is used by the
 `metadata` query parameter of `GET /projects/{id}/documents` and by
-`filters.metadata` in retrieval.
+`filters.metadata` in retrieval. The [typed
+fields](../../ingestion/records.md#typed-fields) of emails, chats and tickets
+work like your own keys.
 
 A plain value means "equals". For a list field, it means "contains":
 

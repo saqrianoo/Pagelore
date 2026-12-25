@@ -100,6 +100,10 @@ class Document(SQLAlchemyBase):
         # Versions of a document; md5 keeps long URLs under the btree row limit.
         Index("ix_documents_project_id_external_id", project_id, func.md5(external_id)),
         Index("ix_documents_user_metadata", user_metadata, postgresql_using="gin"),
+        # The typed fields of emails, chats and tickets (utils.record_fields).
+        Index("ix_documents_record_fields", document_metadata, postgresql_using="gin",
+              postgresql_ops={"document_metadata": "jsonb_path_ops"},
+              postgresql_where=text("document_metadata ? 'record_type'")),
         # ``acl && :principals`` (what a restricted caller may see).
         Index("ix_documents_acl", acl, postgresql_using="gin"),
         # Documents waiting to be merged into the compact keyword index.

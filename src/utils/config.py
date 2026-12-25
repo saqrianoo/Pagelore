@@ -175,6 +175,11 @@ class Settings(BaseSettings):
     # ZIP / TAR uploads: each file inside becomes a document, within these limits.
     ARCHIVE_MAX_FILES: int = 1000
     ARCHIVE_MAX_TOTAL_SIZE_MB: int = 1024
+    # Uploaded Slack exports, mailboxes and Jira / Linear / GitHub ticket
+    # exports: each conversation or ticket becomes a document (false: the
+    # file is read like any other), up to this many per request.
+    SPLIT_EXPORTS: bool = True
+    EXPORT_MAX_DOCUMENTS: int = 10000
 
     # Default chunking (a project, and each upload, can override every option).
     # auto | fixed | token | recursive | sentence | paragraph | page | markdown |

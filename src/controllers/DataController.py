@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import os
 import posixpath
@@ -6,19 +7,21 @@ import re
 import shutil
 import tarfile
 import zipfile
-from dataclasses import dataclass, field
-from typing import BinaryIO, Iterator, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import BinaryIO, Iterable, Iterator, List, Optional, Set, Tuple
 
 from .BaseController import BaseController
 from models import DocumentModel
 from models.DocumentModel import CreateOutcome, DocumentSource
 from models.db_schemes import Document
+from stores.loaders.exports import ExportedDocument, SlackExport, open_export
 from stores.loaders.LoaderFactory import (LoaderFactory, file_extension, guess_mime_type,
                                           is_archive)
 from stores.loaders.LoaderInterface import UnsupportedFileTypeError
 
 COPY_BUFFER_SIZE = 1024 * 1024
 MAX_FILE_NAME_LENGTH = 512
+MAX_EXTERNAL_ID_LENGTH = 2048
 _SAFE_EXTENSION = re.compile(r"^[a-z0-9][a-z0-9.]{0,15}$")
 
 
@@ -84,8 +87,10 @@ class _Limits:
     max_file_size: int
     archive_max_files: int
     archive_max_total_size: int
+    export_max_documents: int
     seen_files: int = 0
     seen_bytes: int = 0
+    seen_exported: int = 0
     notes: List[str] = field(default_factory=list)
 
 
@@ -164,6 +169,7 @@ class DataController(BaseController):
             max_file_size=settings.FILE_MAX_SIZE_MB * 1024 * 1024,
             archive_max_files=settings.ARCHIVE_MAX_FILES,
             archive_max_total_size=settings.ARCHIVE_MAX_TOTAL_SIZE_MB * 1024 * 1024,
+            export_max_documents=settings.EXPORT_MAX_DOCUMENTS,
         )
 
     def receive_files(self, project_id: int, uploads: List[Tuple[str, BinaryIO]],
@@ -188,8 +194,65 @@ class DataController(BaseController):
                 results.extend(self._receive_archive(project_id, file_name, path, work_dir,
                                                      limits, source))
             else:
-                results.append(self.register(project_id, file_name, path, size, file_hash,
-                                             source=source))
+                results.extend(self._receive_file(project_id, file_name, path, size, file_hash,
+                                                  work_dir, limits, source))
+        return results
+
+    def _receive_file(self, project_id: int, file_name: str, path: str, size: int,
+                      file_hash: str, work_dir: str, limits: _Limits,
+                      source: Optional[DocumentSource],
+                      archive: Optional[str] = None) -> List[ReceivedFile]:
+        """The document of an uploaded file, or those of an export."""
+        documents = open_export(path, file_name) if self.app_settings.SPLIT_EXPORTS else None
+        if documents is None:
+            return [self.register(project_id, file_name, path, size, file_hash,
+                                  archive=archive, source=source)]
+        results = self._receive_export(project_id, file_name, documents, work_dir, limits,
+                                       source, archive)
+        if not results:  # no messages: let the loader say so
+            return [self.register(project_id, file_name, path, size, file_hash,
+                                  archive=archive, source=source)]
+        os.remove(path)
+        return results
+
+    def _receive_export(self, project_id: int, export_name: str,
+                        documents: Iterable[ExportedDocument], work_dir: str, limits: _Limits,
+                        source: Optional[DocumentSource],
+                        archive: Optional[str]) -> List[ReceivedFile]:
+        """Store each conversation or ticket of an export as a JSON record
+        and create its document. Its external_id is the export's own id for
+        it, below the request's external_id if there is one."""
+        source = source or DocumentSource()
+        results: List[ReceivedFile] = []
+        left_out = 0
+        for exported in documents:
+            display = safe_file_name(f"{export_name}/{exported.file_name}")
+            if exported.error is not None:
+                results.append(ReceivedFile(display, UploadStatus.REJECTED, archive=archive,
+                                            message=exported.error))
+                continue
+            if limits.seen_exported >= limits.export_max_documents:
+                left_out += 1
+                continue
+            limits.seen_exported += 1
+            data = json.dumps(exported.record, ensure_ascii=False, indent=1).encode(
+                "utf-8", errors="replace")
+            path = os.path.join(work_dir, f"export-{limits.seen_exported}.json")
+            with open(path, "wb") as out:
+                out.write(data)
+            external_id = exported.external_id
+            if source.external_id:
+                external_id = f"{source.external_id}/{external_id}"
+            external_id = external_id[:MAX_EXTERNAL_ID_LENGTH]
+            results.append(self.register(
+                project_id, display, path, len(data), hashlib.sha256(data).hexdigest(),
+                archive=archive, source=replace(source, external_id=external_id,
+                                                source_uri=exported.source_uri)))
+        if left_out:
+            results.append(ReceivedFile(
+                export_name, UploadStatus.REJECTED, archive=archive,
+                message=f"{left_out} more conversations or tickets were left out: over the "
+                        f"limit of {limits.export_max_documents} (EXPORT_MAX_DOCUMENTS)."))
         return results
 
     def register(self, project_id: int, file_name: str, path: str, size: int,
@@ -270,10 +333,12 @@ class DataController(BaseController):
                                source: Optional[DocumentSource] = None) -> List[ReceivedFile]:
         results: List[ReceivedFile] = []
         try:
+            exported = self._receive_slack_export(project_id, archive_name, path, work_dir,
+                                                  limits, source, results)
             members = self._archive_members(archive_name, path)
             for index, (member_name, open_member, declared_size) in enumerate(members):
                 display = safe_file_name(f"{archive_name}/{member_name}")
-                if _skip_member(member_name):
+                if _skip_member(member_name) or member_name in exported:
                     continue
                 if _unsafe_member(member_name):
                     results.append(ReceivedFile(display, UploadStatus.REJECTED,
@@ -320,8 +385,9 @@ class DataController(BaseController):
                     continue
                 limits.seen_files += 1
                 limits.seen_bytes += size
-                results.append(self.register(project_id, display, member_path, size, file_hash,
-                                             archive=archive_name, source=source))
+                results.extend(self._receive_file(project_id, display, member_path, size,
+                                                  file_hash, work_dir, limits, source,
+                                                  archive=archive_name))
         except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as error:
             results.append(ReceivedFile(archive_name, UploadStatus.REJECTED,
                                         message=f"The archive can not be read: {error}"))
@@ -332,6 +398,28 @@ class DataController(BaseController):
             results.append(ReceivedFile(archive_name, UploadStatus.REJECTED,
                                         message="The archive has no files."))
         return results
+
+    def _receive_slack_export(self, project_id: int, archive_name: str, path: str,
+                              work_dir: str, limits: _Limits,
+                              source: Optional[DocumentSource],
+                              results: List[ReceivedFile]) -> Set[str]:
+        """Create the documents of a Slack export (added to ``results``);
+        returns the archive's files that are part of it."""
+        if not self.app_settings.SPLIT_EXPORTS or file_extension(archive_name) != "zip":
+            return set()
+        with zipfile.ZipFile(path) as archive:
+            export = SlackExport.find(archive, limits.max_file_size)
+            if export is None:
+                return set()
+            if export.size > limits.archive_max_total_size - limits.seen_bytes:
+                results.append(ReceivedFile(
+                    archive_name, UploadStatus.REJECTED, file_size=export.size,
+                    message=self._too_large_message(limits, 0)))
+                return export.members
+            limits.seen_bytes += export.size
+            results.extend(self._receive_export(project_id, archive_name, export.documents(),
+                                                work_dir, limits, source, archive_name))
+            return export.members
 
     @staticmethod
     def _too_large_message(limits: _Limits, remaining: int) -> str:

@@ -78,6 +78,21 @@ An agent that does not know a project can start with `count_by: "folder"` or
 listed document leaves out its `status` when it is indexed, its `version`
 when it is the first, and its `external_id` when it repeats the name or URL.
 
+### Emails, chats and tickets
+
+The `metadata` filter and `count_by` also read the
+[typed fields](ingestion/records.md#typed-fields) of emails, Slack threads
+and tickets, so an agent can answer "what did Ann write in #eng in May?"
+or "how many tickets are open?" exactly:
+
+| Question | |
+|---|---|
+| Ann's messages in #eng since May | `search` with `metadata: {"channel": "eng", "sender": "Ann Lee", "last_date": {"$gte": "2024-05-01"}}` |
+| Tickets per status | `list_documents` with `metadata: {"record_type": "ticket"}` and `count_by: "metadata.status"` |
+| The sub-tickets of ENG-1 | `list_documents` with `metadata: {"parent": "ENG-1"}` |
+
+Results show these fields in `metadata`, without `participants`.
+
 ## Authentication
 
 The MCP endpoint follows the same [authentication](configuration/authentication.md)

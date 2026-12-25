@@ -21,7 +21,7 @@ flowchart LR
 
 | Endpoint | Source |
 |---|---|
-| `POST /projects/{id}/documents` | File uploads (multipart). ZIP and TAR archives are expanded |
+| `POST /projects/{id}/documents` | File uploads (multipart). ZIP and TAR archives are expanded, and [Slack, mailbox and ticket exports](records.md) split |
 | `POST /projects/{id}/documents/text` | Text, Markdown, HTML or JSON in the request body |
 | `POST /projects/{id}/documents/url` | Web pages, files by URL, sitemaps, or a crawl of a site |
 | `POST /projects/{id}/documents/s3` | S3 (or MinIO, R2, B2, Wasabi, ...) objects under a prefix, or by key |
@@ -40,7 +40,7 @@ See [Text, web pages and S3](sources.md).
 | `background` | `false` | Return at once with a `job_id`, and do the work as a [background job](jobs.md) |
 
 Uploads take these as **form fields** (`-F chunk_size=500`,
-`-F metadata='{"team": "hr"}'`), plus `external_id` for a single file. The
+`-F metadata='{"team": "hr"}'`), plus `external_id` for a single file (for an [export](records.md#external-ids), what its ids start with). The
 other sources take them in the JSON body, with chunking options under
 `chunking`.
 
@@ -89,6 +89,8 @@ stateDiagram-v2
 | `FILE_MAX_FILES_PER_REQUEST` | `50` | Files per upload request |
 | `ARCHIVE_MAX_FILES` | `1000` | Files read from one archive |
 | `ARCHIVE_MAX_TOTAL_SIZE_MB` | `1024` | Total uncompressed size of one archive (guards against zip bombs) |
+| `SPLIT_EXPORTS` | `true` | Make a document of each conversation or ticket of an uploaded Slack, mailbox, Jira, Linear or GitHub [export](records.md) |
+| `EXPORT_MAX_DOCUMENTS` | `10000` | Most conversations and tickets per request |
 | `FILE_KEEP_ORIGINALS` | `true` | Keep each original file, so it can be extracted again (`reload`, a change of extractor) |
 
 Archive members with unsafe paths are rejected, and nested archives are

@@ -109,6 +109,7 @@ nav:
       - Docling: ingestion/docling.md
       - Chunking: ingestion/chunking.md
       - Text, web pages and S3: ingestion/sources.md
+      - Emails, chats and tickets: ingestion/records.md
       - Metadata and versions: ingestion/metadata.md
       - Changing the vector DB or model: ingestion/reindexing.md
       - Background jobs: ingestion/jobs.md

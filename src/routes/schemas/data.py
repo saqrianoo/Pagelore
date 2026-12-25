@@ -194,7 +194,9 @@ class DocumentResponse(BaseModel):
     page_unit: Optional[str] = Field(None, description="What page numbers count: page, slide, "
                                                        "sheet, table, chapter, message, cell, frame.")
     document_metadata: Optional[Dict[str, Any]] = Field(
-        None, description="Metadata extracted from the file (title, author, pages, ...).")
+        None, description="Metadata extracted from the file (title, author, pages, ...), and "
+                          "the typed fields of an email, chat or ticket (filterable like your "
+                          "metadata).")
     metadata: Dict[str, Any] = Field(
         default_factory=dict, description="Your metadata (filterable in retrieval).")
     source: str = Field("upload", description="upload | text | url | s3")

@@ -23,7 +23,7 @@ and an API key in `$KEY`.
 | `error` | string or null | Why it failed |
 | `content_type` | string or null | The kind of text extracted, which `auto` chunking uses: `text`, `markdown`, `code`, `table`, `json`, `slides` or `transcript` |
 | `page_unit` | string or null | What its page numbers count: `page`, `slide`, `sheet`, `table`, `chapter`, `message`, `cell` or `frame` |
-| `document_metadata` | object or null | Metadata read from the file: title, author, page count, ... |
+| `document_metadata` | object or null | Metadata read from the file: title, author, page count, ..., and the [typed fields](../../ingestion/records.md#typed-fields) of an email, chat or ticket |
 | `metadata` | object | Your [metadata](common.md#metadata) |
 | `source` | string | `upload`, `text`, `url` or `s3` |
 | `source_uri` | string or null | The URL (after redirects) or `s3://bucket/key` it was read from |
@@ -150,7 +150,7 @@ without listing every document.
 |---|---|
 | `folder` | The folders directly below `folder` (or the top ones), each with the documents at any depth in it. Pass a value back as `folder` to go one level down |
 | `month` | The month a document was added, `YYYY-MM` in UTC, newest first |
-| `metadata` | The metadata keys in use |
+| `metadata` | The metadata keys in use, with the [typed fields](../../ingestion/records.md#typed-fields) of emails, chats and tickets |
 | `metadata.<key>` | The values of a key. A document whose value is a list counts once for each item |
 
 **Response:** 200 with:

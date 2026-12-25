@@ -1,6 +1,8 @@
 import logging
 from typing import Dict, List, Optional, Type
 
+from utils.record_fields import RECORD_TYPE
+
 from ..loaders.LoaderEnums import ContentTypeEnums
 from ..loaders.LoaderInterface import LoadedDocument
 from .ChunkerInterface import Chunk, ChunkerInterface, ChunkingConfig, DocumentText
@@ -104,6 +106,9 @@ def contextual_text(chunk: Chunk, file_name: str, document_metadata: Optional[di
         lines.append(f"title: {document_metadata['title']}")
     if document_metadata.get("author"):
         lines.append(f"author: {document_metadata['author']}")
+    if document_metadata.get(RECORD_TYPE):
+        lines += [f"{name}: {document_metadata[name]}" for name in ("channel", "status", "date")
+                  if document_metadata.get(name)]
     if "page_start" in metadata:
         unit = metadata.get("page_unit") or "page"
         pages = metadata["page_start"] if metadata["page_start"] == metadata["page_end"] else \

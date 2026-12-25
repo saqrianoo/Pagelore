@@ -274,7 +274,8 @@ async def upload_documents(
                     "the previous version's.")] = None,
     external_id: Annotated[Optional[str], Form(
         max_length=2048, description="Your id for the file (one file, not an archive). "
-                                     "Omitted: the file name.")] = None,
+                                     "Omitted: the file name. For a mailbox or ticket "
+                                     "export: what the ids of its documents start with.")] = None,
     access: Annotated[Optional[str], Form(description=ACCESS_DESCRIPTION + " As JSON.")] =
         None,
     on_conflict: Annotated[OnConflict, Form(description=ON_CONFLICT_DESCRIPTION)] =
@@ -283,7 +284,9 @@ async def upload_documents(
     """Upload files: each becomes a document. A file already in the project
     is reported as a duplicate; a file with the name (or ``external_id``) of
     a document but other content is a new version of it, which replaces the
-    older versions once indexed (``on_conflict``). Unless ``process`` is
+    older versions once indexed (``on_conflict``). Each conversation or ticket
+    of a Slack, mailbox, Jira, Linear or GitHub export becomes a document
+    of its own (``SPLIT_EXPORTS``). Unless ``process`` is
     false, each is extracted, chunked with the given options (else the
     project's, else the defaults), embedded and pushed to the project's
     collection. Every file gets its own result, so one bad file does not
