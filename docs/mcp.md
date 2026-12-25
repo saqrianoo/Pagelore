@@ -18,7 +18,7 @@ so any replica can answer it.
 |---|---|---|
 | `list_projects` | The projects the caller can use | `read` |
 | `search` | The passages most relevant to a query, each with its citation. Without `project_ids` it searches every project the caller can use (up to 20) | `read` |
-| `list_documents` | A project's documents | `read` |
+| `list_documents` | Every document of a project that matches the filters, or how many there are of each kind | `read` |
 | `read_document` | A document's extracted text, section by section (up to `max_chars`) | `read` |
 | `add_text` | Add a text, Markdown or HTML document (chunked and indexed at once) | `write` |
 | `add_urls` | Import web pages or files from URLs; `background` for whole sites | `write` |
@@ -54,6 +54,28 @@ then read closely:
 
 For query transformations, the knowledge graph and fine-tuning (`alpha`,
 `rerank_candidates`, ...), use the [REST API](reference/api/retrieval.md).
+
+### Listing and counting documents
+
+`search` returns the best matches, so it can miss some documents when a
+question is about all of them ("list every contract with Acme", "how many
+incidents in May?"). `list_documents` returns every match, page by page, with
+the `total`:
+
+| Option | Default | |
+|---|---|---|
+| `project_id` | required | |
+| `count_by` | none | Return counts instead of documents: by `folder`, `source`, `file_extension`, `month`, `metadata` (the keys in use) or `metadata.<key>` (its values) |
+| `folder` | all | Only documents below this [folder](reference/api/documents.md#folders) |
+| `file_extensions`, `sources`, `created_after`, `created_before`, `metadata` | all | As for `search` |
+| `status` | all | `pending`, `processing`, `indexed` or `failed` |
+| `page`, `page_size` | `1`, `50` | Up to 100 documents a page |
+| `user`, `groups` | none | Only what this user or these groups may see |
+
+An agent that does not know a project can start with `count_by: "folder"` or
+`count_by: "metadata"`, then filter by what it finds. To save tokens, a
+listed document leaves out its `status` when it is indexed, its `version`
+when it is the first, and its `external_id` when it repeats the name or URL.
 
 ## Authentication
 

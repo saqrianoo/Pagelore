@@ -82,7 +82,11 @@ List a project's documents, newest first, with every version of each.
 | `page_size` | integer | 1 to 200 | `50` | |
 | `status` | string | `pending`, `processing`, `indexed`, `failed` | all | |
 | `stale` | boolean | `true`, `false` | all | `true`: only documents indexed into another collection than the one in use now. `false`: all others |
-| `source` | string | `upload`, `text`, `url`, `s3` | all | |
+| `source` | string, repeated | `upload`, `text`, `url`, `s3` | all | Any of these sources |
+| `file_extension` | string, repeated | at most 100 | all | Any of these types, e.g. `pdf` (case and leading dot ignored) |
+| `folder` | string | up to 2048 characters | all | Only documents below this [folder](#folders), at any depth |
+| `created_after` | datetime | ISO 8601 | none | Added at or after this time; UTC without a time zone |
+| `created_before` | datetime | ISO 8601 | none | Added before this time |
 | `external_id` | string | up to 2048 characters | all | Every version with this id |
 | `metadata` | string | a JSON [metadata filter](common.md#metadata-filters) | none | URL-encode it |
 | `user` | string | 1 to 256 characters | none | Only documents this user may see; see [Searching as a user](common.md#searching-as-a-user) |
@@ -94,7 +98,7 @@ List a project's documents, newest first, with every version of each.
 
 | Status | When |
 |---|---|
-| 400 | The `metadata` filter is not valid JSON, or not a valid filter |
+| 400 | The `metadata` filter is not valid JSON, or not a valid filter; `created_after` is not earlier than `created_before` |
 | 403 | A key bound to a user sends another `user`, or `groups` |
 | 404 | The project does not exist |
 | 503 | `stale` was given and the vector DB can't be reached |
@@ -108,8 +112,68 @@ curl -G "$BASE/projects/1/documents" -H "Authorization: Bearer $KEY" \
      --data-urlencode 'source=url' \
      --data-urlencode 'metadata={"year": {"$gte": 2025}, "tags": "policy"}'
 
+# PDF and Word files in a folder of a bucket, added in 2026
+curl -G "$BASE/projects/1/documents" -H "Authorization: Bearer $KEY" \
+     -d folder=s3://acme-docs/contracts -d file_extension=pdf -d file_extension=docx \
+     -d created_after=2026-01-01 -d created_before=2027-01-01
+
 # What a user may see
 curl "$BASE/projects/1/documents?user=ana@acme.com&groups=legal" -H "Authorization: Bearer $KEY"
+```
+
+### Folders
+
+A document's folder comes from its `external_id` (or its file name when it
+has none):
+
+| Added from | `external_id` | A folder |
+|---|---|---|
+| S3 | `s3://acme-docs/contracts/2026/lease.pdf` | `s3://acme-docs/contracts` |
+| A URL | `https://example.com/docs/setup` | `https://example.com/docs` |
+| An archive | `reports.zip/q1/sales.xlsx` | `reports.zip/q1` |
+| Text or an upload with your own `external_id` | `hr/policies/leave.md` | `hr/policies` |
+
+## `GET /projects/{project_id}/documents/counts`
+
+Count a project's documents by folder, type, date or metadata: what is in it,
+without listing every document.
+
+**Query:** the filters of [the list](#get-projectsproject_iddocuments)
+(everything but `page` and `page_size`), and:
+
+| Parameter | Type | Allowed values | Default | |
+|---|---|---|---|---|
+| `by` | string | `folder`, `source`, `file_extension`, `month`, `metadata`, `metadata.<key>` | required | What to count by |
+| `limit` | integer | 1 to 1000 | `100` | At most this many groups |
+
+| `by` | Counts |
+|---|---|
+| `folder` | The folders directly below `folder` (or the top ones), each with the documents at any depth in it. Pass a value back as `folder` to go one level down |
+| `month` | The month a document was added, `YYYY-MM` in UTC, newest first |
+| `metadata` | The metadata keys in use |
+| `metadata.<key>` | The values of a key. A document whose value is a list counts once for each item |
+
+**Response:** 200 with:
+
+| Field | Type | |
+|---|---|---|
+| `by` | string | |
+| `total` | integer | Documents that match the filters |
+| `groups` | array | `{"value": ..., "documents": ...}`, biggest first. The `value` is null for documents directly in the folder, or without a value |
+| `groups_total` | integer | All the groups, also those past `limit` |
+
+**Errors:** the same as the list, and 400 for an unknown `by`.
+
+```bash
+# How many contracts does each team have?
+curl -G "$BASE/projects/1/documents/counts" -H "Authorization: Bearer $KEY" \
+     -d by=metadata.team -d folder=s3://acme-docs/contracts
+```
+
+```json
+{"by": "metadata.team", "total": 58, "groups_total": 3,
+ "groups": [{"value": "legal", "documents": 41}, {"value": "sales", "documents": 12},
+            {"value": null, "documents": 5}]}
 ```
 
 ## `GET /projects/{project_id}/documents/{document_id}`

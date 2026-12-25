@@ -2,7 +2,8 @@ import json
 import logging
 import shutil
 from collections import Counter
-from typing import Annotated, List, Optional
+from datetime import datetime
+from typing import Annotated, List, Literal, Optional, Tuple
 
 from fastapi import (APIRouter, Depends, File, Form, HTTPException, Path, Query,
                      Response, UploadFile, status)
@@ -11,7 +12,8 @@ from starlette.concurrency import run_in_threadpool
 from controllers import (AccessController, IndexState, IngestController, JobController,
                          ProcessController, ProjectController)
 from controllers.ProcessController import DocumentNotFoundError
-from models.DocumentModel import DocumentSource, is_current
+from models.DocumentModel import (DocumentFilters, DocumentSource, created_range,
+                                  is_current)
 from models.access import MAX_REQUEST_GROUPS, Access, Viewer
 from models.db_schemes import Document
 from models.enums import DocumentSourceEnum, DocumentStatusEnum, JobKindEnum
@@ -27,6 +29,7 @@ from .schemas.data import (
     ChunkingOptions,
     ChunkListResponse,
     CreateProjectRequest,
+    DocumentCountsResponse,
     DocumentListResponse,
     DocumentResponse,
     IndexStatusResponse,
@@ -322,47 +325,120 @@ async def upload_documents(
     }
 
 
+class DocumentQuery:
+    """The filters of the document list and counts, as query parameters."""
+
+    def __init__(
+        self,
+        status_filter: Annotated[Optional[str], Query(
+            alias="status", pattern="^(pending|processing|indexed|failed)$")] = None,
+        stale: Annotated[Optional[bool], Query(
+            description="true: only documents indexed into another collection than the one in "
+                        "use now; false: all others.")] = None,
+        source: Annotated[Optional[List[Literal["upload", "text", "url", "s3"]]], Query(
+            description="Repeat it for any of several sources.")] = None,
+        external_id: Annotated[Optional[str], Query(max_length=2048)] = None,
+        file_extension: Annotated[Optional[List[str]], Query(
+            max_length=100, description="e.g. pdf (case and leading dot ignored); repeat it for "
+                                        "any of several types.")] = None,
+        folder: Annotated[Optional[str], Query(
+            max_length=2048, description="Only documents below this folder, at any depth: a "
+                                         "path their external_id starts with, e.g. "
+                                         "s3://bucket/contracts or https://example.com/docs.")]
+        = None,
+        created_after: Annotated[Optional[datetime], Query(
+            description="Documents added at or after this time (UTC unless it says).")] = None,
+        created_before: Annotated[Optional[datetime], Query(
+            description="Documents added before this time.")] = None,
+        metadata: Annotated[Optional[str], Query(
+            description="A metadata filter as JSON, e.g. {\"team\": \"legal\"} or "
+                        "{\"year\": {\"$gte\": 2024}}.")] = None,
+    ):
+        self.status = status_filter
+        self.stale = stale
+        self.sources = source
+        self.external_id = external_id
+        self.file_extensions = file_extension
+        self.folder = folder
+        self.created_after = created_after
+        self.created_before = created_before
+        self.metadata = metadata
+
+
+DocumentQueryParams = Annotated[DocumentQuery, Depends()]
+
+
+async def _document_filters(query: DocumentQuery, processor: ProcessController, project_id: int,
+                            viewer: Optional[Viewer]
+                            ) -> Tuple[DocumentFilters, Optional[IndexState]]:
+    """The filters of a request, and the project's index state (None when the
+    vector DB can't be reached)."""
+    metadata = None
+    if query.metadata is not None and query.metadata.strip():
+        try:
+            metadata = validate_metadata_filter(json.loads(query.metadata))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"metadata is not valid JSON: {error}")
+    created_after, created_before = created_range(query.created_after, query.created_before)
+    extensions = [e.strip().lstrip(".").lower() for e in query.file_extensions or []]
+    project = await run_in_threadpool(processor.get_project, project_id)
+    state = await run_in_threadpool(processor.try_index_state, project)
+    if state is None and query.stale is not None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="The vector DB can not be reached, so staleness is "
+                                   "unknown; retry without the stale filter.")
+    return DocumentFilters(
+        status=query.status, stale=query.stale,
+        current_collection_id=state.collection_id if state else None,
+        sources=query.sources, external_id=query.external_id, file_extensions=extensions,
+        created_after=created_after, created_before=created_before,
+        folder=query.folder, metadata=metadata,
+        principals=viewer.principals if viewer else None), state
+
+
 @projects_router.get("/{project_id}/documents", response_model=DocumentListResponse,
                      responses={**PROJECT_NOT_FOUND, **READ_AS})
 async def list_documents(
     project_id: ProjectId, processor: Processor, permissions: Permissions,
-    principal: CurrentPrincipal, page: Page = 1, page_size: PageSize = 50,
-    status_filter: Annotated[Optional[str], Query(
-        alias="status", pattern="^(pending|processing|indexed|failed)$")] = None,
-    stale: Annotated[Optional[bool], Query(
-        description="true: only documents indexed into another collection than the one in "
-                    "use now; false: all others.")] = None,
-    source: Annotated[Optional[str], Query(pattern="^(upload|text|url|s3)$")] = None,
-    external_id: Annotated[Optional[str], Query(max_length=2048)] = None,
-    metadata: Annotated[Optional[str], Query(
-        description="A metadata filter as JSON, e.g. {\"team\": \"legal\"} or "
-                    "{\"year\": {\"$gte\": 2024}}.")] = None,
-    as_user: AsUser = None,
-    as_groups: AsGroups = None,
+    principal: CurrentPrincipal, query: DocumentQueryParams,
+    page: Page = 1, page_size: PageSize = 50,
+    as_user: AsUser = None, as_groups: AsGroups = None,
 ):
     """A project's documents, newest first (every version of each).
     ``user`` / ``groups`` list only the documents they may see."""
     with ingestion_http_errors("List documents"):
         viewer = await permissions.viewer(principal, as_user, as_groups)
-        metadata_filter = None
-        if metadata is not None and metadata.strip():
-            try:
-                metadata_filter = validate_metadata_filter(json.loads(metadata))
-            except json.JSONDecodeError as error:
-                raise ValueError(f"metadata is not valid JSON: {error}")
-        project = await run_in_threadpool(processor.get_project, project_id)
-        state = await run_in_threadpool(processor.try_index_state, project)
-        if state is None and stale is not None:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                                detail="The vector DB can not be reached, so staleness is "
-                                       "unknown; retry without the stale filter.")
+        filters, state = await _document_filters(query, processor, project_id, viewer)
         items, total = await run_in_threadpool(
-            processor.document_model.list_documents, project_id, page, page_size, status_filter,
-            stale, state.collection_id if state else None, source, external_id, metadata_filter,
-            viewer.principals if viewer else None)
+            processor.document_model.list_documents, project_id, page, page_size, filters)
     return {"documents": [_document_dict(d, state, viewer=viewer) for d in items],
             "total": total,
             "page": page, "page_size": page_size}
+
+
+@projects_router.get("/{project_id}/documents/counts", response_model=DocumentCountsResponse,
+                     responses={**PROJECT_NOT_FOUND, **READ_AS})
+async def count_documents(
+    project_id: ProjectId, processor: Processor, permissions: Permissions,
+    principal: CurrentPrincipal,
+    by: Annotated[str, Query(
+        max_length=140,
+        description="folder (the folders directly below `folder`), source, file_extension, "
+                    "month (added in), metadata (the keys in use) or metadata.<key> (its "
+                    "values).")],
+    query: DocumentQueryParams,
+    limit: Annotated[int, Query(ge=1, le=1000, description="At most this many groups.")] = 100,
+    as_user: AsUser = None, as_groups: AsGroups = None,
+):
+    """How many documents each folder, source, file type, month or metadata
+    value has, with the filters of the document list."""
+    with ingestion_http_errors("Count documents"):
+        viewer = await permissions.viewer(principal, as_user, as_groups)
+        filters, _ = await _document_filters(query, processor, project_id, viewer)
+        groups, groups_total, total = await run_in_threadpool(
+            processor.document_model.count_documents, project_id, by, filters, limit)
+    return {"by": by, "total": total, "groups_total": groups_total,
+            "groups": [{"value": value, "documents": count} for value, count in groups]}
 
 
 @projects_router.put("/{project_id}/documents/access", response_model=SetAccessResponse,

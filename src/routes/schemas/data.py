@@ -234,6 +234,20 @@ class DocumentListResponse(BaseModel):
     page_size: int
 
 
+class DocumentGroup(BaseModel):
+    value: Any = Field(description="The folder, source, file extension, month (YYYY-MM, UTC), "
+                                   "metadata key or metadata value. Null: directly in the "
+                                   "folder, or without a value.")
+    documents: int
+
+
+class DocumentCountsResponse(BaseModel):
+    by: str
+    total: int = Field(description="Documents that match the filters.")
+    groups: List[DocumentGroup] = Field(description="Biggest first; months newest first.")
+    groups_total: int = Field(description="All the groups, also those past limit.")
+
+
 class UploadResult(BaseModel):
     file_name: str
     status: str = Field(description="indexed | created (not processed yet) | duplicate (the "

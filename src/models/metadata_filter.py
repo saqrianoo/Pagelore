@@ -48,7 +48,7 @@ def _is_scalar(value: Any) -> bool:
     return value is None or isinstance(value, (str, int, bool))
 
 
-def _check_key(key: Any) -> str:
+def check_key(key: Any) -> str:
     if not isinstance(key, str) or not _KEY.match(key):
         raise ValueError(f"Invalid metadata key {key!r}: 1-128 characters, not starting "
                          "with '$'.")
@@ -70,7 +70,7 @@ def validate_metadata(metadata: Any) -> Dict[str, Any]:
         raise ValueError(f"metadata has more than {MAX_METADATA_KEYS} keys.")
     cleaned = {}
     for key, value in metadata.items():
-        _check_key(key)
+        check_key(key)
         if isinstance(value, list):
             if len(value) > MAX_LIST_ITEMS:
                 raise ValueError(f"metadata '{key}': lists are limited to {MAX_LIST_ITEMS} "
@@ -142,7 +142,7 @@ def validate_metadata_filter(expression: Any) -> Dict[str, Any]:
                 raise ValueError(f"metadata filter: unknown operator '{key}' (use "
                                  f"{', '.join(LOGICAL_OPERATORS)} to combine filters).")
             else:
-                _check_key(key)
+                check_key(key)
                 check_condition(value, where)
 
     def check_condition(value: Any, where: str) -> None:

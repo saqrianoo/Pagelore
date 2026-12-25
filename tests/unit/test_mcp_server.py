@@ -25,7 +25,8 @@ def stub_api(total_projects=1, documents=()):
     async def record(request: Request):
         body = await request.json() if request.method == "POST" else None
         app.seen.append({"path": request.url.path, "headers": dict(request.headers),
-                         "query": dict(request.query_params), "body": body})
+                         "query": dict(request.query_params), "body": body,
+                         "query_list": request.query_params.multi_items()})
         return body
 
     @app.get("/api/v1/projects")
@@ -46,6 +47,19 @@ def stub_api(total_projects=1, documents=()):
                              "text": "Cairo is the capital.", "context": "Before. Cairo is "
                              "the capital. After.", "metadata": {"page": 4},
                              "citation": "guide.pdf, page 4"}]}
+
+    @app.get("/api/v1/projects/{project_id}/documents")
+    async def list_documents(project_id: int, request: Request):
+        await record(request)
+        return {"documents": list(documents), "total": len(documents), "page": 1,
+                "page_size": 50}
+
+    @app.get("/api/v1/projects/{project_id}/documents/counts")
+    async def count_documents(project_id: int, request: Request):
+        await record(request)
+        return {"by": request.query_params["by"], "total": 9, "groups_total": 5,
+                "groups": [{"value": "legal", "documents": 6},
+                           {"value": None, "documents": 3}]}
 
     @app.get("/api/v1/projects/{project_id}/documents/{document_id}")
     async def document(project_id: int, document_id: int, request: Request):
@@ -386,3 +400,48 @@ def test_tool_arguments_are_checked_before_the_api_is_called():
 
     run(app, scenario)
     assert app.seen == []
+
+
+def test_list_documents_passes_the_filters_and_keeps_entries_short():
+    plain = {"document_id": 1, "file_name": "a.txt", "external_id": "a.txt", "version": 1,
+             "status": "indexed", "source": "upload", "chunk_count": 2, "metadata": {}}
+    app = stub_api(documents=[
+        plain,
+        {**plain, "document_id": 2, "external_id": "hr/a.txt", "version": 3, "status": "failed",
+         "error": "Empty file."},
+        {**plain, "document_id": 3, "source": "url", "source_uri": "https://a.com/x",
+         "external_id": "https://a.com/x"}])
+
+    async def scenario(client):
+        listed = await client.call("list_documents", {
+            "project_id": 7, "folder": "hr", "file_extensions": ["pdf", "docx"],
+            "sources": ["upload"], "created_after": "2026-01-01", "metadata": {"team": "hr"}})
+        assert listed["total"] == 3
+        assert listed["documents"] == [
+            {"document_id": 1, "file_name": "a.txt", "source": "upload", "chunk_count": 2},
+            {"document_id": 2, "file_name": "a.txt", "source": "upload", "chunk_count": 2,
+             "external_id": "hr/a.txt", "version": 3, "status": "failed",
+             "error": "Empty file."},
+            {"document_id": 3, "file_name": "a.txt", "source": "url", "chunk_count": 2,
+             "source_uri": "https://a.com/x"}]
+        assert app.seen[-1]["query_list"] == [
+            ("page", "1"), ("page_size", "50"), ("folder", "hr"), ("file_extension", "pdf"),
+            ("file_extension", "docx"), ("source", "upload"), ("created_after", "2026-01-01"),
+            ("metadata", '{"team": "hr"}')]
+
+    run(app, scenario)
+
+
+def test_list_documents_counts():
+    app = stub_api()
+
+    async def scenario(client):
+        counted = await client.call("list_documents", {
+            "project_id": 7, "count_by": "metadata.team", "status": "indexed"})
+        assert counted == {"total": 9, "count_by": "metadata.team", "groups_not_shown": 3,
+                           "counts": [{"value": "legal", "documents": 6},
+                                      {"value": None, "documents": 3}]}
+        assert app.seen[-1]["path"].endswith("/documents/counts")
+        assert app.seen[-1]["query"] == {"by": "metadata.team", "status": "indexed"}
+
+    run(app, scenario)
