@@ -16,8 +16,11 @@ answer it. It runs with the app (started and stopped by its lifespan).
 """
 import contextvars
 import functools
+import json
 import logging
+import re
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
@@ -49,12 +52,18 @@ CREDENTIAL_HEADERS = ("authorization", "x-api-key")
 # the most POST /retrieve takes at once.
 MAX_SEARCH_PROJECTS = 20
 DEFAULT_MAX_CHARS = 20_000
+# search with short=true cuts each passage to about this much text.
+SHORT_CHARS = 300
 
 INSTRUCTIONS = """\
 Pagelore is a document search service. Its documents are grouped in projects.
 
 - list_projects shows the projects you can use; search finds the passages most
   relevant to a question, each with a citation (file, page, section).
+- For a question that needs several documents, search with short=true, a higher
+  top_k and max_per_document=1, then search again inside the documents that
+  matter (document_ids) for their full passages. Try other words when a
+  search misses.
 - Quote or cite the `citation` of the results you use. Read a whole document
   with read_document when the passages are not enough.
 - add_text and add_urls add documents (they need a key that may write).
@@ -238,6 +247,60 @@ def _upload_summary(body: dict) -> dict:
     return summary
 
 
+def _extract(text: str, query: str, length: int = SHORT_CHARS) -> str:
+    """The part of a passage (about ``length`` characters) that holds the
+    most words of the query, the rarer in the passage the better; its start
+    when it holds none. Words match on their first letters, so "refund"
+    finds "refunds"."""
+    text = " ".join(text.split())
+    if len(text) <= length:
+        return text
+    wanted = {word[:5] for word in re.findall(r"\w{3,}", query.lower())}
+    hits = [(match.start(), match.group().lower()[:5]) for match in re.finditer(r"\w{3,}", text)]
+    hits = [(at, word) for at, word in hits if word in wanted]
+    counts = Counter(word for _, word in hits)
+    lead = length // 6  # some text before the first match
+    start, best = 0, 0.0
+    for index, (at, _) in enumerate(hits):
+        words = set()
+        for position, word in hits[index:]:
+            if position >= at - lead + length:
+                break
+            words.add(word)
+        score = sum(1 / counts[word] for word in words)
+        if score > best:
+            start, best = max(0, at - lead), score
+    start = min(start, len(text) - length)
+    end = start + length
+    # Cut between words, unless the text has no spaces to cut at.
+    if start:
+        space = text.find(" ", start - 1, start + lead)
+        start = space + 1 if space >= 0 else start
+    if end < len(text):
+        space = text.rfind(" ", end - lead, end + 1)
+        end = space if space >= 0 else end
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def _short_result(result: dict, query: str) -> dict:
+    # The citation names the file, and the order gives the rank.
+    return {"score": round(result["score"], 4), "citation": result["citation"],
+            "text": _extract(result["text"], query),
+            "project_id": result["project_id"], "document_id": result["document_id"]}
+
+
+def _full_result(result: dict) -> dict:
+    return {"rank": result["rank"], "score": round(result["score"], 4),
+            "citation": result["citation"], "text": result.get("context") or result["text"],
+            "project_id": result["project_id"], "document_id": result["document_id"],
+            "file_name": result["file_name"], "chunk_id": result["chunk_id"]}
+
+
+def _found_document(document: dict) -> dict:
+    keys = ("document_id", "source", "source_uri", "created_at", "metadata")
+    return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
+
+
 def _section_heading(section: dict) -> str:
     parts = []
     for key, label in (("page", "Page"), ("slide", "Slide"), ("sheet", "Sheet")):
@@ -269,9 +332,19 @@ async def search(
         description=f"The projects to search; omit to search every project you can "
                           f"use (at most {MAX_SEARCH_PROJECTS}).")] = None,
     top_k: Annotated[int, Field(ge=1, le=50, description="Passages to return.")] = 5,
-    mode: Annotated[Optional[Literal["vector", "keyword", "hybrid"]], Field(
-        description="vector (meaning), keyword (exact words) or hybrid (both); "
-                          "omit for the server's default.")] = None,
+    mode: Annotated[Literal["vector", "keyword", "hybrid"], Field(
+        description="hybrid (meaning and exact words; usually finds the most), vector "
+                    "(meaning) or keyword (exact words, names, codes).")] = "hybrid",
+    rerank: Annotated[Optional[bool], Field(
+        description="Put the best matches in a more accurate order (slower; needs a reranker "
+                    "on the server). Omit for the server's default.")] = None,
+    short: Annotated[bool, Field(
+        description=f"Return about {SHORT_CHARS} characters of each passage, around the words "
+                    "of the query, to look through many results cheaply (ignores "
+                    "neighbors).")] = False,
+    max_per_document: Annotated[Optional[int], Field(
+        ge=1, description="At most this many passages from one document; 1 finds the most "
+                          "different documents.")] = None,
     neighbors: Annotated[int, Field(
         ge=0, le=10, description="Add this many chunks before and after each passage, for "
                                  "more context.")] = 0,
@@ -279,11 +352,24 @@ async def search(
         description="Only search these documents.")] = None,
     file_extensions: Annotated[Optional[List[str]], Field(
         description="Only search these file types, e.g. [\"pdf\", \"docx\"].")] = None,
+    sources: Annotated[Optional[List[Literal["upload", "text", "url", "s3"]]], Field(
+        description="Only search documents added this way.")] = None,
+    created_after: Annotated[Optional[str], Field(
+        description="Only documents added to Pagelore at or after this date or time (ISO "
+                    "8601).")] = None,
+    created_before: Annotated[Optional[str], Field(
+        description="Only documents added before this date or time.")] = None,
+    metadata: Annotated[Optional[Dict[str, Any]], Field(
+        description="Only documents whose metadata matches, e.g. {\"team\": \"legal\", "
+                    "\"year\": {\"$gte\": 2024}}. Operators: $eq $ne $in $nin $gt $gte $lt "
+                    "$lte $exists, $and $or $not. Results and list_documents show the "
+                    "metadata documents have.")] = None,
     user: UserIdArg = None,
     groups: GroupsArg = None,
 ) -> Dict[str, Any]:
     """Find the passages most relevant to a query, each with its citation
-    (file, page, section) and the document it comes from."""
+    (file, page, section) and the document it comes from. `documents` holds
+    each document's date, source and metadata."""
     if not project_ids:
         listed = await call_api("GET", "/api/v1/projects",
                                 params={"page": 1, "page_size": MAX_SEARCH_PROJECTS})
@@ -293,28 +379,27 @@ async def search(
         if listed["total"] > MAX_SEARCH_PROJECTS:
             raise ToolError(f"There are {listed['total']} projects; pass project_ids (at most "
                             f"{MAX_SEARCH_PROJECTS}, from list_projects).")
-    request: Dict[str, Any] = {"query": query, "project_ids": project_ids, "top_k": top_k,
-                               "neighbors": neighbors}
-    if mode is not None:
-        request["mode"] = mode
+    request: Dict[str, Any] = {"query": query, "project_ids": project_ids, "mode": mode,
+                               "top_k": top_k, "neighbors": 0 if short else neighbors}
+    request.update({k: v for k, v in (("rerank", rerank),
+                                      ("max_per_document", max_per_document))
+                    if v is not None})
     filters = {k: v for k, v in (("document_ids", document_ids),
-                                 ("file_extensions", file_extensions)) if v}
+                                 ("file_extensions", file_extensions), ("sources", sources),
+                                 ("created_after", created_after),
+                                 ("created_before", created_before),
+                                 ("metadata", metadata)) if v}
     if filters:
         request["filters"] = filters
     identity = _identity(user, groups)
     if identity:
         request["user"] = identity
     body = await call_api("POST", "/api/v1/retrieve", body=request)
-    results = []
-    for result in body["results"]:
-        results.append({
-            "rank": result["rank"], "score": round(result["score"], 4),
-            "citation": result["citation"],
-            "text": result.get("context") or result["text"],
-            "project_id": result["project_id"], "document_id": result["document_id"],
-            "file_name": result["file_name"], "chunk_id": result["chunk_id"],
-        })
+    results = [_short_result(result, query) if short else _full_result(result)
+               for result in body["results"]]
     answer: Dict[str, Any] = {"query": query, "mode": body.get("mode"), "results": results}
+    if body.get("documents") and not short:
+        answer["documents"] = [_found_document(d) for d in body["documents"]]
     if body.get("warnings"):
         answer["warnings"] = body["warnings"]
     return answer
@@ -426,6 +511,17 @@ TOOLS = (
 )
 
 
+def compact(function):
+    """The tool, answering with compact JSON. The SDK would indent it, which
+    costs the model tokens for nothing."""
+    @functools.wraps(function)
+    async def tool(*args, **kwargs) -> str:
+        return json.dumps(await function(*args, **kwargs), ensure_ascii=False,
+                          separators=(",", ":"))
+
+    return tool
+
+
 mcp_logger = logging.getLogger("pagelore.mcp")
 
 
@@ -468,6 +564,6 @@ def build_server(settings=None) -> MCPServer:
     for function, title, annotations in TOOLS:
         # Results as JSON text only: structured copies would double what the
         # model reads.
-        server.add_tool(observed(function), title=title, annotations=annotations,
+        server.add_tool(compact(observed(function)), title=title, annotations=annotations,
                         structured_output=False)
     return server

@@ -9,12 +9,13 @@ from controllers import Principal
 from mcp_client import mcp_client
 from models.enums import ApiKeyScopeEnum
 from routes import mcp_server
-from routes.mcp_server import MCP_PATH, MCPEndpoint, transport_security
+from routes.mcp_server import (MCP_PATH, SHORT_CHARS, MCPEndpoint, _extract,
+                               transport_security)
 
 KEYS = {"read-key": ApiKeyScopeEnum.READ, "write-key": ApiKeyScopeEnum.WRITE}
 
 
-def stub_api(total_projects=1):
+def stub_api(total_projects=1, documents=()):
     """An app with /mcp and stand-ins for the REST endpoints the tools call.
     ``app.seen`` records each REST request (path, headers, query, body)."""
     app = FastAPI()
@@ -37,7 +38,8 @@ def stub_api(total_projects=1):
     @app.post("/api/v1/retrieve")
     async def retrieve(request: Request):
         await record(request)
-        return {"query": "q", "mode": "hybrid", "project_ids": [7], "documents": [],
+        return {"query": "q", "mode": "hybrid", "project_ids": [7],
+                "documents": list(documents),
                 "stats": {}, "warnings": ["a warning"],
                 "results": [{"rank": 1, "score": 0.912345, "chunk_id": 3, "project_id": 7,
                              "document_id": 2, "file_name": "guide.pdf", "chunk_index": 0,
@@ -240,9 +242,96 @@ def test_search_every_project_and_short_results():
 
     run(app, scenario)
     assert [seen["path"] for seen in app.seen] == ["/api/v1/projects", "/api/v1/retrieve"]
-    assert app.seen[1]["body"] == {"query": "capital of Egypt", "project_ids": [7], "top_k": 5,
-                                   "neighbors": 1, "filters": {"file_extensions": ["pdf"]},
+    assert app.seen[1]["body"] == {"query": "capital of Egypt", "project_ids": [7],
+                                   "mode": "hybrid", "top_k": 5, "neighbors": 1,
+                                   "filters": {"file_extensions": ["pdf"]},
                                    "user": {"id": "u1", "groups": ["staff"]}}
+
+
+def test_search_passes_its_options_on():
+    app = stub_api()
+    options = {"mode": "vector", "rerank": True, "max_per_document": 1}
+    filters = {"document_ids": [2], "sources": ["url", "s3"], "created_after": "2026-01-01",
+               "created_before": "2026-02-01T10:00:00Z",
+               "metadata": {"year": {"$gte": 2024}, "$not": {"draft": True}}}
+
+    async def scenario(client):
+        await client.call("search", {"query": "x", "project_ids": [7], **options, **filters})
+        await client.call("search", {"query": "x", "project_ids": [7], "rerank": False})
+
+    run(app, scenario)
+    base = {"query": "x", "project_ids": [7], "mode": "hybrid", "top_k": 5, "neighbors": 0}
+    assert app.seen[0]["body"] == {**base, **options, "filters": filters}
+    assert app.seen[1]["body"] == {**base, "rerank": False}
+
+
+def test_search_shows_each_documents_date_source_and_metadata():
+    app = stub_api(documents=[{
+        "document_id": 2, "project_id": 7, "file_name": "guide.pdf", "source": "url",
+        "source_uri": "https://example.com/guide.pdf", "external_id": None, "version": 1,
+        "created_at": "2026-01-02T03:04:05Z", "metadata": {"team": "travel"},
+        "document_metadata": {"producer": "x"}, "hits": 1, "best_score": 0.9}])
+
+    async def scenario(client):
+        found = await client.call("search", {"query": "x"})
+        assert found["documents"] == [{
+            "document_id": 2, "source": "url", "source_uri": "https://example.com/guide.pdf",
+            "created_at": "2026-01-02T03:04:05Z", "metadata": {"team": "travel"}}]
+        assert "documents" not in await client.call("search", {"query": "x", "short": True})
+
+    run(app, scenario)
+
+
+def test_short_search_results():
+    app = stub_api()
+
+    async def scenario(client):
+        found = await client.call("search", {"query": "capital", "short": True, "neighbors": 2})
+        assert found["results"] == [{"score": 0.9123, "citation": "guide.pdf, page 4",
+                                     "text": "Cairo is the capital.", "project_id": 7,
+                                     "document_id": 2}]
+
+    run(app, scenario)
+    assert app.seen[-1]["body"]["neighbors"] == 0
+
+
+def test_extracts_show_the_words_of_the_query():
+    filler = "Nothing to see in this sentence. " * 40
+    text = f"{filler}The Refunds are paid within\n 14 days. {filler}"
+    extract = _extract(text, "when is a refund paid?")
+    assert "The Refunds are paid within 14 days." in extract
+    assert extract.startswith("…") and extract.endswith("…")
+    assert len(extract) <= SHORT_CHARS + 2
+    assert set(extract.strip("…").split()) <= set(text.split())  # no cut words
+
+    # The rarer word decides between two places.
+    text = f"paid paid. {filler} The refund. {filler} paid"
+    assert "refund" in _extract(text, "refund paid")
+
+    assert _extract("Short  text.", "refund") == "Short text."
+    assert _extract(filler, "refund").startswith("Nothing to see")
+    ending = _extract(f"{filler}last refund", "refund")
+    assert ending.endswith("last refund") and ending.startswith("…")
+
+
+def test_extracts_in_other_scripts():
+    filler = "هذه جملة عادية لا تفيد. " * 40
+    assert "الاسترداد خلال أسبوعين" in _extract(f"{filler}الاسترداد خلال أسبوعين. {filler}",
+                                                "متى يتم الاسترداد؟")
+    unspaced = _extract("返" * 1000, "返金")
+    assert unspaced == "返" * SHORT_CHARS + "…"
+
+
+def test_results_are_compact_json():
+    app = stub_api()
+
+    async def scenario(client):
+        result = await client.call_raw("search", {"query": "القاهرة"})
+        text = result["content"][0]["text"]
+        assert "\n" not in text and '"query":"القاهرة"' in text
+        assert result.get("structuredContent") is None
+
+    run(app, scenario)
 
 
 def test_search_asks_for_projects_when_there_are_many():
@@ -292,6 +381,8 @@ def test_tool_arguments_are_checked_before_the_api_is_called():
     async def scenario(client):
         await client.error("search", {"query": ""})
         await client.error("search", {"query": "x", "top_k": 500})
+        await client.error("search", {"query": "x", "max_per_document": 0})
+        await client.error("search", {"query": "x", "sources": ["email"]})
 
     run(app, scenario)
     assert app.seen == []
