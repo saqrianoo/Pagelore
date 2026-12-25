@@ -115,3 +115,33 @@ def test_qdrant_hnsw_ef(tmp_path):
         assert (params and params.hnsw_ef) == hnsw_ef
     with pytest.raises(ValueError, match="QDRANT_HNSW_EF"):
         QdrantDBProvider("cosine", url="http://qdrant.test", hnsw_ef=0)
+
+
+def test_qdrant_quantization():
+    from stores.vectordb.providers.QdrantDBProvider import QdrantDBProvider
+
+    class Client:
+        def collection_exists(self, collection_name):
+            return False
+
+        def create_payload_index(self, **kwargs):
+            pass
+
+        def create_collection(self, **kwargs):
+            self.vectors = kwargs["vectors_config"]
+
+    for bits in (None, 1, 2, 4, 8):
+        store = QdrantDBProvider("cosine", url="http://qdrant.test", quantization_bits=bits)
+        store.client = Client()
+        assert store.create_collection("c", 4)
+        vectors = store.client.vectors
+        if bits is None:
+            assert vectors.quantization_config is None and store.search_params is None
+            continue
+        # Compressed in memory, originals on disk and used for the final order.
+        assert vectors.on_disk and vectors.quantization_config.turbo.always_ram
+        assert vectors.quantization_config.turbo.bits == f"bits{bits}"
+        assert store.search_params.quantization.rescore
+        assert store.search_params.quantization.oversampling > 1
+    with pytest.raises(ValueError, match="QDRANT_QUANTIZATION_BITS"):
+        QdrantDBProvider("cosine", url="http://qdrant.test", quantization_bits=3)

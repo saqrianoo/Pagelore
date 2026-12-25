@@ -111,6 +111,13 @@ Recall@10, in percent (how many of the right documents are in the first 10):
   `BAAI/bge-reranker-v2-m3` (568 million parameters). On the English
   development questions it found 78 to 79, where gte found 80 to 83. We have
   not measured it on Arabic.
+- These numbers used the embedding model `BAAI/bge-small-en-v1.5`. With
+  `google/embeddinggemma-2` on the same 282 questions, hybrid search found
+  71.4 and the setup of the last row **80.5**. On HotpotQA, gte with 100
+  candidates found 94.2.
+- With that model MiniLM no longer helped: on the development questions
+  hybrid search found 73.2 alone, 71.2 with MiniLM and 81.7 with gte. With a
+  strong embedding model, use a strong reranker or none.
 - Without a reranker, keep `alpha` at 0.5: on HotpotQA, 0.4 found 85.4 instead
   of 86.7.
 
