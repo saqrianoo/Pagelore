@@ -36,6 +36,7 @@ so any replica can answer it.
 | `max_per_document` | no limit | At most this many passages from one document |
 | `neighbors` | `0` | Add this many chunks before and after each passage. Ignored with `short` |
 | `document_ids`, `file_extensions`, `sources` | all | Only these documents, file types, or sources (`upload`, `text`, `url`, `s3`) |
+| `folder` | all | Only documents below this [folder](reference/api/documents.md#folders), at any depth |
 | `created_after`, `created_before` | any time | When the document was added to Pagelore, as an ISO 8601 date or time |
 | `metadata` | none | A [metadata filter](retrieval/index.md#filters), e.g. `{"team": "legal", "year": {"$gte": 2024}}` |
 | `user`, `groups` | none | Only what this user or these groups may see |
@@ -73,7 +74,7 @@ the `total`:
 | `user`, `groups` | none | Only what this user or these groups may see |
 
 An agent that does not know a project can start with `count_by: "folder"` or
-`count_by: "metadata"`, then filter by what it finds. To save tokens, a
+`count_by: "metadata"`, then list or `search` only what it finds. To save tokens, a
 listed document leaves out its `status` when it is indexed, its `version`
 when it is the first, and its `external_id` when it repeats the name or URL.
 

@@ -54,6 +54,10 @@ class RetrievalFiltersModel(BaseModel):
                                                                  max_length=2048)]]] = Field(
         None, min_length=1, max_length=1000, description="Documents with these external_ids "
                                                          "(e.g. URLs).")
+    folder: Optional[str] = Field(
+        None, max_length=2048, description="Documents below this folder, at any depth: a path "
+                                           "their external_id starts with, e.g. "
+                                           "s3://bucket/contracts.")
 
     @field_validator("metadata")
     @classmethod

@@ -113,6 +113,13 @@ def _folder_prefix(folder: Optional[str]) -> str:
     return f"{folder}/" if folder else ""
 
 
+def _in_folder(folder: Optional[str]) -> list:
+    """The condition for documents below a folder, at any depth; none for
+    the top folder."""
+    prefix = _folder_prefix(folder)
+    return [_document_key().startswith(prefix, autoescape=True)] if prefix else []
+
+
 @dataclass
 class DocumentFilters:
     """Which of a project's documents to list or count; every condition
@@ -156,9 +163,7 @@ class DocumentFilters:
             where.append(Document.created_at >= self.created_after)
         if self.created_before is not None:
             where.append(Document.created_at < self.created_before)
-        prefix = _folder_prefix(self.folder)
-        if prefix:
-            where.append(_document_key().startswith(prefix, autoescape=True))
+        where += _in_folder(self.folder)
         if self.metadata:
             where.append(metadata_filter_condition(self.metadata))
         return where
@@ -394,6 +399,7 @@ class DocumentModel(BaseDataModel):
                                 metadata: Optional[dict] = None,
                                 sources: Optional[Sequence[str]] = None,
                                 external_ids: Optional[Sequence[str]] = None,
+                                folder: Optional[str] = None,
                                 principals: Optional[Sequence[str]] = None) -> List[int]:
         """Ids of the projects' documents that match every given condition
         (``file_extensions`` without the dot, lower case; ``metadata`` a
@@ -418,6 +424,7 @@ class DocumentModel(BaseDataModel):
             where.append(Document.source.in_(list(sources)))
         if external_ids is not None:
             where.append(or_(*[_external_id_is(e) for e in external_ids]))
+        where += _in_folder(folder)
         with self.db_client() as session:
             return list(session.execute(
                 select(Document.document_id).where(*where).order_by(Document.document_id)

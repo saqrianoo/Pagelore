@@ -265,7 +265,8 @@ def test_search_every_project_and_short_results():
 def test_search_passes_its_options_on():
     app = stub_api()
     options = {"mode": "vector", "rerank": True, "max_per_document": 1}
-    filters = {"document_ids": [2], "sources": ["url", "s3"], "created_after": "2026-01-01",
+    filters = {"document_ids": [2], "folder": "s3://acme/legal", "sources": ["url", "s3"],
+               "created_after": "2026-01-01",
                "created_before": "2026-02-01T10:00:00Z",
                "metadata": {"year": {"$gte": 2024}, "$not": {"draft": True}}}
 

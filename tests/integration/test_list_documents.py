@@ -122,6 +122,23 @@ def test_errors(api, corpus):
     assert api.client.get(url, params={"source": "ftp"}).status_code == 422
 
 
+def test_search_in_a_folder(api, corpus):
+    def found(**filters):
+        response = api.retrieve(corpus, query="document", top_k=20, filters=filters, **options)
+        return {r["file_name"] for r in response["results"]}
+
+    for mode in ("vector", "keyword", "hybrid"):
+        options = {"mode": mode}
+        assert found(folder="s3://acme/legal") == {"lease.txt", "nda.txt"}
+        assert found(folder="s3://acme/legal/") == {"lease.txt", "nda.txt"}
+        assert found(folder="s3://acme/leg") == set()
+        assert found(folder="100%_real") == {"a.md"}
+        assert found(folder="s3://acme", metadata={"year": 2026}) == {"nda.txt"}
+        assert len(found(folder="/")) == len(DOCUMENTS)
+        options["user"] = {"id": "bob"}
+        assert found(folder="s3://acme") == {"lease.txt", "nda.txt"}  # not ana's readme
+
+
 def test_search_with_mixed_date_formats(api, corpus):
     response = api.retrieve(corpus, query="document", top_k=20, filters={
         "created_after": "2026-04-01", "created_before": "2026-04-03T00:00:00Z"})
@@ -141,6 +158,10 @@ def test_mcp_tool(api, corpus):
                 "metadata": {"team": "legal"}, "sources": ["text"],
                 "created_after": "2026-04-01"})
             assert [d["external_id"] for d in listed["documents"]] == ["s3://acme/legal/nda.txt"]
+            found = await client.call("search", {"query": "document", "top_k": 20,
+                                                 "project_ids": [corpus],
+                                                 "folder": "s3://acme/legal"})
+            assert {r["file_name"] for r in found["results"]} == {"lease.txt", "nda.txt"}
             assert "by must be one of" in await client.error(
                 "list_documents", {"project_id": corpus, "count_by": "size"})
     anyio.run(main)

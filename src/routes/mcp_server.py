@@ -211,6 +211,10 @@ UserIdArg = Annotated[Optional[str], Field(
 GroupsArg = Annotated[Optional[List[str]], Field(
     description="Only use the documents these groups may see.")]
 
+FolderArg = Annotated[Optional[str], Field(
+    max_length=2048, description="Only documents below this folder, e.g. "
+                                 "\"s3://bucket/contracts\" (list_documents with "
+                                 "count_by=folder shows the folders).")]
 FileExtensionsArg = Annotated[Optional[List[str]], Field(
     description="Only these file types, e.g. [\"pdf\", \"docx\"].")]
 SourcesArg = Annotated[Optional[List[Literal["upload", "text", "url", "s3"]]], Field(
@@ -378,6 +382,7 @@ async def search(
                                  "more context.")] = 0,
     document_ids: Annotated[Optional[List[int]], Field(
         description="Only search these documents.")] = None,
+    folder: FolderArg = None,
     file_extensions: FileExtensionsArg = None,
     sources: SourcesArg = None,
     created_after: CreatedAfterArg = None,
@@ -403,7 +408,7 @@ async def search(
     request.update({k: v for k, v in (("rerank", rerank),
                                       ("max_per_document", max_per_document))
                     if v is not None})
-    filters = {k: v for k, v in (("document_ids", document_ids),
+    filters = {k: v for k, v in (("document_ids", document_ids), ("folder", folder),
                                  ("file_extensions", file_extensions), ("sources", sources),
                                  ("created_after", created_after),
                                  ("created_before", created_before),
@@ -431,9 +436,7 @@ async def list_documents(
         description="Count the documents instead of listing them, by: folder (the folders "
                     "directly below `folder`), source, file_extension, month (added in), "
                     "metadata (the keys in use) or metadata.<key> (its values).")] = None,
-    folder: Annotated[Optional[str], Field(
-        max_length=2048, description="Only documents below this folder, e.g. "
-                                     "\"s3://bucket/contracts\" (from count_by=folder).")] = None,
+    folder: FolderArg = None,
     file_extensions: FileExtensionsArg = None,
     sources: SourcesArg = None,
     created_after: CreatedAfterArg = None,

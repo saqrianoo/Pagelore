@@ -80,13 +80,15 @@ class RetrievalFilters:
     metadata: Optional[dict] = None
     sources: Optional[List[str]] = None
     external_ids: Optional[List[str]] = None
+    # Documents whose external_id is a path below it.
+    folder: Optional[str] = None
 
     @property
     def filters_documents(self) -> bool:
         return any(value is not None for value in (
             self.document_ids, self.file_extensions, self.created_after,
             self.created_before, self.sources, self.external_ids)) or \
-            bool(self.exclude_document_ids) or bool(self.metadata)
+            bool(self.exclude_document_ids) or bool(self.metadata) or bool(self.folder)
 
     @property
     def filters_pages(self) -> bool:
@@ -885,6 +887,7 @@ class RetrievalController(BaseController):
                     metadata=filters.metadata,
                     sources=filters.sources,
                     external_ids=filters.external_ids,
+                    folder=filters.folder,
                     principals=principals,
                 ))
                 if not allowed:
