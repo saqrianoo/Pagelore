@@ -24,12 +24,36 @@ so any replica can answer it.
 | `add_urls` | Import web pages or files from URLs; `background` for whole sites | `write` |
 | `get_job` | The progress of a background import | `read` |
 
-`search` takes the main retrieval options: `top_k`, `mode` (`vector`,
-`keyword` or `hybrid`), `neighbors` (surrounding text), and `document_ids` /
-`file_extensions` filters. Results are JSON text with `citation`, `text`,
-`score` and the document's ids. For everything else (reranking, query
-transformations, the knowledge graph, metadata filters), use the
-[REST API](reference/api/retrieval.md).
+### Search options
+
+| Option | Default | |
+|---|---|---|
+| `project_ids` | every project | The projects to search (up to 20) |
+| `top_k` | `5` | Passages to return, up to 50 |
+| `mode` | `hybrid` | `vector` (meaning), `keyword` (exact words) or `hybrid` (both). The REST API's default is `vector` |
+| `rerank` | the server's `RERANK_BY_DEFAULT` | `true` puts the best matches in a more accurate order. Needs a [reranker](retrieval/reranking.md) on the server |
+| `short` | `false` | Return about 300 characters of each passage, around the words of the query |
+| `max_per_document` | no limit | At most this many passages from one document |
+| `neighbors` | `0` | Add this many chunks before and after each passage. Ignored with `short` |
+| `document_ids`, `file_extensions`, `sources` | all | Only these documents, file types, or sources (`upload`, `text`, `url`, `s3`) |
+| `created_after`, `created_before` | any time | When the document was added to Pagelore, as an ISO 8601 date or time |
+| `metadata` | none | A [metadata filter](retrieval/index.md#filters), e.g. `{"team": "legal", "year": {"$gte": 2024}}` |
+| `user`, `groups` | none | Only what this user or these groups may see |
+
+Results are compact JSON text. Each has its `citation`, `text`, `score` and
+ids, and `documents` lists the date, source and metadata of every document
+found.
+
+For a question that needs several documents, an agent can look wide first and
+then read closely:
+
+1. `search` with `short: true`, `top_k: 20` and `max_per_document: 1` shows 20
+   different documents for few tokens.
+2. `search` again with the `document_ids` that matter returns their full
+   passages, or `read_document` returns a whole document.
+
+For query transformations, the knowledge graph and fine-tuning (`alpha`,
+`rerank_candidates`, ...), use the [REST API](reference/api/retrieval.md).
 
 ## Authentication
 

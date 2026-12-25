@@ -4,6 +4,7 @@ import json
 
 import anyio
 import pytest
+from sqlalchemy import text
 
 from mcp_client import mcp_client
 
@@ -140,6 +141,68 @@ def test_with_authentication(api, keys):
 
     # With a key required, any host name may be used.
     run(api.env.app, scenario, base_url="http://pagelore.example.com")
+
+
+def test_search_options(api, make_reranker):
+    project_id = api.create_project("shop")["project_id"]
+    items = [{"text": " ".join(f"Refund rule {n}: parcels sent back in week {n} are paid."
+                               for n in range(200)),
+              "file_name": "rules.txt", "metadata": {"team": "sales", "year": 2023}},
+             {"text": "A refund is paid within 14 days.", "file_name": "new.txt",
+              "metadata": {"team": "sales", "year": 2026}},
+             {"text": "The engine needs oil; no refund for that.", "file_name": "engine.txt"}]
+    for item in items:
+        response = api.client.post(f"{V1}/projects/{project_id}/documents/text",
+                                   json={"items": [item]})
+        assert response.status_code == 200, response.text
+    api.upload_one(project_id, raw=("upload.txt", b"Uploaded: how a refund is paid."))
+    with api.env.engine.begin() as connection:
+        connection.execute(text("UPDATE documents SET created_at = '2020-05-01' "
+                                "WHERE file_name = 'rules.txt'"))
+
+    async def scenario(client):
+        async def search(**options):
+            return await client.call("search", {"query": "refund paid", "mode": "hybrid",
+                                                "top_k": 10, **options})
+
+        def files(found):
+            return {r["file_name"] for r in found["results"]}
+
+        everything = await search()
+        names = [r["file_name"] for r in everything["results"]]
+        assert names.count("rules.txt") > 1
+        documents = {d["document_id"]: d for d in everything["documents"]}
+        assert set(documents) == {r["document_id"] for r in everything["results"]}
+        assert {"team": "sales", "year": 2026} in [d.get("metadata")
+                                                   for d in documents.values()]
+
+        one_each = await search(max_per_document=1)
+        assert len(one_each["results"]) == len(files(one_each)) == 4
+        assert files(await search(sources=["upload"])) == {"upload.txt"}
+        assert files(await search(created_before="2021-01-01")) == {"rules.txt"}
+        assert files(await search(created_after="2021-01-01T00:00:00Z",
+                                  sources=["text"])) == {"new.txt", "engine.txt"}
+        assert files(await search(metadata={"team": "sales",
+                                            "year": {"$gte": 2024}})) == {"new.txt"}
+
+        short = await search(short=True)
+        assert all(len(r["text"]) <= 302 and "efund" in r["text"] for r in short["results"])
+        assert len(json.dumps(short)) < len(json.dumps(everything)) / 2
+
+        # Mistakes come back in words the agent can act on.
+        failed = await client.error("search", {"query": "x", "created_after": "last week"})
+        assert "422: filters.created_after" in failed
+        failed = await client.error("search", {"query": "x", "metadata": {"a": {"$like": "b"}}})
+        assert "422: filters.metadata" in failed
+        failed = await client.error("search", {"query": "x", "rerank": True})
+        assert "409: No reranker is configured" in failed
+
+        api.env.app.state.reranker_client = make_reranker(
+            lambda query, text: 0.9 if "engine" in text.lower() else 0.1)
+        reranked = await search(rerank=True)
+        assert reranked["results"][0]["file_name"] == "engine.txt"
+
+    run(api.env.app, scenario)
 
 
 def test_tool_results_are_json_text(api):
