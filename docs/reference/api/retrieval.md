@@ -142,6 +142,7 @@ list matches any of its items. Unknown fields are refused.
 | `metadata` | object | a [metadata filter](common.md#metadata-filters) | Documents whose metadata matches |
 | `sources` | list of strings | at least 1 of `upload`, `text`, `url`, `s3` | Documents from these sources |
 | `external_ids` | list of strings | 1 to 1000, each 1 to 2048 characters | Documents with these `external_id`s, such as URLs |
+| `folder` | string | up to 2048 characters | Documents below this [folder](documents.md#folders), at any depth, such as `s3://acme-docs/contracts` |
 
 ### Rules
 

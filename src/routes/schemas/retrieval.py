@@ -7,6 +7,7 @@ from pydantic import (BaseModel, ConfigDict, Field, StringConstraints, field_val
 from controllers.RetrievalController import (DEFAULT_RRF_K, MAX_CANDIDATES,
                                              MAX_RERANK_CANDIDATES, RetrievalFilters,
                                              RetrievalOptions)
+from models.DocumentModel import created_range
 from models.metadata_filter import validate_metadata_filter
 from stores.llm.query_transform import (DEFAULT_HYPOTHETICAL_DOCUMENTS,
                                         DEFAULT_MAX_SUB_QUESTIONS, DEFAULT_VARIANTS,
@@ -53,6 +54,10 @@ class RetrievalFiltersModel(BaseModel):
                                                                  max_length=2048)]]] = Field(
         None, min_length=1, max_length=1000, description="Documents with these external_ids "
                                                          "(e.g. URLs).")
+    folder: Optional[str] = Field(
+        None, max_length=2048, description="Documents below this folder, at any depth: a path "
+                                           "their external_id starts with, e.g. "
+                                           "s3://bucket/contracts.")
 
     @field_validator("metadata")
     @classmethod
@@ -74,9 +79,8 @@ class RetrievalFiltersModel(BaseModel):
         if self.page_from is not None and self.page_to is not None and \
                 self.page_from > self.page_to:
             raise ValueError("page_from must not be greater than page_to.")
-        if self.created_after is not None and self.created_before is not None and \
-                self.created_after >= self.created_before:
-            raise ValueError("created_after must be earlier than created_before.")
+        self.created_after, self.created_before = created_range(self.created_after,
+                                                                self.created_before)
         return self
 
     def to_filters(self) -> RetrievalFilters:

@@ -64,6 +64,8 @@ Pagelore is a document search service. Its documents are grouped in projects.
   top_k and max_per_document=1, then search again inside the documents that
   matter (document_ids) for their full passages. Try other words when a
   search misses.
+- list_documents lists or counts every document of a kind (folder, type,
+  source, date, metadata), for "all" and "how many" questions.
 - Quote or cite the `citation` of the results you use. Read a whole document
   with read_document when the passages are not enough.
 - add_text and add_urls add documents (they need a key that may write).
@@ -209,6 +211,23 @@ UserIdArg = Annotated[Optional[str], Field(
 GroupsArg = Annotated[Optional[List[str]], Field(
     description="Only use the documents these groups may see.")]
 
+FolderArg = Annotated[Optional[str], Field(
+    max_length=2048, description="Only documents below this folder, e.g. "
+                                 "\"s3://bucket/contracts\" (list_documents with "
+                                 "count_by=folder shows the folders).")]
+FileExtensionsArg = Annotated[Optional[List[str]], Field(
+    description="Only these file types, e.g. [\"pdf\", \"docx\"].")]
+SourcesArg = Annotated[Optional[List[Literal["upload", "text", "url", "s3"]]], Field(
+    description="Only documents added this way.")]
+CreatedAfterArg = Annotated[Optional[str], Field(
+    description="Only documents added to Pagelore at or after this date or time (ISO 8601).")]
+CreatedBeforeArg = Annotated[Optional[str], Field(
+    description="Only documents added before this date or time.")]
+MetadataArg = Annotated[Optional[Dict[str, Any]], Field(
+    description="Only documents whose metadata matches, e.g. {\"team\": \"legal\", \"year\": "
+                "{\"$gte\": 2024}}. Operators: $eq $ne $in $nin $gt $gte $lt $lte $exists, $and "
+                "$or $not. list_documents with count_by=metadata shows the keys in use.")]
+
 
 def _identity(user: Optional[str], groups: Optional[List[str]]) -> Optional[dict]:
     if user is None and not groups:
@@ -224,6 +243,19 @@ def _document_summary(document: dict) -> dict:
     keys = ("document_id", "file_name", "status", "source", "source_uri", "external_id",
             "version", "chunk_count", "metadata", "error", "created_at")
     return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
+
+
+def _listed_document(document: dict) -> dict:
+    """A short entry, since a list can be long: without what says nothing
+    new (a first version, a key that repeats the name)."""
+    summary = _document_summary(document)
+    if summary.get("status") == "indexed":
+        del summary["status"]
+    if summary.get("version") == 1:
+        del summary["version"]
+    if summary.get("external_id") in (summary.get("file_name"), summary.get("source_uri")):
+        summary.pop("external_id", None)
+    return summary
 
 
 def _upload_summary(body: dict) -> dict:
@@ -350,20 +382,12 @@ async def search(
                                  "more context.")] = 0,
     document_ids: Annotated[Optional[List[int]], Field(
         description="Only search these documents.")] = None,
-    file_extensions: Annotated[Optional[List[str]], Field(
-        description="Only search these file types, e.g. [\"pdf\", \"docx\"].")] = None,
-    sources: Annotated[Optional[List[Literal["upload", "text", "url", "s3"]]], Field(
-        description="Only search documents added this way.")] = None,
-    created_after: Annotated[Optional[str], Field(
-        description="Only documents added to Pagelore at or after this date or time (ISO "
-                    "8601).")] = None,
-    created_before: Annotated[Optional[str], Field(
-        description="Only documents added before this date or time.")] = None,
-    metadata: Annotated[Optional[Dict[str, Any]], Field(
-        description="Only documents whose metadata matches, e.g. {\"team\": \"legal\", "
-                    "\"year\": {\"$gte\": 2024}}. Operators: $eq $ne $in $nin $gt $gte $lt "
-                    "$lte $exists, $and $or $not. Results and list_documents show the "
-                    "metadata documents have.")] = None,
+    folder: FolderArg = None,
+    file_extensions: FileExtensionsArg = None,
+    sources: SourcesArg = None,
+    created_after: CreatedAfterArg = None,
+    created_before: CreatedBeforeArg = None,
+    metadata: MetadataArg = None,
     user: UserIdArg = None,
     groups: GroupsArg = None,
 ) -> Dict[str, Any]:
@@ -384,7 +408,7 @@ async def search(
     request.update({k: v for k, v in (("rerank", rerank),
                                       ("max_per_document", max_per_document))
                     if v is not None})
-    filters = {k: v for k, v in (("document_ids", document_ids),
+    filters = {k: v for k, v in (("document_ids", document_ids), ("folder", folder),
                                  ("file_extensions", file_extensions), ("sources", sources),
                                  ("created_after", created_after),
                                  ("created_before", created_before),
@@ -407,18 +431,42 @@ async def search(
 
 async def list_documents(
     project_id: ProjectId,
-    page: Annotated[int, Field(ge=1)] = 1,
-    page_size: Annotated[int, Field(ge=1, le=100)] = 50,
+    count_by: Annotated[Optional[str], Field(
+        max_length=140,
+        description="Count the documents instead of listing them, by: folder (the folders "
+                    "directly below `folder`), source, file_extension, month (added in), "
+                    "metadata (the keys in use) or metadata.<key> (its values).")] = None,
+    folder: FolderArg = None,
+    file_extensions: FileExtensionsArg = None,
+    sources: SourcesArg = None,
+    created_after: CreatedAfterArg = None,
+    created_before: CreatedBeforeArg = None,
+    metadata: MetadataArg = None,
     status: Annotated[Optional[Literal["pending", "processing", "indexed", "failed"]], Field(
         description="Only documents with this status.")] = None,
+    page: Annotated[int, Field(ge=1)] = 1,
+    page_size: Annotated[int, Field(ge=1, le=100)] = 50,
     user: UserIdArg = None,
     groups: GroupsArg = None,
 ) -> Dict[str, Any]:
-    """A project's documents, newest first."""
-    body = await call_api("GET", f"/api/v1/projects/{project_id}/documents",
-                          params={"page": page, "page_size": page_size, "status": status,
-                                  **_as_params(user, groups)})
-    return {"documents": [_document_summary(d) for d in body["documents"]],
+    """Every document of a project that matches the filters, newest first,
+    with the total; or how many there are of each kind (count_by). Use it
+    for "all", "every" and "how many" questions, where search only finds the
+    best matches."""
+    path = f"/api/v1/projects/{project_id}/documents"
+    params = {"folder": folder or None, "file_extension": file_extensions or None,
+              "source": sources or None, "created_after": created_after or None,
+              "created_before": created_before or None, "status": status,
+              "metadata": json.dumps(metadata) if metadata else None,
+              **_as_params(user, groups)}
+    if count_by is not None:
+        body = await call_api("GET", f"{path}/counts", params={"by": count_by, **params})
+        answer = {"total": body["total"], "count_by": count_by, "counts": body["groups"]}
+        if body["groups_total"] > len(body["groups"]):
+            answer["groups_not_shown"] = body["groups_total"] - len(body["groups"])
+        return answer
+    body = await call_api("GET", path, params={"page": page, "page_size": page_size, **params})
+    return {"documents": [_listed_document(d) for d in body["documents"]],
             "total": body["total"], "page": body["page"]}
 
 

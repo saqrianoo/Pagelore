@@ -1,9 +1,11 @@
 import hashlib
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, func, not_, or_, select, text
+from sqlalchemy import (Text, and_, case, column, func, literal, literal_column, not_, or_, select,
+                        text, true)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 
@@ -12,7 +14,7 @@ from .JobModel import current_job_id
 from .access import Access
 from .db_schemes import Document
 from .enums import DocumentSourceEnum, DocumentStatusEnum, OnConflictEnum
-from .metadata_filter import metadata_filter_condition, validate_metadata
+from .metadata_filter import check_key, metadata_filter_condition, validate_metadata
 
 # Fields ``update_document`` may change.
 UPDATABLE_FIELDS = ("status", "error", "loader", "document_metadata", "sections",
@@ -86,6 +88,128 @@ def _stale_condition(current_collection_id: Optional[int]):
         return indexed
     return and_(indexed, or_(Document.collection_id.is_(None),
                              Document.collection_id != current_collection_id))
+
+
+def created_range(after: Optional[datetime], before: Optional[datetime]
+                  ) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """Both ends of a creation date filter, checked. One without a time zone
+    is in UTC."""
+    after, before = (value.replace(tzinfo=timezone.utc)
+                     if value is not None and value.tzinfo is None else value
+                     for value in (after, before))
+    if after is not None and before is not None and after >= before:
+        raise ValueError("created_after must be earlier than created_before.")
+    return after, before
+
+
+def _document_key():
+    """What names a document's place: its external_id (a path, URL or
+    ``s3://`` URI), or else its file name."""
+    return func.coalesce(Document.external_id, Document.file_name)
+
+
+def _folder_prefix(folder: Optional[str]) -> str:
+    folder = (folder or "").rstrip("/")
+    return f"{folder}/" if folder else ""
+
+
+def _in_folder(folder: Optional[str]) -> list:
+    """The condition for documents below a folder, at any depth; none for
+    the top folder."""
+    prefix = _folder_prefix(folder)
+    return [_document_key().startswith(prefix, autoescape=True)] if prefix else []
+
+
+@dataclass
+class DocumentFilters:
+    """Which of a project's documents to list or count; every condition
+    given must hold.
+
+    ``stale`` is being indexed into another collection than
+    ``current_collection_id`` (True) or not (False). ``file_extensions``
+    are without the dot, lower case. ``folder`` holds the documents whose
+    key (``external_id``) is a path below it, at any depth. ``metadata`` is
+    a validated metadata filter, and ``principals`` (a restricted caller's)
+    keeps the documents it may see."""
+
+    status: Optional[str] = None
+    stale: Optional[bool] = None
+    current_collection_id: Optional[int] = None
+    sources: Optional[Sequence[str]] = None
+    external_id: Optional[str] = None
+    file_extensions: Optional[Sequence[str]] = None
+    created_after: Optional[datetime] = None
+    created_before: Optional[datetime] = None
+    folder: Optional[str] = None
+    metadata: Optional[dict] = None
+    principals: Optional[Sequence[str]] = None
+
+    def conditions(self, project_id: int) -> list:
+        where = [Document.project_id == project_id]
+        if self.principals is not None:
+            where.append(visible_to(self.principals))
+        if self.status is not None:
+            where.append(Document.status == self.status)
+        if self.stale is not None:
+            condition = _stale_condition(self.current_collection_id)
+            where.append(condition if self.stale else not_(condition))
+        if self.sources:
+            where.append(Document.source.in_(list(self.sources)))
+        if self.external_id is not None:
+            where.append(_external_id_is(self.external_id))
+        if self.file_extensions:
+            where.append(_file_type().in_(list(self.file_extensions)))
+        if self.created_after is not None:
+            where.append(Document.created_at >= self.created_after)
+        if self.created_before is not None:
+            where.append(Document.created_at < self.created_before)
+        where += _in_folder(self.folder)
+        if self.metadata:
+            where.append(metadata_filter_condition(self.metadata))
+        return where
+
+
+# What documents can be counted by, besides ``metadata.<key>``.
+COUNT_BY = ("folder", "source", "file_extension", "month", "metadata")
+METADATA_PREFIX = "metadata."
+# The first folder of a path: "a" of "a/b/c.pdf", "https://host" of a URL.
+_FIRST_FOLDER = r"^((?:[A-Za-z][A-Za-z0-9+.-]*://|/)?[^/]+)/"
+
+
+def _file_type():
+    return func.lower(func.ltrim(Document.file_extension, "."))
+
+
+def _count_values(by: str, folder: Optional[str]):
+    """SELECT value, document_id for each document (a WHERE is added later)."""
+    if by == "folder":
+        prefix = _folder_prefix(folder)
+        # NULL for a document directly in the folder.
+        value = literal(prefix, Text) + func.substring(
+            func.substr(_document_key(), len(prefix) + 1), _FIRST_FOLDER)
+    elif by == "source":
+        value = Document.source
+    elif by == "file_extension":
+        value = func.nullif(_file_type(), "")
+    elif by == "month":
+        value = func.to_char(func.timezone("UTC", Document.created_at), "YYYY-MM")
+    elif by == "metadata":  # the keys in use
+        keys = func.jsonb_object_keys(Document.user_metadata).table_valued(
+            "value").render_derived().lateral()
+        return select(keys.c.value, Document.document_id).join(keys, true())
+    elif by.startswith(METADATA_PREFIX):
+        element = Document.user_metadata[check_key(by[len(METADATA_PREFIX):])]
+        items = func.jsonb_array_elements(
+            case((func.jsonb_typeof(element) == "array", element),
+                 else_=func.jsonb_build_array(element))
+        ).table_valued(column("value", JSONB)).lateral()
+        # NULL without the key, or when it holds null or an empty list.
+        value = func.nullif(items.c.value, literal_column("'null'::jsonb"), type_=JSONB)
+        return select(value.label("value"), Document.document_id).join(
+            items, true(), isouter=True)
+    else:
+        raise ValueError(f"by must be one of {', '.join(COUNT_BY)} or metadata.<key>.")
+    return select(value.label("value"), Document.document_id)
 
 
 class DocumentModel(BaseDataModel):
@@ -194,32 +318,11 @@ class DocumentModel(BaseDataModel):
             ).scalar_one_or_none()
 
     def list_documents(self, project_id: int, page: int = 1, page_size: int = 50,
-                             status: Optional[str] = None, stale: Optional[bool] = None,
-                             current_collection_id: Optional[int] = None,
-                             source: Optional[str] = None, external_id: Optional[str] = None,
-                             metadata: Optional[dict] = None,
-                             principals: Optional[Sequence[str]] = None
+                             filters: Optional[DocumentFilters] = None
                              ) -> Tuple[List[Document], int]:
         """One page of a project's documents, newest first, and the total
-        count. ``sections`` is not loaded (it can be large). ``stale``
-        filters on being indexed into another collection than
-        ``current_collection_id`` (True) or not (False); ``metadata`` is a
-        validated metadata filter; ``principals`` (a restricted caller's)
-        keeps the documents it may see."""
-        where = [Document.project_id == project_id]
-        if principals is not None:
-            where.append(visible_to(principals))
-        if status is not None:
-            where.append(Document.status == status)
-        if source is not None:
-            where.append(Document.source == source)
-        if external_id is not None:
-            where.append(_external_id_is(external_id))
-        if metadata:
-            where.append(metadata_filter_condition(metadata))
-        if stale is not None:
-            condition = _stale_condition(current_collection_id)
-            where.append(condition if stale else not_(condition))
+        count. ``sections`` is not loaded (it can be large)."""
+        where = (filters or DocumentFilters()).conditions(project_id)
         with self.db_client() as session:
             total = session.execute(
                 select(func.count()).select_from(Document).where(*where)
@@ -233,6 +336,31 @@ class DocumentModel(BaseDataModel):
                 .limit(page_size)
             ).scalars().all()
         return list(documents), total
+
+    def count_documents(self, project_id: int, by: str,
+                              filters: Optional[DocumentFilters] = None, limit: int = 100
+                              ) -> Tuple[List[Tuple[Any, int]], int, int]:
+        """How many of a project's documents have each value of ``by``
+        (``COUNT_BY``, or ``metadata.<key>``): the groups as (value,
+        documents), the number of groups, and the number of documents.
+        Biggest groups first; months newest first. A document counts once
+        for each value of a metadata list."""
+        filters = filters or DocumentFilters()
+        where = filters.conditions(project_id)
+        # A subquery: Postgres does not see that an expression with bound
+        # parameters is the one grouped by.
+        values = _count_values(by, filters.folder).where(*where).subquery()
+        value, documents = values.c.value, func.count(values.c.document_id.distinct())
+        order = [value.desc()] if by == "month" else [documents.desc(), value.asc().nulls_last()]
+        with self.db_client() as session:
+            total = session.execute(
+                select(func.count()).select_from(Document).where(*where)
+            ).scalar_one()
+            rows = session.execute(
+                select(value, documents, func.count().over())
+                .group_by(value).order_by(*order).limit(limit)
+            ).all()
+        return [(row[0], row[1]) for row in rows], rows[0][2] if rows else 0, total
 
     def list_all_documents(self, project_id: int) -> List[Document]:
         """Every document of a project, oldest first, without ``sections``."""
@@ -271,6 +399,7 @@ class DocumentModel(BaseDataModel):
                                 metadata: Optional[dict] = None,
                                 sources: Optional[Sequence[str]] = None,
                                 external_ids: Optional[Sequence[str]] = None,
+                                folder: Optional[str] = None,
                                 principals: Optional[Sequence[str]] = None) -> List[int]:
         """Ids of the projects' documents that match every given condition
         (``file_extensions`` without the dot, lower case; ``metadata`` a
@@ -284,8 +413,7 @@ class DocumentModel(BaseDataModel):
         if exclude_document_ids:
             where.append(Document.document_id.not_in(list(exclude_document_ids)))
         if file_extensions is not None:
-            where.append(func.lower(func.ltrim(Document.file_extension, "."))
-                         .in_(list(file_extensions)))
+            where.append(_file_type().in_(list(file_extensions)))
         if created_after is not None:
             where.append(Document.created_at >= created_after)
         if created_before is not None:
@@ -296,6 +424,7 @@ class DocumentModel(BaseDataModel):
             where.append(Document.source.in_(list(sources)))
         if external_ids is not None:
             where.append(or_(*[_external_id_is(e) for e in external_ids]))
+        where += _in_folder(folder)
         with self.db_client() as session:
             return list(session.execute(
                 select(Document.document_id).where(*where).order_by(Document.document_id)

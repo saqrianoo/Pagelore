@@ -89,6 +89,7 @@ Retrieval, document reads and graph browsing then take a `user` (and
 | Endpoint | |
 |---|---|
 | [`GET /projects/{id}/documents`](api/documents.md#get-projectsproject_iddocuments) | List documents, with filters |
+| [`GET /projects/{id}/documents/counts`](api/documents.md#get-projectsproject_iddocumentscounts) | Count them by folder, type, month or metadata |
 | [`GET /projects/{id}/documents/{doc}`](api/documents.md#get-projectsproject_iddocumentsdocument_id) | Get a document, optionally with its text |
 | [`PATCH /projects/{id}/documents/{doc}`](api/documents.md#patch-projectsproject_iddocumentsdocument_id) | Change its metadata, external id or access |
 | [`PUT /projects/{id}/documents/access`](api/documents.md#put-projectsproject_iddocumentsaccess) | Set the access of many documents |

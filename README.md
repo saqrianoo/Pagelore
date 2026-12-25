@@ -692,7 +692,7 @@ The response also has:
 | `query` or `vector` | Text embedded with the collection's model, or a vector from that same model. The keyword and hybrid modes need `query`; hybrid also takes `vector` instead of embedding the query. |
 | `top_k` | Results to return (1-100, default 5) |
 | `score_threshold` | Drop results scoring below it (the scale depends on the mode) |
-| `filters` | `metadata` (see [Metadata and versions](#metadata-and-versions)), `sources` (`upload`, `text`, `url`, `s3`), `external_ids`, `document_ids`, `exclude_document_ids`, `file_extensions`, `created_after` / `created_before` (upload time), `page_from` / `page_to` (chunks without page numbers are left out) |
+| `filters` | `metadata` (see [Metadata and versions](#metadata-and-versions)), `sources` (`upload`, `text`, `url`, `s3`), `external_ids`, `folder` (the documents whose `external_id` is a path below it), `document_ids`, `exclude_document_ids`, `file_extensions`, `created_after` / `created_before` (upload time), `page_from` / `page_to` (chunks without page numbers are left out) |
 | `neighbors` | Add `context`: each result with this many chunks before and after it, merged without repeating overlaps (0-10) |
 | `diversity` | 0 ranks by score only. Higher values trade relevance for variety (maximal marginal relevance, 0-1). |
 | `max_per_document` | At most this many results from one document |

@@ -80,6 +80,7 @@ and enough for the reranker's pool.
 | `metadata` | Your metadata, with `$eq $ne $in $nin $gt $gte $lt $lte $exists $and $or $not` ([Metadata](../ingestion/metadata.md#filters)) |
 | `sources` | `upload`, `text`, `url`, `s3` |
 | `external_ids` | Documents with these keys |
+| `folder` | Documents below this [folder](../reference/api/documents.md#folders), at any depth, e.g. `s3://acme-docs/contracts` |
 | `document_ids` / `exclude_document_ids` | Only, or not, these documents |
 | `file_extensions` | `pdf`, `.docx`, ... |
 | `created_after` / `created_before` | Upload time |
