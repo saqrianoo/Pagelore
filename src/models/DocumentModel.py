@@ -9,12 +9,15 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 
+from utils.record_fields import RECORD_FIELDS
+
 from .BaseDataModel import BaseDataModel
 from .JobModel import current_job_id
 from .access import Access
 from .db_schemes import Document
 from .enums import DocumentSourceEnum, DocumentStatusEnum, OnConflictEnum
-from .metadata_filter import check_key, metadata_filter_condition, validate_metadata
+from .metadata_filter import (check_key, is_record, metadata_element, metadata_filter_condition,
+                              validate_metadata)
 
 # Fields ``update_document`` may change.
 UPDATABLE_FIELDS = ("status", "error", "loader", "document_metadata", "sections",
@@ -194,11 +197,16 @@ def _count_values(by: str, folder: Optional[str]):
     elif by == "month":
         value = func.to_char(func.timezone("UTC", Document.created_at), "YYYY-MM")
     elif by == "metadata":  # the keys in use
-        keys = func.jsonb_object_keys(Document.user_metadata).table_valued(
+        # The user's and the typed fields' (a key that is in both, once).
+        fields = case((is_record(), Document.document_metadata),
+                      else_=literal_column("'{}'::jsonb"))
+        keys = func.jsonb_object_keys(Document.user_metadata.concat(fields)).table_valued(
             "value").render_derived().lateral()
-        return select(keys.c.value, Document.document_id).join(keys, true())
+        return select(keys.c.value, Document.document_id).join(
+            keys, or_(keys.c.value.in_(RECORD_FIELDS),
+                      Document.user_metadata.has_key(keys.c.value)))
     elif by.startswith(METADATA_PREFIX):
-        element = Document.user_metadata[check_key(by[len(METADATA_PREFIX):])]
+        element = metadata_element(check_key(by[len(METADATA_PREFIX):]))
         items = func.jsonb_array_elements(
             case((func.jsonb_typeof(element) == "array", element),
                  else_=func.jsonb_build_array(element))

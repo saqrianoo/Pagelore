@@ -25,7 +25,10 @@ The same `PATCH` can change a document's `external_id`, and who may see it
 
 Pagelore also records its own **document metadata** (`document_metadata`):
 the title and author found in the file, the page count, the extractor, the
-removed headers and footers, Docling errors, and so on.
+removed headers and footers, Docling errors, and so on. For emails, chats and
+tickets it also has [typed fields](records.md#typed-fields) (`sender`,
+`channel`, `status`, `date`, ...), which the filters below read like your
+own metadata.
 
 ## Filters
 
@@ -59,6 +62,7 @@ Each document has an `external_id`, its key in the project:
 | Source | Default `external_id` |
 |---|---|
 | Upload | The file name (for a file inside an archive, `archive.zip/path/in/archive`) |
+| A conversation or ticket of an uploaded [export](records.md#external-ids) | Its own id, such as `jira/ENG-12` |
 | Text | The `file_name` |
 | Web page | The URL |
 | S3 | `s3://bucket/key` |

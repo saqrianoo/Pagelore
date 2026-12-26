@@ -38,6 +38,7 @@ from starlette.types import Receive, Scope, Send
 
 from utils import metrics, tracing
 from utils.config import get_settings
+from utils.record_fields import RECORD_FIELDS, RECORD_TYPE
 from .auth import auth_failed
 from .dependencies import get_auth_controller
 
@@ -226,7 +227,10 @@ CreatedBeforeArg = Annotated[Optional[str], Field(
 MetadataArg = Annotated[Optional[Dict[str, Any]], Field(
     description="Only documents whose metadata matches, e.g. {\"team\": \"legal\", \"year\": "
                 "{\"$gte\": 2024}}. Operators: $eq $ne $in $nin $gt $gte $lt $lte $exists, $and "
-                "$or $not. list_documents with count_by=metadata shows the keys in use.")]
+                "$or $not. Emails, chats and tickets have record_type (email, chat, ticket), "
+                "sender, participants, channel, date, last_date, status, assignee, labels, "
+                "record_id, thread and parent (the record_id it answers). list_documents with "
+                "count_by=metadata shows the keys in use.")]
 
 
 def _identity(user: Optional[str], groups: Optional[List[str]]) -> Optional[dict]:
@@ -239,9 +243,22 @@ def _as_params(user: Optional[str], groups: Optional[List[str]]) -> dict:
     return {"user": user, "groups": groups or None}
 
 
+def _metadata(document: dict) -> dict:
+    """What the metadata filters see: the user's metadata over the typed
+    fields of an email, chat or ticket, without those that say nothing new."""
+    found = document.get("document_metadata") or {}
+    fields = {k: found[k] for k in RECORD_FIELDS if k in found} if RECORD_TYPE in found else {}
+    fields.pop("participants", None)
+    for name, same in (("thread", "record_id"), ("last_date", "date")):
+        if name in fields and fields[name] == fields.get(same):
+            del fields[name]
+    return {**fields, **(document.get("metadata") or {})}
+
+
 def _document_summary(document: dict) -> dict:
     keys = ("document_id", "file_name", "status", "source", "source_uri", "external_id",
             "version", "chunk_count", "metadata", "error", "created_at")
+    document = {**document, "metadata": _metadata(document)}
     return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
 
 
@@ -330,14 +347,16 @@ def _full_result(result: dict) -> dict:
 
 def _found_document(document: dict) -> dict:
     keys = ("document_id", "source", "source_uri", "created_at", "metadata")
+    document = {**document, "metadata": _metadata(document)}
     return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
 
 
-def _section_heading(section: dict) -> str:
+def _section_heading(section: dict, unit: Optional[str]) -> str:
+    """"Page 3 · Title"; ``unit`` is what the document's numbers count (page,
+    slide, sheet, message, ...)."""
     parts = []
-    for key, label in (("page", "Page"), ("slide", "Slide"), ("sheet", "Sheet")):
-        if section.get(key) is not None:
-            parts.append(f"{label} {section[key]}")
+    if section.get("page") is not None:
+        parts.append(f"{(unit or 'page').capitalize()} {section['page']}")
     title = section.get("title") or section.get("heading")
     if title:
         parts.append(str(title))
@@ -486,7 +505,7 @@ async def read_document(
                           params={"with_sections": "true", **_as_params(user, groups)})
     parts = []
     for section in body.get("sections") or []:
-        heading = _section_heading(section)
+        heading = _section_heading(section, body.get("page_unit"))
         text = (section.get("text") or "").strip()
         if text:
             parts.append(f"## {heading}\n\n{text}" if heading else text)

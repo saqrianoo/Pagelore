@@ -20,7 +20,7 @@ curl -X POST localhost:8000/api/v1/projects/1/documents/text -H 'Content-Type: a
 
 | Item field | |
 |---|---|
-| `text` or `json` | One of them. `json` is any JSON value, stored as a `.json` document and chunked by the `json` strategy |
+| `text` or `json` | One of them. `json` is any JSON value, stored as a `.json` document and chunked by the `json` strategy, or an [email, chat or ticket](records.md#your-own-records) |
 | `format` | `text`, `markdown` or `html`, for `text`. Default: from `file_name`'s extension, else `text` |
 | `file_name` | Shown in results and citations. Default: `text-<hash>.<ext>` |
 | `external_id` | Your id for it; sending it again makes a new version. Default: the file name |

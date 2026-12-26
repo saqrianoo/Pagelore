@@ -25,6 +25,8 @@ class LoaderEnums(Enum):
     EPUB = "EPUB"
     EMAIL = "EMAIL"
     OUTLOOK_MSG = "OUTLOOK_MSG"
+    # A conversation or ticket as a JSON record (records.py).
+    RECORD = "RECORD"
     IMAGE = "IMAGE"
     AUDIO = "AUDIO"
     DOCLING = "DOCLING"

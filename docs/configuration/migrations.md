@@ -64,6 +64,7 @@ workingDir: /app/src/models/db_schemes/pagelore
 | `f7c2b9d41a86` | API keys ([Authentication](authentication.md)) |
 | `a3d9e6c27f14` | Background jobs: the `jobs` table, and the job that processed each document ([Background jobs](../ingestion/jobs.md)) |
 | `b4d7f2a9c630` | The compact keyword index of large projects ([Large projects](../retrieval/hybrid.md#large-projects)). Filled in the background after the upgrade |
+| `c6e1b8f5d273` | The index of the typed fields of [emails, chats and tickets](../ingestion/records.md) |
 
 ## Writing a migration
 

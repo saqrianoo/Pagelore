@@ -1,8 +1,10 @@
 import json
 
 from ..LoaderEnums import ContentTypeEnums, LoaderEnums, PageUnitEnums, SectionKindEnums
-from ..LoaderInterface import (LoaderError, LoaderInterface, Section, clean_text,
-                               read_text_file, table_section)
+from ..LoaderInterface import (LoadedDocument, LoaderError, LoaderInterface, Section,
+                               clean_text, read_text_file, table_section)
+from ..exports.ticket_export import is_ticket, ticket_record
+from ..records import is_record, record_metadata, record_sections
 
 
 class JSONLoader(LoaderInterface):
@@ -10,6 +12,8 @@ class JSONLoader(LoaderInterface):
 
     A list of objects (records: an API export, a JSONL file) becomes a table
     with one column per key, so the ``table`` strategy can keep rows whole.
+    An email, chat or ticket record (``records``) becomes its text, and so
+    does an issue as the Jira, Linear or GitHub API returns it.
     Any other JSON is kept as pretty-printed JSON for the ``json`` strategy,
     which splits it into valid JSON pieces.
     """
@@ -35,6 +39,10 @@ class JSONLoader(LoaderInterface):
             except json.JSONDecodeError as error:
                 raise LoaderError(f"The file is not valid JSON (line {error.lineno}: {error.msg}).")
 
+        if is_ticket(data):
+            data = ticket_record(data)
+        if is_record(data):
+            return self._record(data)
         records = self._records(data)
         if records is not None:
             columns = list(dict.fromkeys(key for record in records for key in record))
@@ -46,6 +54,16 @@ class JSONLoader(LoaderInterface):
 
         pretty = clean_text(json.dumps(data, indent=2, ensure_ascii=False))
         return self._document([Section(text=pretty, kind=SectionKindEnums.JSON.value)])
+
+    @staticmethod
+    def _record(data: dict) -> LoadedDocument:
+        sections = record_sections(data)
+        if not sections:
+            raise LoaderError("The record has no text.")
+        return LoadedDocument(
+            sections=sections, loader=LoaderEnums.RECORD.value,
+            content_type=ContentTypeEnums.TEXT.value, page_unit=PageUnitEnums.MESSAGE.value,
+            metadata={k: v for k, v in record_metadata(data).items() if v})
 
     @staticmethod
     def _records(data):

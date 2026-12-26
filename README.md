@@ -87,7 +87,8 @@ configuration.
 - Neighbouring chunks for context, MMR diversity, de-duplication and a
   per-document cap
 - **Metadata filters** (`$eq`, `$in`, `$gte`, `$or`, ...), plus filters on
-  source, file type, date and page
+  source, file type, date and page. Emails, Slack threads and tickets are
+  filtered by sender, channel, status and date with nothing to set up
 - **Query transformations:** an LLM rewrites follow-ups, adds phrasings,
   hypothetical answers (HyDE), sub-questions or synonyms, and the result
   lists are fused
@@ -412,6 +413,7 @@ These work out of the box:
 - **Text:** plain text, Markdown/MDX, reStructuredText, LaTeX, YAML/TOML/INI, XML, logs, subtitles (.srt/.vtt), and source code in about 60 languages.
 - **Structured data:** Excel (.xlsx/.xls), CSV/TSV, JSON/JSON Lines, SQLite databases, Jupyter notebooks.
 - **Mail:** .eml and .mbox.
+- **Exports:** Slack (ZIP), Jira and Linear (CSV), and Jira, Linear and GitHub issues (JSON). Each conversation or ticket becomes its own document, with its sender, channel, status and dates to filter on ([docs](docs/ingestion/records.md)).
 - **Archives:** ZIP and TAR. Each file inside becomes its own document.
 
 PDF running headers, footers and page numbers are removed before chunking,
@@ -1139,7 +1141,7 @@ them. These are the main groups:
 | Reranker | `RERANKER_PROVIDER`, `RERANKER_MODEL`, `RERANKER_API_KEY`, `RERANKER_URL`, `RERANK_BY_DEFAULT` |
 | LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_URL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_STRUCTURED_OUTPUT`, `LLM_CONCURRENCY`, `LLM_CONTEXT_MAX_DOCUMENT_CHARS` |
 | Metadata DB | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, `POSTGRES_MAIN_DATABASE` |
-| Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `FILE_KEEP_ORIGINALS`, `PDF_REMOVE_HEADERS_FOOTERS` |
+| Ingestion | `FILE_MAX_SIZE_MB`, `FILE_MAX_FILES_PER_REQUEST`, `ARCHIVE_MAX_FILES`, `SPLIT_EXPORTS`, `EXPORT_MAX_DOCUMENTS`, `FILE_KEEP_ORIGINALS`, `PDF_REMOVE_HEADERS_FOOTERS` |
 | Chunking | `CHUNKING_STRATEGY`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_LENGTH_UNIT`, `CHUNK_CONTEXTUAL_HEADER`, `CHUNK_LLM_CONTEXT`, `PARENT_CHUNK_SIZE` |
 | Web pages | `URL_MAX_PAGES`, `URL_CRAWL_DELAY_MS`, `URL_FETCH_TIMEOUT_SECONDS`, `URL_ALLOW_PRIVATE_NETWORKS`, `URL_USER_AGENT` |
 | S3 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT_URL`, `S3_BUCKETS`, `S3_MAX_OBJECTS` |
