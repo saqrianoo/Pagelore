@@ -19,7 +19,7 @@ so any replica can answer it.
 | `list_projects` | The projects the caller can use | `read` |
 | `search` | The passages most relevant to a query, each with its citation. Without `project_ids` it searches every project the caller can use (up to 20) | `read` |
 | `list_documents` | Every document of a project that matches the filters, or how many there are of each kind | `read` |
-| `read_document` | A document's extracted text, section by section (up to `max_chars`) | `read` |
+| `read_document` | A document's extracted text, a part at a time, from its start or from a page | `read` |
 | `add_text` | Add a text, Markdown or HTML document (chunked and indexed at once) | `write` |
 | `add_urls` | Import web pages or files from URLs; `background` for whole sites | `write` |
 | `get_job` | The progress of a background import | `read` |
@@ -51,7 +51,7 @@ then read closely:
 1. `search` with `short: true`, `top_k: 20` and `max_per_document: 1` shows 20
    different documents for few tokens.
 2. `search` again with the `document_ids` that matter returns their full
-   passages, or `read_document` returns a whole document.
+   passages, or `read_document` reads a whole document.
 
 For query transformations, the knowledge graph and fine-tuning (`alpha`,
 `rerank_candidates`, ...), use the [REST API](reference/api/retrieval.md).
@@ -77,6 +77,30 @@ An agent that does not know a project can start with `count_by: "folder"` or
 `count_by: "metadata"`, then list or `search` only what it finds. To save tokens, a
 listed document leaves out its `status` when it is indexed, its `version`
 when it is the first, and its `external_id` when it repeats the name or URL.
+
+### Reading a document
+
+`read_document` returns the text with a heading per section (`## Page 3 ·
+Title`), about `max_tokens` at a time, so a long document does not fill the
+model's context:
+
+| Option | Default | |
+|---|---|---|
+| `project_id`, `document_id` | required | |
+| `max_tokens` | `5000` | About the most tokens of text to return, from 100 to 50,000 |
+| `start` | `0` | Where to read on: the `next_start` of the part before |
+| `page` | none | Start at this page (or slide, sheet, message), such as one a citation names. Not together with `start` |
+| `user`, `groups` | none | Only if this user or these groups may see it |
+
+While there is more, the answer has a `next_start`; without one, the part
+reaches the end of the document. `total_tokens` is the size of the whole
+document, so an agent can decide whether to read on or to `search` inside it
+with `document_ids`. A part ends at the end of a page, paragraph, line or
+sentence when there is one near the limit. A part that starts inside a section
+repeats its heading, marked `(continued)`.
+
+Tokens are estimated, since every model counts them in its own way: leave
+some room when a limit is strict.
 
 ### Emails, chats and tickets
 

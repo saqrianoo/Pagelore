@@ -1,6 +1,8 @@
 """The MCP endpoint without a database: a stub REST API stands in for the
 real one, to check that tools call it with the caller's key, that the
 endpoint follows AUTH_ENABLED, and how results and errors come back."""
+import re
+
 import anyio
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -11,8 +13,16 @@ from models.enums import ApiKeyScopeEnum
 from routes import mcp_server
 from routes.mcp_server import (MCP_PATH, SHORT_CHARS, MCPEndpoint, _extract,
                                transport_security)
+from utils.tokens import estimate_tokens
 
 KEYS = {"read-key": ApiKeyScopeEnum.READ, "write-key": ApiKeyScopeEnum.WRITE}
+
+# A page longer than a part, two short ones and an empty one.
+LONG_SECTIONS = [
+    {"page": page, "title": title,
+     "text": " ".join(f"Sentence {page}.{i} says what the two sides agreed on." for i in range(n))}
+    for page, title, n in ((1, "Terms", 40), (2, None, 3), (3, None, 0), (4, None, 10),
+                           (5, None, 3))]
 
 
 def stub_api(total_projects=1, documents=()):
@@ -66,6 +76,12 @@ def stub_api(total_projects=1, documents=()):
         await record(request)
         if document_id == 404:
             raise HTTPException(404, "Document 404 does not exist.")
+        if document_id == 5:
+            return {"document_id": 5, "file_name": "long.pdf", "status": "indexed",
+                    "metadata": {"team": "legal"}, "page_unit": "page", "sections": LONG_SECTIONS}
+        if document_id == 6:
+            return {"document_id": 6, "file_name": "notes.txt", "status": "indexed",
+                    "sections": [{"text": "A note."}]}
         return {"document_id": document_id, "file_name": "guide.pdf", "status": "indexed",
                 "chunk_count": 2, "metadata": {}, "access": None,
                 "sections": [{"page": 1, "text": "First page."},
@@ -367,17 +383,66 @@ def test_read_document_text_by_section():
     async def scenario(client):
         document = await client.call("read_document", {"project_id": 7, "document_id": 2,
                                                        "user": "u1"})
-        assert document["text"] == ("## Page 1\n\nFirst page.\n\n"
-                                    "## Page 2 · Luxor\n\nSecond page.")
-        assert document["truncated"] is False and document["file_name"] == "guide.pdf"
-        cut = await client.call("read_document", {"project_id": 7, "document_id": 2,
-                                                  "max_chars": 100})
-        assert cut["total_chars"] == len(document["text"]) and not cut["truncated"]
+        assert document == {"document_id": 2, "file_name": "guide.pdf", "status": "indexed",
+                            "chunk_count": 2, "text": "## Page 1\n\nFirst page.\n\n"
+                                                      "## Page 2 · Luxor\n\nSecond page."}
         error = await client.error("read_document", {"project_id": 7, "document_id": 404})
         assert error.endswith("404: Document 404 does not exist.")
 
     run(app, scenario)
     assert app.seen[0]["query"] == {"with_sections": "true", "user": "u1"}
+
+
+def test_read_document_in_parts():
+    app = stub_api()
+    parts = []
+
+    async def scenario(client):
+        start = 0
+        while start is not None:
+            part = await client.call("read_document", {
+                "project_id": 7, "document_id": 5, "max_tokens": 200, "start": start,
+                "user": "u1"})
+            parts.append(part)
+            start = part.get("next_start")
+
+    run(app, scenario)
+    assert len(parts) > 3
+    assert all(estimate_tokens(part["text"]) <= 200 for part in parts)
+    # Only the first part describes the document.
+    assert parts[0]["metadata"] == {"team": "legal"}
+    assert set(parts[1]) == {"document_id", "file_name", "text", "total_tokens", "next_start"}
+    assert len({part["total_tokens"] for part in parts}) == 1
+    # Nothing is lost or repeated, and no sentence is cut.
+    read = " ".join(re.sub(r"## Page.*", "", part["text"]) for part in parts)
+    assert read.split() == " ".join(s["text"] for s in LONG_SECTIONS).split()
+    assert all(part["text"].endswith(".") for part in parts)
+    # A part that starts inside a page says which.
+    assert parts[1]["text"].startswith("## Page 1 · Terms (continued)\n\nSentence ")
+    # A part ends before a page when one starts near the limit.
+    assert any(part["text"].startswith("## Page 4\n\n") for part in parts)
+    assert all(request["query"]["user"] == "u1" for request in app.seen)
+
+
+def test_read_document_from_a_page():
+    app = stub_api()
+
+    async def scenario(client):
+        async def read(document_id=5, call=client.call, **options):
+            return await call("read_document", {"project_id": 7, "document_id": document_id,
+                                                **options})
+
+        part = await read(page=4)
+        assert part["text"].startswith("## Page 4\n\n") and "next_start" not in part
+        assert part["metadata"] == {"team": "legal"} and part["total_tokens"] > 500
+        assert (await read(page=3))["text"] == part["text"]  # page 3 has no text
+        assert "There is no page 9; the last page with text is 5." in await read(
+            page=9, call=client.error)
+        assert "no page numbers" in await read(6, page=1, call=client.error)
+        assert "start or page, not both" in await read(page=2, start=5, call=client.error)
+        assert "past the end" in await read(start=10**6, call=client.error)
+
+    run(app, scenario)
 
 
 def test_validation_errors_name_the_field():

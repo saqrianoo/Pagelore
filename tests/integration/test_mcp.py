@@ -48,7 +48,7 @@ def test_without_authentication(api):
 
         read = await client.call("read_document", {"project_id": project_id,
                                                    "document_id": new_id})
-        assert "Valley of the Kings" in read["text"] and read["truncated"] is False
+        assert "Valley of the Kings" in read["text"] and "next_start" not in read
 
         found = await client.call("search", {"query": "Valley of the Kings",
                                              "project_ids": [project_id], "top_k": 1})
@@ -134,6 +134,12 @@ def test_with_authentication(api, keys):
         listed = await client.call("list_documents", {"project_id": open_id},
                                    headers=bearer(keys["bob"]))
         assert [d["file_name"] for d in listed["documents"]] == ["public.txt"]
+        hidden = {"project_id": open_id, "start": 5, "document_id": next(
+            r["document_id"] for r in ana["results"] if r["file_name"] == "ana.txt")}
+        assert "404" in await client.error("read_document", hidden,
+                                           headers=bearer(keys["bob"]))
+        part = await client.call("read_document", hidden, headers=bearer(keys["ana"]))
+        assert part["text"].endswith("useum safe code is 4711.")
 
         # The same key in X-API-Key works too.
         projects = await client.call("list_projects", headers={"X-API-Key": keys["write"]})
@@ -141,6 +147,35 @@ def test_with_authentication(api, keys):
 
     # With a key required, any host name may be used.
     run(api.env.app, scenario, base_url="http://pagelore.example.com")
+
+
+def test_reading_a_long_document_in_parts(api):
+    project_id = api.create_project("rules")["project_id"]
+    chapters = ["\n\n".join(f"Rule {chapter}.{n} says that parcels are checked.\n"
+                            f"القاعدة {chapter}.{n} تنص على فحص الطرود." for n in range(60))
+                for chapter in range(1, 5)]
+    response = api.client.post(f"{V1}/projects/{project_id}/documents/text", json={"items": [
+        {"text": "\n\n".join(chapters), "file_name": "rules.txt", "metadata": {"year": 2024}}]})
+    assert response.status_code == 200, response.text
+    document_id = response.json()["results"][0]["document"]["document_id"]
+
+    async def scenario(client):
+        async def read(**options):
+            return await client.call("read_document", {
+                "project_id": project_id, "document_id": document_id, **options})
+
+        whole = await read(max_tokens=50_000)
+        assert whole["text"].count("parcels") == 240 and "next_start" not in whole
+        parts, start = [], 0
+        while start is not None:
+            parts.append(await read(max_tokens=1500, start=start))
+            start = parts[-1].get("next_start")
+        assert len(parts) > 3
+        assert "\n\n".join(part["text"] for part in parts) == whole["text"]
+        assert parts[0]["metadata"] == {"year": 2024}
+        assert parts[0]["total_tokens"] == parts[-1]["total_tokens"] > 1500 * 3
+
+    run(api.env.app, scenario)
 
 
 def test_search_options(api, make_reranker):
