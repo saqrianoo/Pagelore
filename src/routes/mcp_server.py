@@ -22,7 +22,7 @@ import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI
@@ -39,6 +39,7 @@ from starlette.types import Receive, Scope, Send
 from utils import metrics, tracing
 from utils.config import get_settings
 from utils.record_fields import RECORD_FIELDS, RECORD_TYPE
+from utils.tokens import estimate_tokens, token_cut
 from .auth import auth_failed
 from .dependencies import get_auth_controller
 
@@ -52,7 +53,10 @@ CREDENTIAL_HEADERS = ("authorization", "x-api-key")
 # search without project_ids searches every project the caller can use, up to
 # the most POST /retrieve takes at once.
 MAX_SEARCH_PROJECTS = 20
-DEFAULT_MAX_CHARS = 20_000
+# read_document returns about this many tokens of text at a time.
+DEFAULT_READ_TOKENS = 5_000
+# The most of a section's title repeated when a part starts inside it.
+CONTINUED_CHARS = 120
 # search with short=true cuts each passage to about this much text.
 SHORT_CHARS = 300
 
@@ -67,8 +71,9 @@ Pagelore is a document search service. Its documents are grouped in projects.
   search misses.
 - list_documents lists or counts every document of a kind (folder, type,
   source, date, metadata), for "all" and "how many" questions.
-- Quote or cite the `citation` of the results you use. Read a whole document
-  with read_document when the passages are not enough.
+- Quote or cite the `citation` of the results you use. When the passages are
+  not enough, read_document reads the document from its start or from a page,
+  a part at a time.
 - add_text and add_urls add documents (they need a key that may write).
 """
 
@@ -489,30 +494,100 @@ async def list_documents(
             "total": body["total"], "page": body["page"]}
 
 
+def _document_text(body: dict) -> Tuple[str, List[dict]]:
+    """The document's text with a heading per section, and where each
+    section starts in it (``start``, ``heading``, ``page``)."""
+    parts, sections, length = [], [], 0
+    for section in body.get("sections") or []:
+        text = (section.get("text") or "").strip()
+        if not text:
+            continue
+        heading = _section_heading(section, body.get("page_unit"))
+        part = f"## {heading}\n\n{text}" if heading else text
+        sections.append({"start": length, "heading": heading, "page": section.get("page")})
+        parts.append(part)
+        length += len(part) + 2
+    return "\n\n".join(parts), sections
+
+
+def _page_start(sections: List[dict], page: int, unit: str) -> int:
+    """Where a page starts, or the next one with text."""
+    pages = [s for s in sections if s["page"] is not None]
+    if not pages:
+        raise ToolError("This document has no page numbers; use start instead.")
+    for section in pages:
+        if section["page"] >= page:
+            return section["start"]
+    raise ToolError(f"There is no {unit} {page}; the last {unit} with text is "
+                    f"{max(s['page'] for s in pages)}.")
+
+
+def _read_part(text: str, sections: List[dict], start: int, max_tokens: int) -> Tuple[str, int]:
+    """About ``max_tokens`` of the text from ``start``, and where the rest
+    starts. It ends with a section when one ends near the limit, and repeats
+    the heading of a section it starts inside, so its page can be cited."""
+    lead = ""
+    inside = next((s for s in reversed(sections) if s["start"] <= start), None)
+    if inside and inside["start"] < start and inside["heading"]:
+        lead = f"## {inside['heading'][:CONTINUED_CHARS]} (continued)\n\n"
+    budget = max(max_tokens - estimate_tokens(lead), max_tokens // 2)
+    end = token_cut(text, budget, start)
+    if end < len(text):
+        for section in reversed(sections):
+            begins = section["start"]
+            if start < begins <= end:
+                # Also before a heading whose text would not fit.
+                body = begins + len(f"## {section['heading']}\n\n")
+                if begins >= end - (end - start) // 4 or body >= end:
+                    end = begins
+                break
+    rest = text[end:]
+    return lead + text[start:end].rstrip(), end + len(rest) - len(rest.lstrip())
+
+
 async def read_document(
     project_id: ProjectId,
     document_id: Annotated[int, Field(ge=1, description="The document's id (from search or "
                                                         "list_documents).")],
-    max_chars: Annotated[int, Field(ge=100, le=200_000, description="Return at most this "
-                                                                    "much text.")]
-    = DEFAULT_MAX_CHARS,
+    max_tokens: Annotated[int, Field(ge=100, le=50_000, description="Return about this many "
+                                                                    "tokens of text at most.")]
+    = DEFAULT_READ_TOKENS,
+    start: Annotated[int, Field(ge=0, description="Read on from here: the next_start of the "
+                                                  "part before.")] = 0,
+    page: Annotated[Optional[int], Field(
+        ge=1, description="Start at this page (or slide, sheet, message), e.g. one that a "
+                          "citation names.")] = None,
     user: UserIdArg = None,
     groups: GroupsArg = None,
 ) -> Dict[str, Any]:
     """A document's extracted text, section by section (with page, slide or
-    title headings), cut at max_chars."""
+    title headings). A long one comes in parts of max_tokens: while there is
+    a next_start, call again with start=next_start for more. total_tokens is
+    the size of the whole document."""
+    if start and page is not None:
+        raise ToolError("Pass start or page, not both.")
     body = await call_api("GET", f"/api/v1/projects/{project_id}/documents/{document_id}",
                           params={"with_sections": "true", **_as_params(user, groups)})
-    parts = []
-    for section in body.get("sections") or []:
-        heading = _section_heading(section, body.get("page_unit"))
-        text = (section.get("text") or "").strip()
-        if text:
-            parts.append(f"## {heading}\n\n{text}" if heading else text)
-    text = "\n\n".join(parts)
+    return await run_in_threadpool(_read_answer, body, max_tokens, start, page)
+
+
+def _read_answer(body: dict, max_tokens: int, start: int, page: Optional[int]) -> dict:
+    text, sections = _document_text(body)
     document = _document_summary(body)
-    document.update(text=text[:max_chars], truncated=len(text) > max_chars,
-                    total_chars=len(text))
+    if start:
+        if start >= len(text):
+            raise ToolError("start is past the end of the document (it may have changed); "
+                            "read it again from the beginning.")
+        # The first part already told the rest.
+        document = {k: document[k] for k in ("document_id", "file_name") if k in document}
+    elif page is not None:
+        start = _page_start(sections, page, body.get("page_unit") or "page")
+    part, following = _read_part(text, sections, start, max_tokens)
+    document["text"] = part
+    if start or following < len(text):
+        document["total_tokens"] = estimate_tokens(text)
+    if following < len(text):
+        document["next_start"] = following
     return document
 
 
