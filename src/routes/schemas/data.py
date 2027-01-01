@@ -179,6 +179,12 @@ class ProjectListResponse(BaseModel):
 
 # ------------------------- documents -------------------------
 
+class ReplacingDocument(BaseModel):
+    document_id: int
+    file_name: str
+    content_date: Optional[datetime] = None
+
+
 class DocumentResponse(BaseModel):
     document_id: int
     project_id: int
@@ -208,6 +214,14 @@ class DocumentResponse(BaseModel):
         None, description="The key versions share: your id, else the file name, URL or "
                           "s3:// URI.")
     version: int = 1
+    content_date: Optional[datetime] = Field(
+        None, description="When the content last changed, as far as known: your `last_date` or "
+                          "`date` metadata, the last message of an email or chat, a ticket's "
+                          "last update, the date in the file, or the web server's or S3's.")
+    replaced_by: Optional[List[ReplacingDocument]] = Field(
+        None, description="The current documents that replace it: those that name its "
+                          "external_id in their `replaces` metadata. Null in the results of "
+                          "an upload or import, which don't look them up.")
     chunk_count: int
     job_id: Optional[int] = Field(None, description="The background job that last processed "
                                                     "it (null: processed by a request); "

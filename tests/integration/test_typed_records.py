@@ -240,11 +240,13 @@ def test_mcp(api, corpus):
             listed = await client.call("list_documents", {
                 "project_id": corpus, "metadata": {"record_id": "ENG-12"}})
             (document,) = listed["documents"]
-            # Without what repeats: the thread is the ticket itself.
+            # Without what repeats: the thread is the ticket itself, and
+            # last_date is the document's date.
+            assert document["content_date"] == "2024-01-06T13:00:00Z"
             assert document["metadata"] == {
                 "record_type": "ticket", "record_id": "ENG-12", "parent": "ENG-1",
                 "sender": "Ann Lee", "date": "2024-01-05T09:12:00Z",
-                "last_date": "2024-01-06T13:00:00Z", "status": "Done", "priority": "High",
+                "status": "Done", "priority": "High",
                 "assignee": "Bob", "labels": ["auth", "web"], "project": "Engineering",
                 "ticket_type": "Bug", "resolution": "Duplicate", "components": ["web", "api"],
                 "affects_versions": ["4.1"], "fix_versions": ["4.2"]}

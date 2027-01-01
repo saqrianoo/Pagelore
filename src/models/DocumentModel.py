@@ -1,14 +1,16 @@
 import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import (Text, and_, case, column, func, literal, literal_column, not_, or_, select,
-                        text, true)
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (Text, and_, any_, case, cast, column, func, literal, literal_column, not_,
+                        or_, select, text, true)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 
+from utils.dates import content_date
 from utils.record_fields import RECORD_FIELDS
 
 from .BaseDataModel import BaseDataModel
@@ -18,6 +20,13 @@ from .db_schemes import Document
 from .enums import DocumentSourceEnum, DocumentStatusEnum, OnConflictEnum
 from .metadata_filter import (check_key, is_record, metadata_element, metadata_filter_condition,
                               validate_metadata)
+
+# The metadata key that names, by external_id, the documents this one replaces.
+REPLACES = "replaces"
+# How many replacements in a row are followed (2024 -> 2025 -> 2026 ...), and
+# how many current documents are named for one.
+MAX_REPLACED_IN_A_ROW = 20
+MAX_REPLACED_BY = 10
 
 # Fields ``update_document`` may change.
 UPDATABLE_FIELDS = ("status", "error", "loader", "document_metadata", "sections",
@@ -491,6 +500,81 @@ class DocumentModel(BaseDataModel):
                 select(Document).options(defer(Document.sections))
                 .where(Document.document_id.in_(list(document_ids)))
                 .order_by(Document.document_id)
+            ).scalars().all())
+
+    def replaced_by(self, documents: Sequence[Document],
+                    principals: Optional[Sequence[str]] = None) -> Dict[int, List[dict]]:
+        """The current documents that replace each of these, by document id
+        (only those that are replaced): ``{document_id, file_name,
+        content_date}``, newest first.
+
+        A document replaces those its ``replaces`` metadata names, once it is
+        indexed. When it is replaced too, the last one counts. A restricted
+        caller's ``principals`` leave out the documents it may not see, and
+        what only they would tell."""
+        Key = Tuple[int, str]  # project, external_id
+        replacing: Dict[Key, Dict[Key, Document]] = {}
+        wanted = {(d.project_id, d.external_id) for d in documents if d.external_id}
+        for _ in range(MAX_REPLACED_IN_A_ROW):
+            if not wanted:
+                break
+            replacing.update({key: {} for key in wanted})
+            for document in self._replacing(wanted, principals):
+                own = (document.project_id, document.external_id)
+                named = document.user_metadata[REPLACES]
+                for name in named if isinstance(named, list) else [named]:
+                    key = (document.project_id, name)
+                    # Oldest first: the newest version stays.
+                    if key in wanted and key != own:
+                        replacing[key][own] = document
+            wanted = {own for key in wanted for own in replacing[key]} - replacing.keys()
+
+        def current(key: Key) -> Dict[Key, Document]:
+            """Those at the end of every chain from ``key``; none for
+            documents that replace each other."""
+            found: Dict[Key, Document] = {}
+            seen, todo = {key}, [key]
+            while todo:
+                for own, document in replacing.get(todo.pop(), {}).items():
+                    if own in seen:
+                        continue
+                    seen.add(own)
+                    if replacing.get(own):
+                        todo.append(own)
+                    else:
+                        found[own] = document
+            return found
+
+        answer = {}
+        for document in documents:
+            found = current((document.project_id, document.external_id))
+            if found:
+                entries = [{"document_id": d.document_id, "file_name": d.file_name,
+                            "content_date": content_date(d)} for d in found.values()]
+                entries.sort(key=lambda e: (e["content_date"] or "", e["document_id"]),
+                             reverse=True)
+                answer[document.document_id] = entries[:MAX_REPLACED_BY]
+        return answer
+
+    def _replacing(self, keys, principals: Optional[Sequence[str]]) -> List[Document]:
+        """The indexed documents whose metadata says they replace one of
+        these (project, external_id), without ``sections``, oldest version
+        first."""
+        names = sorted({name for _, name in keys})
+        # Containment, which the GIN index on user_metadata answers.
+        patterns = [json.dumps({REPLACES: value}) for name in names for value in (name, [name])]
+        where = [Document.project_id.in_(sorted({project_id for project_id, _ in keys})),
+                 Document.status == DocumentStatusEnum.INDEXED.value,
+                 Document.external_id.is_not(None),
+                 Document.user_metadata.op("@>")(
+                     any_(cast(cast(patterns, ARRAY(Text)), ARRAY(JSONB))))]
+        visible = visible_to(principals)
+        if visible is not None:
+            where.append(visible)
+        with self.db_client() as session:
+            return list(session.execute(
+                select(Document).options(defer(Document.sections)).where(*where)
+                .order_by(Document.version, Document.document_id)
             ).scalars().all())
 
     def list_document_ids(self, project_id: int) -> List[int]:

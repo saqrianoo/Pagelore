@@ -5,10 +5,12 @@ import time
 from typing import Dict, FrozenSet, List, Optional, Type
 
 from utils import metrics, tracing
+from utils.dates import MODIFIED
 
 from .LoaderEnums import ExtractorEnums
 from .LoaderInterface import (LoaderError, LoaderInterface, LoadedDocument,
                               UnsupportedFileTypeError, looks_like_text)
+from .file_dates import file_modified
 from .providers.AudioLoader import AudioLoader
 from .providers.ColumnarLoader import ColumnarLoader
 from .providers.DelimitedLoader import DelimitedLoader
@@ -208,6 +210,9 @@ class LoaderFactory:
                        "sections": len(loaded.sections),
                        "duration_ms": round(elapsed * 1000, 1)})
         loaded.metadata = {**(loaded.metadata or {}), "extractor": chosen}
+        modified = file_modified(file_path, file_extension(file_name))
+        if modified:
+            loaded.metadata[MODIFIED] = modified
         return loaded
 
     @staticmethod

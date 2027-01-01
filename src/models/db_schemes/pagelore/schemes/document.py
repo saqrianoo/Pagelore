@@ -112,6 +112,9 @@ class Document(SQLAlchemyBase):
     )
 
     def to_dict(self, with_sections: bool = False) -> dict:
+        # Not at the top: Alembic imports these models without the app.
+        from utils.dates import content_date
+
         data = {
             "document_id": self.document_id,
             "project_id": self.project_id,
@@ -132,6 +135,7 @@ class Document(SQLAlchemyBase):
             "source_info": self.source_info,
             "external_id": self.external_id,
             "version": self.version,
+            "content_date": content_date(self),
             "chunk_count": self.chunk_count,
             "chunking": self.chunking,
             "job_id": self.job_id,

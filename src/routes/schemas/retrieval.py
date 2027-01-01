@@ -16,6 +16,7 @@ from stores.llm.query_transform import (DEFAULT_HYPOTHETICAL_DOCUMENTS,
                                         MAX_VARIANTS, VECTOR_ONLY_KINDS, QueryTransformOptions)
 from stores.graph.settings import GraphRetrievalOptions
 from .access import RequestIdentity
+from .data import ReplacingDocument
 from .vectordb import Text, Vector, _exactly_one
 
 IdList = List[int]
@@ -410,7 +411,14 @@ class RetrievedDocument(BaseModel):
     source_uri: Optional[str] = None
     external_id: Optional[str] = None
     version: Optional[int] = None
-    created_at: Optional[datetime] = None
+    content_date: Optional[datetime] = Field(
+        None, description="When the content last changed, as far as known: your `last_date` or "
+                          "`date` metadata, the last message of an email or chat, a ticket's "
+                          "last update, the date in the file, or the web server's or S3's.")
+    replaced_by: List[ReplacingDocument] = Field(
+        default_factory=list, description="The current documents that replace it (by their "
+                                          "`replaces` metadata).")
+    created_at: Optional[datetime] = Field(None, description="When it was added to Pagelore.")
     hits: int = Field(description="Results from this document.")
     best_score: float
 

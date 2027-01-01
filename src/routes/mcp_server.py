@@ -71,6 +71,10 @@ Pagelore is a document search service. Its documents are grouped in projects.
   search misses.
 - list_documents lists or counts every document of a kind (folder, type,
   source, date, metadata), for "all" and "how many" questions.
+- When results disagree, compare content_date (when the document last changed)
+  and replaced_by (the documents that replace it): answer from the current one
+  and say what the older one says. created_at is only when a document was
+  added to Pagelore.
 - Quote or cite the `citation` of the results you use. When the passages are
   not enough, read_document reads the document from its start or from a page,
   a part at a time.
@@ -254,17 +258,26 @@ def _metadata(document: dict) -> dict:
     found = document.get("document_metadata") or {}
     fields = {k: found[k] for k in RECORD_FIELDS if k in found} if RECORD_TYPE in found else {}
     fields.pop("participants", None)
-    for name, same in (("thread", "record_id"), ("last_date", "date")):
-        if name in fields and fields[name] == fields.get(same):
-            del fields[name]
+    if fields.get("thread") == fields.get("record_id"):
+        fields.pop("thread", None)
+    if fields.get("last_date") in (fields.get("date"), document.get("content_date")):
+        fields.pop("last_date", None)
     return {**fields, **(document.get("metadata") or {})}
+
+
+def _shown(document: dict, keys: Tuple[str, ...]) -> dict:
+    """These fields of a document, without the empty ones."""
+    replaced_by = [{k: v for k, v in other.items() if v is not None}
+                   for other in document.get("replaced_by") or []]
+    document = {**document, "metadata": _metadata(document), "replaced_by": replaced_by}
+    return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
 
 
 def _document_summary(document: dict) -> dict:
     keys = ("document_id", "file_name", "status", "source", "source_uri", "external_id",
-            "version", "chunk_count", "metadata", "error", "created_at")
-    document = {**document, "metadata": _metadata(document)}
-    return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
+            "version", "chunk_count", "content_date", "replaced_by", "metadata", "error",
+            "created_at")
+    return _shown(document, keys)
 
 
 def _listed_document(document: dict) -> dict:
@@ -336,11 +349,16 @@ def _extract(text: str, query: str, length: int = SHORT_CHARS) -> str:
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
-def _short_result(result: dict, query: str) -> dict:
+def _short_result(result: dict, query: str, document: dict) -> dict:
     # The citation names the file, and the order gives the rank.
-    return {"score": round(result["score"], 4), "citation": result["citation"],
-            "text": _extract(result["text"], query),
-            "project_id": result["project_id"], "document_id": result["document_id"]}
+    short = {"score": round(result["score"], 4), "citation": result["citation"],
+             "text": _extract(result["text"], query),
+             "project_id": result["project_id"], "document_id": result["document_id"]}
+    if document.get("content_date"):
+        short["content_date"] = document["content_date"]
+    if document.get("replaced_by"):
+        short["replaced_by"] = [other["document_id"] for other in document["replaced_by"]]
+    return short
 
 
 def _full_result(result: dict) -> dict:
@@ -351,9 +369,8 @@ def _full_result(result: dict) -> dict:
 
 
 def _found_document(document: dict) -> dict:
-    keys = ("document_id", "source", "source_uri", "created_at", "metadata")
-    document = {**document, "metadata": _metadata(document)}
-    return {k: document.get(k) for k in keys if document.get(k) not in (None, {}, [])}
+    return _shown(document, ("document_id", "source", "source_uri", "content_date",
+                             "replaced_by", "created_at", "metadata"))
 
 
 def _section_heading(section: dict, unit: Optional[str]) -> str:
@@ -417,7 +434,10 @@ async def search(
 ) -> Dict[str, Any]:
     """Find the passages most relevant to a query, each with its citation
     (file, page, section) and the document it comes from. `documents` holds
-    each document's date, source and metadata."""
+    each document's dates, source and metadata: content_date is when it last
+    changed, and replaced_by names the newer documents that replace it (with
+    short=true, their ids in each result); search in those (document_ids) for
+    the current answer."""
     if not project_ids:
         listed = await call_api("GET", "/api/v1/projects",
                                 params={"page": 1, "page_size": MAX_SEARCH_PROJECTS})
@@ -443,7 +463,9 @@ async def search(
     if identity:
         request["user"] = identity
     body = await call_api("POST", "/api/v1/retrieve", body=request)
-    results = [_short_result(result, query) if short else _full_result(result)
+    found = {d["document_id"]: d for d in body.get("documents") or []}
+    results = [_short_result(result, query, found.get(result["document_id"], {}))
+               if short else _full_result(result)
                for result in body["results"]]
     answer: Dict[str, Any] = {"query": query, "mode": body.get("mode"), "results": results}
     if body.get("documents") and not short:
@@ -473,10 +495,11 @@ async def list_documents(
     user: UserIdArg = None,
     groups: GroupsArg = None,
 ) -> Dict[str, Any]:
-    """Every document of a project that matches the filters, newest first,
-    with the total; or how many there are of each kind (count_by). Use it
-    for "all", "every" and "how many" questions, where search only finds the
-    best matches."""
+    """Every document of a project that matches the filters, last added
+    first, with the total; or how many there are of each kind (count_by). Use
+    it for "all", "every" and "how many" questions, where search only finds
+    the best matches. content_date is when a document last changed, and
+    replaced_by names the newer documents that replace it."""
     path = f"/api/v1/projects/{project_id}/documents"
     params = {"folder": folder or None, "file_extension": file_extensions or None,
               "source": sources or None, "created_after": created_after or None,
@@ -563,7 +586,8 @@ async def read_document(
     """A document's extracted text, section by section (with page, slide or
     title headings). A long one comes in parts of max_tokens: while there is
     a next_start, call again with start=next_start for more. total_tokens is
-    the size of the whole document."""
+    the size of the whole document. When it has replaced_by, those documents
+    are the current ones."""
     if start and page is not None:
         raise ToolError("Pass start or page, not both.")
     body = await call_api("GET", f"/api/v1/projects/{project_id}/documents/{document_id}",

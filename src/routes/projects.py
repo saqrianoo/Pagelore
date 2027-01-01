@@ -3,7 +3,7 @@ import logging
 import shutil
 from collections import Counter
 from datetime import datetime
-from typing import Annotated, List, Literal, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 
 from fastapi import (APIRouter, Depends, File, Form, HTTPException, Path, Query,
                      Response, UploadFile, status)
@@ -221,15 +221,27 @@ async def reindex_project(project_id: ProjectId, request: ReindexRequest,
 # ------------------------- documents -------------------------
 
 def _document_dict(document: Document, state: Optional[IndexState],
-                   with_sections: bool = False, viewer: Optional[Viewer] = None) -> dict:
+                   with_sections: bool = False, viewer: Optional[Viewer] = None,
+                   replaced_by: Optional[Dict[int, List[dict]]] = None) -> dict:
     """A document with ``stale`` (unknown, so null, when the vector DB can
-    not be reached). Restricted callers don't see who else may read it."""
+    not be reached) and what replaces it (from ``_replaced_by``). Restricted
+    callers don't see who else may read it."""
     data = document.to_dict(with_sections=with_sections)
+    if replaced_by is not None:
+        data["replaced_by"] = replaced_by.get(document.document_id, [])
     if viewer is not None:
         data["access"] = None
     if document.status == DocumentStatusEnum.INDEXED.value and state is not None:
         data["stale"] = not is_current(document, state.collection_id)
     return data
+
+
+async def _replaced_by(processor: ProcessController, documents: List[Document],
+                       viewer: Optional[Viewer] = None) -> Dict[int, List[dict]]:
+    """The current documents that replace each of these, of those the viewer
+    may see."""
+    return await run_in_threadpool(processor.document_model.replaced_by, documents,
+                                   viewer.principals if viewer else None)
 
 
 async def _visible_document(processor: ProcessController, project_id: int, document_id: int,
@@ -414,7 +426,9 @@ async def list_documents(
         filters, state = await _document_filters(query, processor, project_id, viewer)
         items, total = await run_in_threadpool(
             processor.document_model.list_documents, project_id, page, page_size, filters)
-    return {"documents": [_document_dict(d, state, viewer=viewer) for d in items],
+        replaced_by = await _replaced_by(processor, items, viewer)
+    return {"documents": [_document_dict(d, state, viewer=viewer, replaced_by=replaced_by)
+                          for d in items],
             "total": total,
             "page": page, "page_size": page_size}
 
@@ -485,7 +499,9 @@ async def get_document(project_id: ProjectId, document_id: DocumentId, processor
         project = await run_in_threadpool(processor.get_project, project_id)
         document = await _visible_document(processor, project_id, document_id, viewer)
         state = await run_in_threadpool(processor.try_index_state, project)
-    return _document_dict(document, state, with_sections=with_sections, viewer=viewer)
+        replaced_by = await _replaced_by(processor, [document], viewer)
+    return _document_dict(document, state, with_sections=with_sections, viewer=viewer,
+                          replaced_by=replaced_by)
 
 
 @projects_router.patch("/{project_id}/documents/{document_id}", response_model=DocumentResponse,
@@ -514,7 +530,8 @@ async def update_document(project_id: ProjectId, document_id: DocumentId,
                                     request.access.to_access(), [document_id])
             document = await run_in_threadpool(processor.get_document, project_id, document_id)
         state = await run_in_threadpool(processor.try_index_state, project)
-    return _document_dict(document, state)
+        replaced_by = await _replaced_by(processor, [document])
+    return _document_dict(document, state, replaced_by=replaced_by)
 
 
 @projects_router.delete("/{project_id}/documents/{document_id}",
@@ -559,7 +576,8 @@ async def process_document(project_id: ProjectId, document_id: DocumentId,
                                                     request.reload, request.force)
         await run_in_threadpool(jobs.queue_auto_graph_build, project_id)
         state = await run_in_threadpool(processor.try_index_state, project)
-    return _document_dict(document, state)
+        replaced_by = await _replaced_by(processor, [document])
+    return _document_dict(document, state, replaced_by=replaced_by)
 
 
 @projects_router.post("/{project_id}/documents/{document_id}/preview",
