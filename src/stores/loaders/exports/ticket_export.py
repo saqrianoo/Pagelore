@@ -124,6 +124,11 @@ def _jira_rows(rows: List[_Row]) -> Iterator[ExportedDocument]:
             "ticket_type": row.get("Issue Type"), "status": row.get("Status"),
             "priority": row.get("Priority"), "assignee": row.get("Assignee"),
             "sender": row.get("Reporter", "Creator"), "labels": row.all("Labels"),
+            "resolution": row.get("Resolution"),
+            "components": row.all("Component/s") or row.all("Components"),
+            "affects_versions": row.all("Affects Version/s") or row.all("Affects versions"),
+            "fix_versions": row.all("Fix Version/s") or row.all("Fix versions"),
+            "environment": row.get("Environment"),
             "date": row.get("Created"), "last_date": row.get("Updated"), "links": links,
             "text": row.get("Description"), "messages": messages})
 
@@ -214,7 +219,11 @@ def _jira_issue(item: dict) -> ExportedDocument:
         "ticket_type": _name(fields.get("issuetype")), "status": _name(fields.get("status")),
         "priority": _name(fields.get("priority")), "assignee": _name(fields.get("assignee")),
         "sender": _name(fields.get("reporter")) or _name(fields.get("creator")),
-        "labels": _names(fields.get("labels")), "date": fields.get("created"),
+        "labels": _names(fields.get("labels")), "resolution": _name(fields.get("resolution")),
+        "components": _names(fields.get("components")),
+        "affects_versions": _names(fields.get("versions")),
+        "fix_versions": _names(fields.get("fixVersions")),
+        "environment": _jira_text(fields.get("environment")), "date": fields.get("created"),
         "last_date": fields.get("updated"), "links": links,
         "text": _jira_text(fields.get("description")), "messages": messages,
     }, source_uri=f"{site.scheme}://{site.netloc}/browse/{item['key']}"

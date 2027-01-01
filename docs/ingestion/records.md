@@ -43,12 +43,29 @@ URL stays one document.
 
 A large export takes a while to embed: use `background=true`.
 
-!!! warning "Private conversations"
+## Private Slack conversations
 
-    A Slack export can hold private channels and direct messages. All its
-    documents get the upload's `access`
-    ([Document permissions](../configuration/permissions.md)); Pagelore does
-    not copy who could see them in Slack.
+A Slack export can hold private channels and direct messages. Each gets the
+people who are in it as its access list
+([Document permissions](../configuration/permissions.md)):
+
+| Conversation | Who sees it |
+|---|---|
+| Public channel | As the upload's `access` says; without one, everyone |
+| Private channel, direct message | Its members, by the email address in the export (in lower case), whatever the upload's `access` says |
+| One that is in none of the export's lists, whose members have no address, or that has over 1000 members | Only callers without an identity |
+
+- **Send the same address as `user.id`** when you search for someone, in
+  lower case.
+- **A newer export updates the lists**, also of conversations that have not
+  changed, so someone who left a channel stops seeing it. This replaces
+  changes you made to those lists yourself. Between exports, nothing is
+  updated.
+- Members whose Slack account is deactivated are left out.
+- Lists apply only to requests that say who is asking. A caller without an
+  identity sees every document.
+- With `SPLIT_EXPORTS=false`, and for files in the ZIP that are not messages,
+  only the upload's `access` counts.
 
 ## Typed fields
 
@@ -63,16 +80,18 @@ A large export takes a while to embed: use `background=true`.
 | `participants` | Everyone in From, To and Cc | Everyone who wrote | Reporter, assignee, commenters |
 | `date`, `last_date` | First and last message | First and last message | Created, last updated |
 | `status`, `priority`, `assignee`, `labels`, `project`, `ticket_type` | | | As in the tracker |
+| `resolution`, `components`, `affects_versions`, `fix_versions` | | | As in Jira |
 
 - **Dates** are ISO 8601 in UTC (`2024-01-05T09:12:00Z`), so
   `{"date": {"$gte": "2024-01-05"}}` compares them in order. A date without
   a time zone is read as UTC, and one that could mean two days (`01/02/2024`)
   is left out.
 - **Several values:** `sender` is a list when several people wrote, and
-  `participants` and `labels` always are. A bare value matches a list that contains it.
+  `participants`, `labels`, `components` and the versions always are. A
+  bare value matches a list that contains it.
 - **Email addresses** are in lower case.
-- **Links:** the links between tickets ("blocks ENG-3") are in the text,
-  not in a field.
+- **Only in the text:** links between tickets ("blocks ENG-3") and a Jira
+  ticket's environment.
 
 The fields are in the document's `document_metadata`. Filters
 (`metadata`), counts (`metadata.<key>`) and the [MCP tools](../mcp.md) read

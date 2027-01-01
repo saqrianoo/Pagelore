@@ -146,6 +146,42 @@ def test_limits(api, pid, monkeypatch):
     assert "ARCHIVE_MAX_TOTAL_SIZE_MB" in body["results"][0]["message"]
 
 
+def test_private_slack_conversations(api, pid):
+    ann, bob, cy = "ann@example.com", "bob@example.com", "cy@example.com"
+
+    def channels(user=None, **identity):
+        identity = {"user": user, **identity} if user else identity
+        found = api.documents(pid, **identity)["documents"]
+        return {d["external_id"].split("/")[2] for d in found}
+
+    def upload(files, **form):
+        return api.upload(pid, raw=[("slack.zip", samples.slack_zip(files))], **form)
+
+    # The upload's access is for the public channels only.
+    body = upload(samples.slack_with_private(), access=json.dumps({"groups": ["staff"]}))
+    leads = next(r["document"] for r in body["results"] if "leads/" in r["file_name"])
+    assert leads["access"] == {"public": False, "users": [ann, cy], "groups": []}
+    assert channels(ann) == {"D1", "leads"}
+    assert channels(bob, groups="staff") == {"eng", "D1", "flagged"}
+    assert channels("zoe@example.com") == set()
+    assert channels() == {"eng", "D1", "leads", "flagged", "unlisted"}
+
+    # Search follows it, in every mode.
+    for mode in ("vector", "keyword", "hybrid"):
+        found = {user: {r["file_name"].split("/")[1] for r in api.retrieve(
+                    pid, query="budget leads", top_k=20, mode=mode,
+                    user={"id": user})["results"]} for user in (bob, cy)}
+        assert "leads" in found[cy] and not found[bob] & {"leads", "unlisted"}, (mode, found)
+
+    # Bob joins and Cy leaves: also for the messages that have not changed.
+    body = upload(samples.slack_with_private(leads=["U1", "U2"]))
+    assert body["counts"] == {"duplicate": 7}
+    leads = next(r["document"] for r in body["results"] if "leads/" in r["file_name"])
+    assert leads["access"]["users"] == [ann, bob]
+    assert channels(cy) == set() and "leads" in channels(bob)
+    assert "eng" in channels(bob, groups="staff") and "eng" not in channels(bob)
+
+
 def test_without_splitting(api, pid, monkeypatch):
     monkeypatch.setenv("SPLIT_EXPORTS", "false")
     body = api.upload(pid, raw=[("inbox.mbox", samples.MBOX.encode()),
@@ -210,7 +246,8 @@ def test_mcp(api, corpus):
                 "sender": "Ann Lee", "date": "2024-01-05T09:12:00Z",
                 "last_date": "2024-01-06T13:00:00Z", "status": "Done", "priority": "High",
                 "assignee": "Bob", "labels": ["auth", "web"], "project": "Engineering",
-                "ticket_type": "Bug"}
+                "ticket_type": "Bug", "resolution": "Duplicate", "components": ["web", "api"],
+                "affects_versions": ["4.1"], "fix_versions": ["4.2"]}
             found = await client.call("search", {
                 "query": "deploy", "project_ids": [corpus], "metadata": {"channel": "eng"}})
             assert found["results"]

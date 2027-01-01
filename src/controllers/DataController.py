@@ -221,7 +221,9 @@ class DataController(BaseController):
                         archive: Optional[str]) -> List[ReceivedFile]:
         """Store each conversation or ticket of an export as a JSON record
         and create its document. Its external_id is the export's own id for
-        it, below the request's external_id if there is one."""
+        it, below the request's external_id if there is one. An access list
+        from the export wins over the request's, and is also set on a
+        conversation that has not changed: people join and leave."""
         source = source or DocumentSource()
         results: List[ReceivedFile] = []
         left_out = 0
@@ -244,10 +246,19 @@ class DataController(BaseController):
             if source.external_id:
                 external_id = f"{source.external_id}/{external_id}"
             external_id = external_id[:MAX_EXTERNAL_ID_LENGTH]
-            results.append(self.register(
+            received = self.register(
                 project_id, display, path, len(data), hashlib.sha256(data).hexdigest(),
                 archive=archive, source=replace(source, external_id=external_id,
-                                                source_uri=exported.source_uri)))
+                                                source_uri=exported.source_uri,
+                                                access=exported.access or source.access))
+            document = received.document
+            if (exported.access is not None and received.status == UploadStatus.DUPLICATE
+                    and document.external_id == external_id
+                    and document.acl != exported.access.to_acl()):
+                self.document_model.set_access(project_id, exported.access,
+                                               external_ids=[external_id])
+                document.acl = exported.access.to_acl()
+            results.append(received)
         if left_out:
             results.append(ReceivedFile(
                 export_name, UploadStatus.REJECTED, archive=archive,

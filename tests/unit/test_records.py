@@ -181,6 +181,50 @@ def test_slack_export():
     assert found["slack/T1/D1/2024-01-06"].record["channel"] == "DM: Ann Lee, Bob"
 
 
+def test_files_in_older_slack_exports():
+    """One "file", and comments on it that name their writer elsewhere."""
+    file = {"id": "F1", "name": "plan.pdf"}
+    days = {"users.json": [{"id": "U064ABCDE", "real_name": "Ann Lee"},
+                           {"id": "U064ABCDF", "real_name": "Bob"}],
+            "channels.json": [{"id": "C1", "name": "eng"}],
+            "eng/2016-01-05.json": [
+                {"subtype": "file_share", "user": "U064ABCDE", "ts": "1451985120.0",
+                 "file": file,
+                 "text": "<@U064ABCDE|ann> uploaded a file: <https://x.example|Plan>"},
+                {"subtype": "file_comment", "user": None, "ts": "1451985130.0", "file": file,
+                 "comment": {"user": "U064ABCDF", "comment": "Nice"},
+                 "text": "<@U064ABCDF> commented on U064ABCDE's file <https://x.example|Plan>: "
+                         "Nice"}]}
+    archive = zipfile.ZipFile(io.BytesIO(samples.slack_zip(days)))
+    (day,) = SlackExport.find(archive, 10**6).documents()
+    shared, comment = day.record["messages"]
+    assert (shared["sender"], shared["attachments"]) == ("Ann Lee", ["plan.pdf"])
+    assert (comment["sender"], comment["text"]) == \
+        ("Bob", "@Bob commented on Ann Lee's file Plan (https://x.example): Nice")
+
+
+def test_slack_access():
+    def access(files):
+        return {d.external_id.split("/")[2]: d.access and (d.access.public, d.access.users)
+                for d in slack(files).documents()}
+    ann, bob, cy = "ann@example.com", "bob@example.com", "cy@example.com"
+    # Not the member who left Slack, nor the one without an address.
+    assert access(samples.slack_with_private()) == {
+        "eng": None, "D1": (False, (ann, bob)), "leads": (False, (ann, cy)),
+        "flagged": (False, (bob,)), "unlisted": (False, ())}
+    # Without addresses or a readable list of channels, nobody.
+    assert access(samples.SLACK) == {"eng": None, "D1": (False, ())}
+    assert access(samples.slack_with_private(**{"channels.json": None}))["eng"] == (False, ())
+    # A name in both lists is private; a list can be too long for a document.
+    both = [{"id": "G2", "name": "eng", "members": ["U2"]}]
+    assert access(samples.slack_with_private(**{"groups.json": both}))["eng"] == (False, (bob,))
+    many = [{"id": str(n), "team_id": "T1", "profile": {"email": f"u{n}@example.com"}}
+            for n in range(1001)]
+    group = [{"id": "G1", "name": "leads", "members": [u["id"] for u in many]}]
+    assert access(samples.slack_with_private(
+        **{"users.json": many, "groups.json": group}))["leads"] == (False, ())
+
+
 def test_slack_export_is_recognized():
     assert slack(folder="").days.keys() == {"eng", "D1"}
     assert slack({"users.json": [], "eng/2024-01-05.json": []}) is None
@@ -213,9 +257,13 @@ def test_jira_csv(write):
         "parent": "ENG-1", "sender": "Ann Lee", "participants": ["Ann Lee", "Bob"],
         "date": "2024-01-05T09:12:00Z", "last_date": "2024-01-06T13:00:00Z", "status": "Done",
         "priority": "High", "assignee": "Bob", "labels": ["auth", "web"],
-        "project": "Engineering", "ticket_type": "Bug"}
+        "project": "Engineering", "ticket_type": "Bug", "resolution": "Duplicate",
+        "components": ["web", "api"], "affects_versions": ["4.1"], "fix_versions": ["4.2"]}
     first, fixed, thanks = [s.text for s in record_sections(bug.record)]
-    assert first.startswith("ENG-12: Login fails\nType: Bug\nStatus: Done\n")
+    assert first.startswith("ENG-12: Login fails\nType: Bug\nStatus: Done\n"
+                            "Resolution: Duplicate\n")
+    assert "Components: web, api\nAffects versions: 4.1\nFix versions: 4.2\n" \
+           "Environment: Linux\n" in first
     assert "Links: Blocks ENG-3" in first and first.endswith("Steps:\nopen the page")
     assert fixed == "Comment by Bob (2024-01-05 10:00):\nFixed; really"
     assert thanks.endswith("Thanks")
@@ -239,6 +287,8 @@ def test_json_tickets(write):
     (issue,) = open_export(write("a.json", {"issues": [samples.JIRA_ISSUE]}), "a.json")
     assert issue.source_uri == "https://acme.atlassian.net/browse/ENG-5"
     first, comment = [s.text for s in record_sections(issue.record)]
+    assert "Resolution: Fixed" in first and "Environment" not in first
+    assert "Components: search\nAffects versions: 4.1\nFix versions: 4.2\n" in first
     assert first.endswith("Links: is blocked by ENG-3\n\n"
                           "Ask @Bob\ndocs (https://d.example.com)\n\n- one\n\na | b")
     assert comment == "Comment by Bob (2024-01-06 09:12):\nLooking."

@@ -30,7 +30,8 @@ from .LoaderInterface import Section, clean_text
 MAX_LIST_ITEMS = 100
 MAX_VALUE_LENGTH = 512
 MAX_TITLE_LENGTH = 200
-_LIST_FIELDS = ("sender", "participants", "labels")
+_LIST_FIELDS = ("sender", "participants", "labels", "components", "affects_versions",
+                "fix_versions")
 _DATE_FIELDS = ("date", "last_date")
 # "+0000" -> "+00:00" and any number of decimals: Python 3.10 reads neither.
 _ISO = re.compile(r"^(\d{4}-\d\d-\d\d)(?:[T ](\d\d:\d\d(?::\d\d)?)(?:[.,]\d+)?"
@@ -213,10 +214,15 @@ def _head(record: dict, fields: dict, title: Optional[str]) -> Optional[str]:
         return ""
     lines = [title or ""]
     for label, value in (("Type", fields.get("ticket_type")), ("Status", fields.get("status")),
+                         ("Resolution", fields.get("resolution")),
                          ("Priority", fields.get("priority")), ("Project", fields.get("project")),
                          ("Reporter", _join(record.get("sender"))),
                          ("Assignee", fields.get("assignee")),
                          ("Labels", _join(record.get("labels"))),
+                         ("Components", _join(record.get("components"))),
+                         ("Affects versions", _join(record.get("affects_versions"))),
+                         ("Fix versions", _join(record.get("fix_versions"))),
+                         ("Environment", _text(record.get("environment"))),
                          ("Created", _day_and_time(record.get("date"))),
                          ("Updated", _day_and_time(record.get("last_date"))),
                          ("Parent", fields.get("parent")),
