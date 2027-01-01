@@ -144,7 +144,7 @@ def check_plan() -> None:
 
 
 def ask(question: str, url: str, model: str, system: str = SYSTEM, schema: dict = SCHEMA,
-        timeout: int = 240) -> dict:
+        timeout: int = 240, max_turns: int = 15, fields: tuple = ("answer", "reason")) -> dict:
     """One question to Claude Code with Pagelore's read tools: its answer,
     the tool calls it made and the tokens it used."""
     servers = {"mcpServers": {"pagelore": {"type": "http", "url": f"{url}/mcp"}}}
@@ -154,7 +154,7 @@ def ask(question: str, url: str, model: str, system: str = SYSTEM, schema: dict 
                "--tools", "", "--restricted", "--disable-slash-commands",
                "--allowedTools", ",".join(f"mcp__pagelore__{tool}" for tool in READ_TOOLS),
                "--disallowedTools", ",".join(f"mcp__pagelore__{tool}" for tool in OTHER_TOOLS),
-               "--max-turns", "15", "--no-session-persistence",
+               "--max-turns", str(max_turns), "--no-session-persistence",
                "--output-format", "stream-json", "--verbose"]
     started = time.monotonic()
     # An empty folder: no CLAUDE.md or project settings.
@@ -179,7 +179,7 @@ def ask(question: str, url: str, model: str, system: str = SYSTEM, schema: dict 
                 shown.append(block.get("content"))
     usage = end.get("usage") or {}
     answer = end.get("structured_output") or {}
-    return {"answer": answer.get("answer"), "reason": answer.get("reason"),
+    return {**{field: answer.get(field) for field in fields},
             "error": None if answer and not end.get("is_error") else
             str(end.get("result") or end.get("subtype") or run.stderr)[-500:],
             "calls": calls, "shown": shown, "model": start.get("model"),
