@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from models.access import Access
+
 from ..records import shorten
 
 MAX_NAME_LENGTH = 80
@@ -21,6 +23,8 @@ class ExportedDocument:
     external_id: str
     record: Optional[Dict[str, Any]] = None
     source_uri: Optional[str] = None
+    # Who may see it, when the export says so (None: as the upload says).
+    access: Optional[Access] = None
     # Why it could not be read (then there is no record).
     error: Optional[str] = None
 

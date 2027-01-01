@@ -19,4 +19,5 @@ RECORD_FIELDS = (
     "date", "last_date",
     # Tickets.
     "status", "priority", "assignee", "labels", "project", "ticket_type",
+    "resolution", "components", "affects_versions", "fix_versions",
 )

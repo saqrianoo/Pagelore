@@ -5,6 +5,7 @@ import zipfile
 from collections import Counter
 from typing import Any, Dict, Iterator, List, Optional, Set
 
+from models.access import MAX_ACL_ENTRIES, Access, check_user_id
 from utils.record_fields import RECORD_TYPE
 
 from ..records import shorten, utc_date
@@ -15,7 +16,10 @@ _CHANNEL_LISTS = ("channels.json", "groups.json", "dms.json", "mpims.json")
 # Joins, renames, pins...: not something a person said.
 _NOTICES = ("channel_", "group_", "bot_add", "bot_remove", "bot_enable", "bot_disable",
             "pinned_item", "unpinned_item", "reminder_add", "tombstone")
+# Some tools list every conversation in channels.json, with one of these set.
+_PRIVATE = ("is_private", "is_group", "is_im", "is_mpim")
 _TOKEN = re.compile(r"<([^<>\n]+)>")
+_USER_ID = re.compile(r"\b[UW][A-Z0-9]{8,}\b")
 _ENTITIES = (("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"))
 
 
@@ -24,7 +28,10 @@ class SlackExport:
     and a folder per channel with a JSON file per day).
 
     Each thread is a document, and so are the other messages of a channel's
-    day. A thread is read from all its days."""
+    day. A thread is read from all its days.
+
+    What is not in a public channel gets an access list: the email addresses
+    of the people Slack shows it to."""
 
     def __init__(self, archive: zipfile.ZipFile, root: str, max_file_size: int):
         self.archive = archive
@@ -68,6 +75,7 @@ class SlackExport:
 
     def _channel(self, folder: str, prefix: str) -> Iterator[ExportedDocument]:
         channel = self.channels.get(folder, folder)
+        access = self._access(folder)
         threads: Dict[str, Dict[str, dict]] = {}
         days: Dict[str, Dict[str, dict]] = {}
         for info in self.days[folder]:
@@ -102,22 +110,38 @@ class SlackExport:
                 # its own, or it would replace the one with the whole thread.
                 record["parent"] = record["thread"]
             yield self._document(folder, channel, f"{prefix}/{folder}/{first}",
-                                 record, ordered, messages[first]["day"])
+                                 record, ordered, messages[first]["day"], access)
         for day, messages in sorted(days.items()):
             record = {RECORD_TYPE: "chat", "record_id": f"{folder}/{day}",
                       "thread": f"{folder}/{day}"}
             yield self._document(folder, channel, f"{prefix}/{folder}/{day}",
-                                 record, _in_order(messages), day)
+                                 record, _in_order(messages), day, access)
 
     @staticmethod
     def _document(folder: str, channel: str, external_id: str, record: dict,
-                  messages: List[dict], day: str) -> ExportedDocument:
+                  messages: List[dict], day: str,
+                  access: Optional[Access]) -> ExportedDocument:
         title = shorten(next((m["text"] for m in messages if m["text"]), ""),
                         MAX_NAME_LENGTH) or channel
         messages = [{k: v for k, v in m.items() if k != "day" and v} for m in messages]
         return ExportedDocument(
             f"{folder}/{day} {name_part(title)}.json", external_id,
-            {**record, "title": title, "channel": channel, "messages": messages})
+            {**record, "title": title, "channel": channel, "messages": messages},
+            access=access)
+
+    # ------------------------- access -------------------------
+
+    def _access(self, folder: str) -> Optional[Access]:
+        """None for a public channel; else its members. Nobody when they, or
+        the channel, are not in the export: a private conversation is never
+        shown by mistake."""
+        if folder in self.public:
+            return None
+        users = {self.emails[m] for m in self.channel_members.get(folder, ())
+                 if m in self.emails}
+        if len(users) > MAX_ACL_ENTRIES:
+            users = set()
+        return Access(public=False, users=tuple(sorted(users)))
 
     # ------------------------- names -------------------------
 
@@ -141,17 +165,30 @@ class SlackExport:
         teams = Counter(str(u["team_id"]) for u in users if u.get("team_id"))
         # Two workspaces both have a #general.
         self.team = teams.most_common(1)[0][0] if teams else ""
+        self.emails = {str(u.get("id")): email for u in users
+                       if not u.get("deleted") and (email := _user_email(u))}
+        self.public: Set[str] = set()
+        self.channel_members: Dict[str, List[str]] = {}
         self.channels: Dict[str, str] = {}
         self.channel_ids: Dict[str, str] = {}
+        private: Set[str] = set()
         for name in _CHANNEL_LISTS:
             for item in self._list(name):
                 folder = str(item.get("name") or item.get("id"))
                 label = folder
+                members = item.get("members")
+                members = [str(m) for m in members] if isinstance(members, list) else []
+                if name == "channels.json" and not any(item.get(key) for key in _PRIVATE):
+                    self.public.add(folder)
+                else:
+                    private.add(folder)
+                    self.channel_members[folder] = members
                 if name in ("dms.json", "mpims.json"):
-                    people = [self.users.get(str(m), str(m)) for m in item.get("members") or []]
+                    people = [self.users.get(m, m) for m in members]
                     label = "DM: " + ", ".join(people) if people else folder
                 self.channels[folder] = label
                 self.channel_ids[str(item.get("id"))] = label
+        self.public -= private
 
     # ------------------------- messages -------------------------
 
@@ -162,13 +199,18 @@ class SlackExport:
         if str(message.get("subtype") or "").startswith(_NOTICES):
             return None
         text = self._clean(message.get("text"))
+        if message.get("subtype") == "file_comment":
+            # Exports from before 2018: "<@U1> commented on U2's file ...".
+            text = _USER_ID.sub(lambda m: self.users.get(m.group(), m.group()), text)
         if not text:  # apps often write in attachments only
             parts = [self._clean(a.get(key)) for a in _dicts(message.get("attachments"))
                      for key in ("pretext", "title", "text")]
             text = "\n".join(p for p in parts if p) or "\n".join(
                 filter(None, (self._clean(a.get("fallback"))
                               for a in _dicts(message.get("attachments")))))
-        files = [str(f.get("name") or f.get("title")) for f in _dicts(message.get("files"))
+        # (One "file" before 2018, a list of "files" since.)
+        files = [str(f.get("name") or f.get("title"))
+                 for f in _dicts(message.get("files")) or _dicts([message.get("file")])
                  if f.get("name") or f.get("title")]
         if not text and not files:
             return None
@@ -176,7 +218,9 @@ class SlackExport:
                 "text": text, "attachments": files}
 
     def _sender(self, message: dict) -> str:
-        user = str(message.get("user") or "")
+        comment = message.get("comment")  # who wrote a comment on a file
+        user = str(message.get("user") or
+                   (comment.get("user") if isinstance(comment, dict) else None) or "")
         if user in self.users:
             return self.users[user]
         for profile in (message.get("user_profile"), message.get("bot_profile")):
@@ -222,6 +266,14 @@ def _in_order(messages: Dict[str, dict]) -> List[dict]:
 
 def _dicts(items: Any) -> List[dict]:
     return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+
+def _user_email(user: dict) -> Optional[str]:
+    profile = user.get("profile") if isinstance(user.get("profile"), dict) else {}
+    try:
+        return check_user_id(profile.get("email")).lower()
+    except ValueError:  # bots, and exports without email addresses
+        return None
 
 
 def _user_name(user: dict) -> str:

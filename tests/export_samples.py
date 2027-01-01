@@ -74,13 +74,35 @@ SLACK = {
     "D1/2024-01-06.json": [{"user": "U1", "ts": "1704532330.0", "text": "Hi Bob"}],
 }
 
+def slack_with_private(leads=("U1", "U3", "U4", "U5"), **files) -> dict:
+    """SLACK with email addresses, a private channel and other conversations
+    that are not public."""
+    def user(key, email, **more):
+        return {"id": key, "team_id": "T1", "name": key, "profile": {"email": email}, **more}
+
+    def day(text):
+        return [{"user": "U1", "ts": "1704532330.0", "text": text}]
+    return {**SLACK, "users.json": [
+                user("U1", "Ann@Example.com"), user("U2", "bob@example.com"),
+                user("U3", "left@example.com", deleted=True), user("U4", None),
+                user("U5", "cy@example.com")],
+            "channels.json": [{"id": "C1", "name": "eng"},
+                              {"id": "C2", "name": "flagged", "is_private": True,
+                               "members": ["U2"]}],
+            "groups.json": [{"id": "G1", "name": "leads", "members": list(leads)}],
+            "leads/2024-01-06.json": day("The budget of the leads"),
+            "flagged/2024-01-06.json": day("The budget of Bob"),
+            "unlisted/2024-01-06.json": day("The budget of nobody"), **files}
+
+
 JIRA_CSV = '''Summary,Issue key,Issue id,Issue Type,Status,Project name,Priority,Assignee,\
 Assignee Id,Reporter,Reporter Id,Created,Updated,Labels,Labels,Description,Parent,Comment,\
-Comment,Outward issue link (Blocks)
+Comment,Outward issue link (Blocks),Resolution,Component/s,Component/s,Fix Version/s,\
+Affects Version/s,Environment
 Login fails,ENG-12,100,Bug,Done,Engineering,High,Bob,b1,Ann Lee,a1,05/Jan/24 9:12 AM,\
 06/Jan/24 1:00 PM,auth,web,"Steps:
-open the page",101,"05/Jan/24 10:00 AM;b1;Fixed; really",Thanks,ENG-3
-Sign in,ENG-1,101,Epic,Open,Engineering,Low,,,Ann Lee,a1,04/Jan/24 9:00 AM,,,,,,,,
+open the page",101,"05/Jan/24 10:00 AM;b1;Fixed; really",Thanks,ENG-3,Duplicate,web,api,4.2,4.1,Linux
+Sign in,ENG-1,101,Epic,Open,Engineering,Low,,,Ann Lee,a1,04/Jan/24 9:00 AM,,,,,,,,,,,,,
 '''
 
 LINEAR_CSV = '''"ID","Team","Title","Description","Status","Priority","Project","Creator",\
@@ -106,6 +128,9 @@ JIRA_ISSUE = {
     "fields": {"summary": "Search is slow", "description": ADF, "status": {"name": "To Do"},
                "issuetype": {"name": "Task"}, "project": {"key": "ENG", "name": "Engineering"},
                "reporter": {"displayName": "Ann Lee"}, "assignee": None, "labels": ["speed"],
+               "resolution": {"name": "Fixed"}, "components": [{"name": "search"}],
+               "versions": [{"name": "4.1"}], "fixVersions": [{"name": "4.2"}],
+               "environment": None,
                "created": "2024-01-05T09:12:00.000+0100", "parent": {"key": "ENG-1"},
                "issuelinks": [{"type": {"inward": "is blocked by"},
                                "inwardIssue": {"key": "ENG-3"}}],

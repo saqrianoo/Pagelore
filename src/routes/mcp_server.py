@@ -228,9 +228,9 @@ MetadataArg = Annotated[Optional[Dict[str, Any]], Field(
     description="Only documents whose metadata matches, e.g. {\"team\": \"legal\", \"year\": "
                 "{\"$gte\": 2024}}. Operators: $eq $ne $in $nin $gt $gte $lt $lte $exists, $and "
                 "$or $not. Emails, chats and tickets have record_type (email, chat, ticket), "
-                "sender, participants, channel, date, last_date, status, assignee, labels, "
-                "record_id, thread and parent (the record_id it answers). list_documents with "
-                "count_by=metadata shows the keys in use.")]
+                "sender, participants, channel, date, last_date, status, resolution, assignee, "
+                "labels, components, record_id, thread and parent (the record_id it "
+                "answers). list_documents with count_by=metadata shows the keys in use.")]
 
 
 def _identity(user: Optional[str], groups: Optional[List[str]]) -> Optional[dict]:

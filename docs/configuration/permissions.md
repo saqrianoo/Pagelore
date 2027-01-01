@@ -54,6 +54,10 @@ curl -X POST http://localhost:8000/api/v1/projects/1/documents/text \
                   "access": {"users": ["cfo@acme.com"]}}]}'
 ```
 
+Private channels and direct messages in a **Slack export** get their members
+as access list by themselves
+([Private Slack conversations](../ingestion/records.md#private-slack-conversations)).
+
 A **new version** of a document keeps the previous version's access unless
 you send `access`. A file reported as a `duplicate` or `unchanged` is not
 stored again, so it keeps its access. Use the endpoints below to change it.
