@@ -204,8 +204,11 @@ The request is refused (422) when:
 
 `document_id`, `project_id`, `file_name`, `file_extension`, `mime_type`,
 `metadata` (yours), `document_metadata` (from the file), `source`,
-`source_uri`, `external_id`, `version`, `created_at`, `hits` (results from
-it) and `best_score`.
+`source_uri`, `external_id`, `version`, `content_date` (when its content last
+changed), `replaced_by` (the current documents that replace it: `document_id`,
+`file_name`, `content_date`), `created_at` (when it was added), `hits`
+(results from it) and `best_score`. See
+[Which document is current](../../ingestion/metadata.md#which-document-is-current).
 
 ### `stats`
 
@@ -291,7 +294,8 @@ curl -X POST "$BASE/projects/1/retrieve" -H "Authorization: Bearer $KEY" \
   "documents": [
     {"document_id": 31, "project_id": 1, "file_name": "terms.pdf", "file_extension": ".pdf",
      "metadata": {}, "document_metadata": {"title": "Terms of sale"}, "source": "upload",
-     "external_id": "terms.pdf", "version": 1, "hits": 1, "best_score": 0.83}
+     "external_id": "terms.pdf", "version": 1, "content_date": "2026-03-02T08:15:00Z",
+     "replaced_by": [], "hits": 1, "best_score": 0.83}
   ],
   "stats": {"candidates": 15, "vector_candidates": 15, "missing_chunk": 0, "filtered": 0,
             "below_threshold": 0, "duplicate": 0, "took_ms": 42.7},

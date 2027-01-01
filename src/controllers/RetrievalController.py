@@ -28,6 +28,7 @@ from stores.llm.query_transform import (KEYWORD_ONLY_KINDS, VECTOR_ONLY_KINDS,
                                         TransformedQuery, TransformResult)
 from stores.rerankers.RerankerInterface import RerankerInterface
 from utils import metrics, tracing
+from utils.dates import content_date
 from utils.logs import log_query_text
 from utils.telemetry import llm_purpose, stage
 
@@ -1051,6 +1052,7 @@ class RetrievalController(BaseController):
         with timed("assemble"):
             documents = {d.document_id: d for d in self.document_model.get_documents(
                 sorted({c.chunk.document_id for c in selected}))}
+            replaced_by = self.document_model.replaced_by(list(documents.values()), principals)
             contexts = self._contexts(selected, options.neighbors) if options.neighbors else {}
 
             results, summaries = [], {}
@@ -1114,6 +1116,8 @@ class RetrievalController(BaseController):
                         "source_uri": document.source_uri,
                         "external_id": document.external_id,
                         "version": document.version,
+                        "content_date": content_date(document),
+                        "replaced_by": replaced_by.get(document.document_id, []),
                         "created_at": document.created_at,
                         "hits": 0,
                         "best_score": candidate.score,

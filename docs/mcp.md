@@ -42,8 +42,9 @@ so any replica can answer it.
 | `user`, `groups` | none | Only what this user or these groups may see |
 
 Results are compact JSON text. Each has its `citation`, `text`, `score` and
-ids, and `documents` lists the date, source and metadata of every document
-found.
+ids, and `documents` lists the dates, source and metadata of every document
+found. `content_date` and `replaced_by` tell which one is
+[current](#which-document-is-current); with `short` they are in each result.
 
 For a question that needs several documents, an agent can look wide first and
 then read closely:
@@ -102,6 +103,31 @@ repeats its heading, marked `(continued)`.
 Tokens are estimated, since every model counts them in its own way: leave
 some room when a limit is strict.
 
+### Which document is current
+
+When documents disagree (last year's policy and this year's, two reports with
+different numbers), the agent needs to know which one to believe. `search`,
+`list_documents` and `read_document` show two fields for that, when they are
+known:
+
+| Field | |
+|---|---|
+| `content_date` | When the document last changed. `created_at` is only when it was added to Pagelore |
+| `replaced_by` | The current documents that replace it: `document_id`, `file_name`, `content_date`. With `short`, only their ids |
+
+```json
+{"citation": "travel-2025.pdf, page 2", "text": "The hotel limit is 120 EUR...",
+ "project_id": 1, "document_id": 31, "content_date": "2025-01-10T00:00:00Z", "replaced_by": [58]}
+```
+
+A replaced document is still found, so an agent can also say what changed:
+the server's instructions tell it to answer from the current document, and
+`search` with `document_ids: [58]` finds the new answer.
+
+Dates are read from your metadata, messages and tickets, the file, or its
+server; `replaced_by` only from the `replaces` metadata you set. See
+[Which document is current](ingestion/metadata.md#which-document-is-current).
+
 ### Emails, chats and tickets
 
 The `metadata` filter and `count_by` also read the
@@ -115,7 +141,8 @@ or "how many tickets are open?" exactly:
 | Tickets per status | `list_documents` with `metadata: {"record_type": "ticket"}` and `count_by: "metadata.status"` |
 | The sub-tickets of ENG-1 | `list_documents` with `metadata: {"parent": "ENG-1"}` |
 
-Results show these fields in `metadata`, without `participants`.
+Results show these fields in `metadata`, without `participants`, and without
+`last_date` when it is the `content_date`.
 
 ## Authentication
 

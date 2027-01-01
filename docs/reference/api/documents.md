@@ -30,6 +30,8 @@ and an API key in `$KEY`.
 | `source_info` | object or null | ETag, Last-Modified, content type, fetch time, ... |
 | `external_id` | string or null | The key its versions share: your id, else the file name, URL or `s3://` URI |
 | `version` | integer | 1 for the first version |
+| `content_date` | datetime or null | When its content last changed, [as far as known](../../ingestion/metadata.md#which-document-is-current) |
+| `replaced_by` | list or null | The current documents that [replace it](../../ingestion/metadata.md#which-document-is-current): `{document_id, file_name, content_date}`. Null in the results of an upload or import, which don't look them up |
 | `chunk_count` | integer | |
 | `job_id` | integer or null | The background job that last processed it. `null`: it was processed by a request |
 | `chunking` | object or null | The chunking options used, with `resolved_strategy` (what `auto` picked) |
@@ -59,6 +61,8 @@ and an API key in `$KEY`.
   "source_info": null,
   "external_id": "handbook.pdf",
   "version": 2,
+  "content_date": "2026-10-28T14:05:00Z",
+  "replaced_by": [],
   "chunk_count": 84,
   "job_id": null,
   "chunking": {"strategy": "auto", "resolved_strategy": "recursive", "chunk_size": 1000, "chunk_overlap": 200},

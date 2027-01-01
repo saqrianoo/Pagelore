@@ -313,6 +313,28 @@ def test_search_shows_each_documents_date_source_and_metadata():
     run(app, scenario)
 
 
+def test_search_shows_which_document_is_current():
+    app = stub_api(documents=[{
+        "document_id": 2, "source": "upload", "created_at": "2026-01-02T03:04:05Z",
+        "content_date": "2025-01-10T00:00:00Z", "metadata": {},
+        "document_metadata": {"record_type": "ticket", "date": "2025-01-01T00:00:00Z",
+                              "last_date": "2025-01-10T00:00:00Z"},
+        "replaced_by": [{"document_id": 9, "file_name": "new.pdf", "content_date": None}]}])
+
+    async def scenario(client):
+        (document,) = (await client.call("search", {"query": "x"}))["documents"]
+        assert document == {
+            "document_id": 2, "source": "upload", "created_at": "2026-01-02T03:04:05Z",
+            "content_date": "2025-01-10T00:00:00Z",
+            "metadata": {"record_type": "ticket", "date": "2025-01-01T00:00:00Z"},
+            "replaced_by": [{"document_id": 9, "file_name": "new.pdf"}]}
+        (result,) = (await client.call("search", {"query": "x", "short": True}))["results"]
+        assert result["content_date"] == "2025-01-10T00:00:00Z"
+        assert result["replaced_by"] == [9]
+
+    run(app, scenario)
+
+
 def test_short_search_results():
     app = stub_api()
 

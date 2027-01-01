@@ -102,3 +102,54 @@ sequenceDiagram
 
 The upload result lists the document ids it `replaces`, and search results
 show each document's `version`.
+
+## Which document is current
+
+Versions cover one document that changes. Often the old and the new one are
+different documents: `travel-2025.pdf` and `travel-2026.pdf`, or a ticket
+that overrides a decision in another one. Both stay searchable, and search
+results, document lists and documents show two fields to choose by:
+
+**`content_date`** is when the document last changed (`created_at` is when it
+was added to Pagelore). It is the first of these that is known, or `null`:
+
+1. Your own metadata: `last_date`, or else `date`, as text, such as
+   `"2026-01-12"`.
+2. The last message of an email or chat, or a ticket's last update
+   ([typed fields](records.md#typed-fields)).
+3. The date in the file: the properties of Office, OpenDocument, EPUB and PDF
+   files, and the `<meta>` tags of web pages (`modified` in
+   `document_metadata`).
+4. What S3 or the web server says (`Last-Modified`).
+
+The date in a file is read when the file is. For documents added before
+Pagelore read it, [process them again](../reference/api/documents.md) with
+`"reload": true`, or set `date` in their metadata. Plain text and Markdown
+files have no date of their own.
+
+**`replaced_by`** lists the current documents that replace this one. Pagelore
+does not guess it: say it in the metadata of the new document, with
+`replaces`, the `external_id` of the old one or a list of them:
+
+```bash
+curl -X POST localhost:8000/api/v1/projects/1/documents \
+     -F files=@travel-2026.pdf \
+     -F metadata='{"replaces": "travel-2025.pdf", "date": "2026-01-12"}'
+```
+
+A search that finds `travel-2025.pdf` now says so:
+
+```json
+{"document_id": 31, "file_name": "travel-2025.pdf", "content_date": "2025-01-10T00:00:00Z",
+ "replaced_by": [{"document_id": 58, "file_name": "travel-2026.pdf",
+                  "content_date": "2026-01-12T00:00:00Z"}]}
+```
+
+- Both documents must be in the same project, and the new one indexed.
+- When 2026 replaces 2025 and 2025 replaces 2024, 2024 is replaced by 2026.
+- A replaced document keeps its rank and is not hidden. To leave it out,
+  delete it, or filter on metadata you set.
+- A caller who may not see the new document
+  ([permissions](../configuration/permissions.md)) is not told about it.
+- To take it back, remove the key: `PATCH` the new document with
+  `{"metadata": {"replaces": null}}`.
