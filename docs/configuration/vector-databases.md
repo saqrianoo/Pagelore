@@ -36,6 +36,9 @@ Pick one with `VECTOR_DB_BACKEND`, install its extra, and set
     Embedded mode is meant for one process: run a server for several
     workers or replicas.
 
+    Embedded Qdrant answers one search or write at a time, so with many
+    people searching at once a server is faster.
+
 === "Qdrant server"
 
     ```ini

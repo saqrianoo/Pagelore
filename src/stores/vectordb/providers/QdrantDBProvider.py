@@ -1,7 +1,34 @@
 from qdrant_client import models, QdrantClient
 from ..VectorDBInterface import VectorDBInterface, Filters
 from ..VectorDBEnums import DistanceMethodEnums
+from functools import wraps
+from threading import RLock
 from typing import List, Optional
+
+
+class _OneCallAtATime:
+    """Runs the calls of an embedded Qdrant client one after the other.
+
+    Embedded Qdrant has no lock of its own, and a cosine search normalizes the
+    stored vectors in place. When searches overlap, each one corrects the same
+    rounding error, so the error grows with every round until the results are
+    wrong. A search during an insert can also fail with a ValueError.
+    """
+
+    def __init__(self, client: QdrantClient):
+        self._wrapped = client
+        self._lock = RLock()
+
+    def __getattr__(self, name):
+        attribute = getattr(self._wrapped, name)
+        if not callable(attribute):
+            return attribute
+
+        @wraps(attribute)
+        def call(*args, **kwargs):
+            with self._lock:
+                return attribute(*args, **kwargs)
+        return call
 
 
 class QdrantDBProvider(VectorDBInterface):
@@ -56,7 +83,7 @@ class QdrantDBProvider(VectorDBInterface):
         if self.url:
             self.client = QdrantClient(url=self.url, api_key=self.api_key)
         else:
-            self.client = QdrantClient(path=self.db_path)
+            self.client = _OneCallAtATime(QdrantClient(path=self.db_path))
 
     def disconnect(self):
         if self.client is not None:
