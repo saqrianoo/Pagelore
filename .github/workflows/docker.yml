@@ -47,11 +47,13 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  # Clients of the hosted providers and server vector DBs. They are small,
-  # so both variants have them; only the local embedding models differ.
+  # Clients of the hosted providers and server vector DBs, and tracing. They
+  # are small, so both variants have them; only the local embedding models
+  # differ.
   CLIENT_EXTRAS: >-
     openai,anthropic,ollama,cohere,voyage,gemini,mistral,jina,huggingface,
-    bedrock,rerank-http,s3,pgvector,pinecone,weaviate,elasticsearch,tiktoken
+    bedrock,rerank-http,s3,pgvector,pinecone,weaviate,elasticsearch,tiktoken,
+    tracing
   PUSH: ${{ github.event_name != 'pull_request' }}
 
 jobs:
