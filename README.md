@@ -351,7 +351,7 @@ docker compose -f docker/docker-compose.yml up -d --no-build
 
 `latest` has sentence-transformers and FastEmbed for local models;
 `latest-slim` has only FastEmbed and is much smaller. Both have the hosted
-provider clients. Releases are tagged `0.2.0`, `0.2`, ..., and `edge`
+provider clients. Releases are tagged `0.3.0`, `0.3`, ..., and `edge`
 follows `main`. See
 [Run with Docker](https://saqrianoo.github.io/Pagelore/getting-started/docker/#use-the-published-image).
 
