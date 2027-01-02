@@ -63,6 +63,10 @@ workingDir: /app/src/models/db_schemes/pagelore
 | `e5a2c94f1b37` | The LLM-written chunk context |
 | `f7c2b9d41a86` | API keys ([Authentication](authentication.md)) |
 | `a3d9e6c27f14` | Background jobs: the `jobs` table, and the job that processed each document ([Background jobs](../ingestion/jobs.md)) |
+| `b81e4f0c7a52` | The status a document had before it was last processed, so an interrupted job can put it back |
+| `c3f8a1d6e924` | [Permissions](permissions.md): each document's access list, access groups, and API keys bound to one user |
+| `d5e8b3a17f40` | The knowledge graph's tables, and each project's graph settings ([Graph RAG](../retrieval/graph.md)) |
+| `a8f3c6e19d27` | The `arabic_english` keyword search language. Also rebuilds the keyword index of chunks with Arabic text, which can take a while with many of them |
 | `b4d7f2a9c630` | The compact keyword index of large projects ([Large projects](../retrieval/hybrid.md#large-projects)). Filled in the background after the upgrade |
 | `c6e1b8f5d273` | The index of the typed fields of [emails, chats and tickets](../ingestion/records.md) |
 
